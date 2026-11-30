@@ -11,8 +11,9 @@
 //! slow verbs).
 //!
 //! The tool schemas live in `tools.json`; only tools Rivet backs are listed.
-//! `startAgents` starts whatever agent the user's `agentCommand` is, and
-//! `saveNote` saves a rivet note. The web tab tools (`browse`,
+//! `startAgents` starts whatever agent the user's `agentCommand` is,
+//! `saveNote` saves a rivet note, and `tack` creates both a workspace tab
+//! and a rivet note for it. The web tab tools (`browse`,
 //! `getInspectedElement`) cover what Rivet's web tabs can do.
 //!
 //! A request carrying an `Origin` that is not this machine is refused: a web
@@ -43,7 +44,7 @@ const PORT: u16 = 41779;
 const RETRY: Duration = Duration::from_secs(5);
 /// How long a tool call may take before its caller is told it timed out.
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// The same, per command of a `runCommand` batch (or branch of a `createWorktrees` one), at most ten.
+/// The same, per command of a `runCommand` batch (or branch of `createWorktrees` / `tack`), at most ten.
 const SLOW_TIMEOUT: Duration = Duration::from_secs(120);
 /// A request body past this is refused rather than read.
 const MAX_BODY: usize = 8 << 20;
@@ -258,7 +259,7 @@ fn tools_list() -> Value {
 fn tool_call(params: &Value, tx: &UnboundedSender<Call>) -> Result<ToolResult, String> {
     let name = params.get("name").and_then(Value::as_str).ok_or("tools/call needs a name")?.to_owned();
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    let timeout = if matches!(name.as_str(), "runCommand" | "createWorktrees") {
+    let timeout = if matches!(name.as_str(), "runCommand" | "createWorktrees" | "tack") {
         let batch = ["command", "branches"].iter().find_map(|k| args.get(k)?.as_array().map(Vec::len)).unwrap_or(1);
         SLOW_TIMEOUT * batch.clamp(1, 10) as u32
     } else {

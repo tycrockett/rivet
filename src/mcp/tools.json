@@ -217,7 +217,7 @@
   },
   {
     "name": "createWorktrees",
-    "description": "Cut one branch and worktree per name, add a workspace tab for each, and leave the user exactly where they are. This is the tool for setting a project's branches up: unlike runCommand's `new <name> -bw` it never moves Rivet into what it just made, opens no palette and changes no editor tab, so it is safe to call while the user is working. `git worktree add` writes a new directory and touches neither HEAD nor the working tree of the repo you name, so nothing under the user's hands changes.\n\nRunning the same call twice is safe: a branch that already has a worktree comes back with existed true rather than failing the batch, and a tab already pointing at that path is left alone.\n\ncwd is the repo the branches are cut from. It does not have to be the workspace Rivet has open, because none of this moves the window.",
+    "description": "Cut one branch and worktree per name, add a workspace tab for each, and leave the user exactly where they are. This is the tool for setting a project's branches up: unlike runCommand's `new <name> -bw` it never moves Rivet into what it just made, opens no palette and changes no editor tab, so it is safe to call while the user is working. `git worktree add` writes a new directory and touches neither HEAD nor the working tree of the repo you name, so nothing under the user's hands changes.\n\nRunning the same call twice is safe: a branch that already has a worktree comes back with existed true rather than failing the batch, and a tab already pointing at that path is left alone.\n\ncwd is the repo the branches are cut from. It does not have to be the workspace Rivet has open, because none of this moves the window. To create a single tab together with a rivet note for it (\"tack <description>\"), use tack.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -342,7 +342,7 @@
   },
   {
     "name": "saveNote",
-    "description": "Save a rivet note: a markdown snippet the user keeps in Rivet and pastes into an agent session with one click, from the notes strip under the terminal. Use it when the user asks for a rivet note (\"create a handoff note as a rivet note\"). The text is pasted verbatim into another session's prompt, so write it as the message that session should receive. Saving under a name that already exists replaces that note: that is how a note is edited.\n\nSCOPE. A note is global by default: the strip under every terminal shows it. A Rivet group also has notes of its own, shown only under the terminals in that group's tabs. When your workspace is in a group (getWorkspaceTabs shows each tab's group), ask the user before saving which level the note belongs at: global (every terminal, the default) or the group, unless they already said; then pass scope \"group\" or leave scope out. Editing a note your group already has keeps it in the group without scope. The result says where it was saved.\n\nMENTIONS. When the user names the session the note is for, write its @handle in the text: `@backend/k3f9` for one terminal, `@backend` for every terminal in that workspace. That note is then highlighted in the strip under the mentioned terminal. getWorkspaceTabs gives each workspace's and terminal's handle; never guess one. The result says which mentions matched an open terminal.\n\nSIGNATURE. Rivet signs the note itself, appending a last line `— from @<your terminal> · <repo> (<branch>)`, found from your cwd and sessionId. Do not write one yourself; an edited note's old signature is replaced.",
+    "description": "Save a rivet note: a markdown snippet the user keeps in Rivet and pastes into an agent session with one click, from the notes strip under the terminal. Use it when the user asks for a rivet note (\"create a handoff note as a rivet note\"). To create both a new workspace tab and a rivet note together (\"tack <description>\"), use tack. The text is pasted verbatim into another session's prompt, so write it as the message that session should receive. Saving under a name that already exists replaces that note: that is how a note is edited.\n\nSCOPE. A note is global by default: the strip under every terminal shows it. A Rivet group also has notes of its own, shown only under the terminals in that group's tabs. When your workspace is in a group (getWorkspaceTabs shows each tab's group), ask the user before saving which level the note belongs at: global (every terminal, the default) or the group, unless they already said; then pass scope \"group\" or leave scope out. Editing a note your group already has keeps it in the group without scope. The result says where it was saved.\n\nMENTIONS. When the user names the session the note is for, write its @handle in the text: `@backend/k3f9` for one terminal, `@backend` for every terminal in that workspace. That note is then highlighted in the strip under the mentioned terminal. getWorkspaceTabs gives each workspace's and terminal's handle; never guess one. The result says which mentions matched an open terminal.\n\nSIGNATURE. Rivet signs the note itself, appending a last line `— from @<your terminal> · <repo> (<branch>)`, found from your cwd and sessionId. Do not write one yourself; an edited note's old signature is replaced.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -373,6 +373,56 @@
       },
       "required": [
         "name",
+        "text",
+        "cwd"
+      ]
+    }
+  },
+  {
+    "name": "tack",
+    "description": "Create a rivet tack: always creates both a workspace tab (cutting a branch and worktree, leaving the user where they are) and a rivet note targeted at that new tab. Use this whenever the user asks to \"tack\" something or create a tack / rivet tab + note (e.g. \"tack <description>\", \"create a tack for <description>\").\n\nTAB. Cuts one branch and worktree from cwd and adds a workspace tab without switching Rivet away from what the user is doing. Running it twice for the same branch is safe: an existing worktree/tab is reused (existed true) and its note is updated.\n\nNOTE. Saves a rivet note whose markdown text is the prompt the next agent session in that tab should receive. Rivet automatically adds the new tab's @handle mention so the note is highlighted and pinned to the front of the notes strip in that tab, and signs it with your terminal and repo (`— from @<your terminal> · <repo> (<branch>)`).\n\nGROUP & SCOPE. Pass group to bucket the new tab under a Rivet group (creating it if needed). Notes are global by default; pass scope \"group\" to keep the note inside that group (if group is omitted and your terminal is in a group, the new tab joins that group too so the note appears in it).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": "string",
+          "description": "The branch name to cut a worktree and workspace tab for, e.g. \"fix-login-timeout\"."
+        },
+        "text": {
+          "type": "string",
+          "description": "The rivet note's full markdown content, written as the prompt the next session in that tab should receive."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Absolute path of the repo the branch is cut from; also used to sign the note with your terminal and repo."
+        },
+        "name": {
+          "type": "string",
+          "description": "The note's name, shown on its tile and saved as <name>.md. Short. Defaults to branch."
+        },
+        "parent": {
+          "type": "string",
+          "description": "The branch to cut from. Defaults to the repo's current HEAD."
+        },
+        "group": {
+          "type": "string",
+          "description": "Bucket the new tab under this workspace group, creating the group if it does not exist."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "global",
+            "group"
+          ],
+          "description": "Where the note is saved: \"global\" (the default) for every terminal, \"group\" for only the group's terminals."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "Your agent session id, if you know it. Makes finding your terminal exact for the note signature."
+        }
+      },
+      "required": [
+        "branch",
         "text",
         "cwd"
       ]

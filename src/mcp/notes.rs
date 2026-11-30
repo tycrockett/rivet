@@ -1,20 +1,26 @@
-//! The `saveNote` tool: writes a rivet note, a `.md` in the
-//! notes folder ([`notes::notes_dir`]) or, with `scope`
-//! "group", in the caller's group's notes folder; signs it with the
-//! caller's handle and repo, and nudges the notes strip to re-read it.
+//! The `saveNote` and `tack` tools: `saveNote` writes a rivet note (a `.md`
+//! in [`notes::notes_dir`] or, with `scope` "group", in the caller's group's
+//! notes folder), signs it with the caller's handle and repo, and nudges the
+//! notes strip to re-read it. `tack` always creates both a workspace tab
+//! (branch + worktree + tab) and a rivet note targeted at that new tab.
 
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::ToolResult;
 use crate::{
     git,
-    hub::{self, TargetKind, engine},
+    hub::{
+        self, TargetKind,
+        engine::{
+            self,
+            script::{add_workspace_tabs, cut_branches},
+        },
+    },
     notes,
     state::Shell,
 };
-
 /// The file name for a note name: one path segment, always
 /// `.md`. A name that already exists is replaced, which is how a note is
 /// edited.
@@ -34,6 +40,26 @@ fn sign_note(text: &str, from: Option<&str>) -> String {
     match from {
         Some(from) => format!("{}\n\n— from {from}\n", body.trim_end()),
         None => format!("{}\n", body.trim_end()),
+    }
+}
+
+/// Prepends `@handle` when the note body does not already mention that
+/// workspace or one of its terminals, so the strip highlights it there.
+fn ensure_mention(text: &str, handle: &str) -> String {
+    let (body, _) = notes::split_signature(text.trim_end());
+    let prefix = format!("{handle}/");
+    if notes::mentions(body).iter().any(|m| m == handle || m.starts_with(&prefix)) {
+        return text.to_owned();
+    }
+    format!("@{handle}\n\n{}", text.trim_start())
+}
+
+fn validate_scope(scope: Option<&str>) -> Result<Option<&str>, String> {
+    match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("global") => Ok(Some("global")),
+        Some("group") => Ok(Some("group")),
+        Some(other) => Err(format!("scope is \"global\" or \"group\", not \"{other}\".")),
     }
 }
 
@@ -108,21 +134,77 @@ async fn note_signature(shell: Shell, term: Option<&str>, cwd: Option<String>) -
 /// out, a note the caller's group already has by that name is edited in
 /// place; anything else is global.
 fn note_folder(scope: Option<&str>, group: Option<(String, PathBuf)>, global: PathBuf, file_name: &str) -> Result<(PathBuf, Option<String>), String> {
-    match (scope.map(str::trim).filter(|s| !s.is_empty()), group) {
+    match (validate_scope(scope)?, group) {
         (Some("group"), Some((g, dir))) => Ok((dir, Some(g))),
         (Some("group"), None) => Err("scope \"group\" needs your terminal to be in a tab of a Rivet group, and it is in none. Save it without scope.".into()),
         (Some("global"), _) => Ok((global, None)),
-        (Some(other), _) => Err(format!("scope is \"global\" or \"group\", not \"{other}\".")),
         (None, Some((g, dir))) if dir.join(file_name).is_file() => Ok((dir, Some(g))),
         (None, _) => Ok((global, None)),
+        (Some(_), _) => unreachable!("validate_scope only allows global or group"),
     }
 }
 
-pub async fn call(shell: Shell, name: &str, args: &Value) -> Option<ToolResult> {
-    if name != "saveNote" {
-        return None;
+/// Picks the workspace group a `tack` tab joins: an explicit `group` wins,
+/// else `scope` "group" inherits the caller's group so the note shows in
+/// the new tab.
+fn resolve_tack_group(group: Option<String>, scope: Option<&str>, caller_group: Option<String>) -> Result<Option<String>, String> {
+    let scope = validate_scope(scope)?;
+    let effective = group.or_else(|| if scope == Some("group") { caller_group } else { None });
+    if scope == Some("group") && effective.is_none() {
+        return Err("scope \"group\" needs either a group parameter or your terminal to be in a tab of a Rivet group.".into());
     }
-    Some(save_note(shell, args).await)
+    Ok(effective)
+}
+
+struct SavedNote {
+    file_name: String,
+    path: PathBuf,
+    saved_in: Option<String>,
+    from: Option<String>,
+    known: Vec<String>,
+    unknown: Vec<String>,
+}
+
+async fn write_note(
+    shell: Shell,
+    file_name: String,
+    text: String,
+    given_cwd: String,
+    term: Option<String>,
+    term_cwd: Option<String>,
+    scope: Option<&str>,
+    group: Option<(String, PathBuf)>,
+) -> Result<SavedNote, String> {
+    let (dir, saved_in) = note_folder(scope, group, notes::notes_dir(), &file_name)?;
+    let from = note_signature(shell, term.as_deref(), if given_cwd.is_empty() { term_cwd } else { Some(given_cwd) }).await;
+    let signed = sign_note(&text, from.as_deref());
+    let path = dir.join(&file_name);
+    let written = {
+        let path = path.clone();
+        git::off_thread(move || {
+            std::fs::create_dir_all(path.parent().expect("a note has a folder")).map_err(|e| e.to_string())?;
+            std::fs::write(&path, signed).map_err(|e| e.to_string())
+        })
+        .await
+    };
+    if let Err(e) = written {
+        return Err(format!("Could not save {file_name}: {e}"));
+    }
+    notes::refresh();
+    // Mentions resolve when a strip renders, so one that matches nothing open today is kept, just reported.
+    let live: Vec<String> = hub::targets(shell).into_iter().filter(|t| t.kind != TargetKind::Group).map(|t| t.handle).collect();
+    let mentions = notes::mentions(notes::split_signature(&text).0);
+    let known: Vec<String> = mentions.iter().filter(|m| live.contains(m)).map(|m| format!("@{m}")).collect();
+    let unknown: Vec<String> = mentions.iter().filter(|m| !live.contains(m)).map(|m| format!("@{m}")).collect();
+    Ok(SavedNote { file_name, path, saved_in, from, known, unknown })
+}
+
+pub async fn call(shell: Shell, name: &str, args: &Value) -> Option<ToolResult> {
+    match name {
+        "saveNote" => Some(save_note(shell, args).await),
+        "tack" => Some(tack(shell, args).await),
+        _ => None,
+    }
 }
 
 async fn save_note(shell: Shell, args: &Value) -> ToolResult {
@@ -143,47 +225,107 @@ async fn save_note(shell: Shell, args: &Value) -> ToolResult {
         Some((g, dir))
     });
     let group_name = group.as_ref().map(|(g, _)| g.clone());
-    let (dir, saved_in) = note_folder(args.get("scope").and_then(Value::as_str), group, notes::notes_dir(), &file_name)?;
-    let from = note_signature(shell, term.as_deref(), if given.is_empty() { term_cwd } else { Some(given) }).await;
-    let signed = sign_note(&text, from.as_deref());
-    let path = dir.join(&file_name);
-    let written = {
-        let path = path.clone();
-        git::off_thread(move || {
-            std::fs::create_dir_all(path.parent().expect("a note has a folder")).map_err(|e| e.to_string())?;
-            std::fs::write(&path, signed).map_err(|e| e.to_string())
-        })
-        .await
-    };
-    if let Err(e) = written {
-        return Err(format!("Could not save {file_name}: {e}"));
-    }
-    notes::refresh();
-    // Mentions resolve when a strip renders, so one that matches nothing open today is kept, just reported.
-    let live: Vec<String> = hub::targets(shell).into_iter().filter(|t| t.kind != TargetKind::Group).map(|t| t.handle).collect();
-    let mentions = notes::mentions(notes::split_signature(&text).0);
-    let known: Vec<String> = mentions.iter().filter(|m| live.contains(m)).map(|m| format!("@{m}")).collect();
-    let unknown: Vec<String> = mentions.iter().filter(|m| !live.contains(m)).map(|m| format!("@{m}")).collect();
-    let scope = match (&saved_in, &group_name) {
+    let saved = write_note(shell, file_name, text, given, term, term_cwd, args.get("scope").and_then(Value::as_str), group).await?;
+    let scope = match (&saved.saved_in, &group_name) {
         (Some(g), _) => format!("for the terminals of group {g}"),
         (None, Some(g)) => format!("for every terminal (scope \"group\" keeps it to group {g})"),
         (None, None) => "for every terminal".to_owned(),
     };
     let mut out = format!(
-        "Saved rivet note {file_name} {scope} ({}), {}.",
-        path.display(),
-        match &from {
+        "Saved rivet note {} {scope} ({}), {}.",
+        saved.file_name,
+        saved.path.display(),
+        match &saved.from {
             Some(f) => format!("signed \"— from {f}\""),
             None => "unsigned: pass your cwd so Rivet can tell where it came from".into(),
         }
     );
-    if !known.is_empty() {
-        out.push_str(&format!(" Highlighted for {}.", known.join(", ")));
+    if !saved.known.is_empty() {
+        out.push_str(&format!(" Highlighted for {}.", saved.known.join(", ")));
     }
-    if !unknown.is_empty() {
-        out.push_str(&format!(" No open terminal or workspace answers to {}; getWorkspaceTabs lists the handles.", unknown.join(", ")));
+    if !saved.unknown.is_empty() {
+        out.push_str(&format!(" No open terminal or workspace answers to {}; getWorkspaceTabs lists the handles.", saved.unknown.join(", ")));
     }
     Ok(out)
+}
+
+/// `tack`: always creates both a workspace tab (branch + worktree + tab,
+/// leaving the user where they are) and a rivet note targeted at that tab.
+async fn tack(shell: Shell, args: &Value) -> ToolResult {
+    let cwd = trim_slash(args.get("cwd").and_then(Value::as_str).unwrap_or("")).to_owned();
+    if cwd.is_empty() {
+        return Err("cwd is required: it is the repo the branch is cut from.".into());
+    }
+    let opt_str = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let Some(branch) = opt_str("branch") else {
+        return Err("branch is required, e.g. \"fix-login-timeout\".".into());
+    };
+    let text = match args.get("text").and_then(Value::as_str) {
+        Some(t) if !t.trim().is_empty() => t.to_owned(),
+        _ => return Err("text is required.".into()),
+    };
+    let raw_name = opt_str("name").unwrap_or_else(|| branch.clone());
+    let Some(file_name) = note_file_name(&raw_name) else {
+        return Err("name is invalid.".into());
+    };
+    let scope = validate_scope(args.get("scope").and_then(Value::as_str))?;
+    let parent = opt_str("parent");
+    let group = opt_str("group");
+    let term = caller_terminal(shell, args);
+    let term_cwd = term.as_ref().and_then(|id| shell.terms.get_untracked().into_iter().find(|t| &t.session_id == id).map(|t| t.cwd));
+    let caller_group = shell.settings.with_untracked(|s| notes::group_at(s, term_cwd.as_deref().unwrap_or(&cwd)));
+    let effective_group = resolve_tack_group(group, scope, caller_group)?;
+
+    let home = shell.settings.get_untracked().home;
+    let (dir, b, p) = (cwd.clone(), branch, parent);
+    let (cuts, failure) = git::off_thread(move || cut_branches(&dir, &[b], p.as_deref(), &home)).await;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    let Some(cut) = cuts.into_iter().next() else {
+        return Err("No worktree was created.".into());
+    };
+    add_workspace_tabs(shell, std::slice::from_ref(&cut.path), effective_group.as_deref());
+
+    let handle = hub::targets(shell)
+        .into_iter()
+        .find(|t| t.kind == TargetKind::Workspace && t.path.as_deref() == Some(cut.path.as_str()))
+        .map(|t| t.handle);
+    let body = match &handle {
+        Some(h) => ensure_mention(&text, h),
+        None => text,
+    };
+    let (actual_tab_group, note_group) = shell.settings.with_untracked(|s| {
+        let actual = notes::group_at(s, &cut.path);
+        let note_g = actual.clone().or_else(|| effective_group.clone()).and_then(|g| notes::group_notes_dir(s, &g).map(|dir| (g, dir)));
+        (actual, note_g)
+    });
+    let saved = write_note(shell, file_name, body, cwd, term, term_cwd, scope, note_group)
+        .await
+        .map_err(|e| format!("{e} (workspace tab created at {})", cut.path))?;
+
+    let mut tab = json!({
+        "branch": cut.branch,
+        "path": cut.path,
+        "handle": handle.as_ref().map(|h| format!("@{h}")),
+        "existed": cut.existed,
+        "group": actual_tab_group,
+    });
+    if !cut.setup_failed.is_empty() {
+        tab["setupFailed"] = json!(cut.setup_failed);
+    }
+    let mut note = json!({
+        "name": saved.file_name,
+        "path": saved.path.to_string_lossy(),
+        "scope": if saved.saved_in.is_some() { "group" } else { "global" },
+        "group": saved.saved_in,
+        "signed": saved.from.as_ref().map(|f| format!("— from {f}")),
+        "highlightedFor": saved.known,
+    });
+    if !saved.unknown.is_empty() {
+        note["unknownMentions"] = json!(saved.unknown);
+    }
+    Ok(json!({ "tab": tab, "note": note }).to_string())
 }
 
 #[cfg(test)]
@@ -206,5 +348,27 @@ mod tests {
         assert!(at(Some("group"), None, "New.md").is_err());
         assert!(at(Some("team"), group(), "New.md").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_mention_adds_workspace_handle_once() {
+        assert_eq!(ensure_mention("fix the race", "fix-oauth"), "@fix-oauth\n\nfix the race");
+        assert_eq!(ensure_mention("ask @Fix-OAuth to check", "fix-oauth"), "ask @Fix-OAuth to check");
+        assert_eq!(ensure_mention("for @fix-oauth/a1b2", "fix-oauth"), "for @fix-oauth/a1b2");
+        assert_eq!(ensure_mention("see @fix-oauth-2 first", "fix-oauth"), "@fix-oauth\n\nsee @fix-oauth-2 first");
+        assert_eq!(
+            ensure_mention("fix it\n\n— from @fix-oauth · repo (main)", "fix-oauth"),
+            "@fix-oauth\n\nfix it\n\n— from @fix-oauth · repo (main)"
+        );
+    }
+
+    #[test]
+    fn tack_group_follows_explicit_group_or_group_scope() {
+        assert_eq!(resolve_tack_group(None, None, Some("web".into())).unwrap(), None);
+        assert_eq!(resolve_tack_group(Some("auth".into()), None, Some("web".into())).unwrap(), Some("auth".into()));
+        assert_eq!(resolve_tack_group(None, Some("group"), Some("web".into())).unwrap(), Some("web".into()));
+        assert_eq!(resolve_tack_group(Some("auth".into()), Some("group"), Some("web".into())).unwrap(), Some("auth".into()));
+        assert!(resolve_tack_group(None, Some("group"), None).is_err());
+        assert!(resolve_tack_group(None, Some("team"), Some("web".into())).is_err());
     }
 }
