@@ -386,13 +386,15 @@ impl Env {
         let hub = self.hub;
         Some(match cmd {
             GroupCommand::NotInGroup => Plan::says("this tab is not in a group"),
-            GroupCommand::Usage(group) => Plan::says(format!("{group} · home o | all <message>")),
-            GroupCommand::NoHome(group) => Plan::says(format!("{group} has no home")),
-            GroupCommand::HomeUsage(group) => Plan::says(format!("{group}'s home · o to open, or a message")),
-            GroupCommand::OpenHome { group, path } => Plan::sends(format!("opens {group}'s home"), move || engine::open_workspace(hub, &path)),
+            GroupCommand::Usage(group) => Plan::says(format!("{group} · home [o|<message>] | all <message>")),
+            GroupCommand::OpenHome { group, path } => {
+                let say = if path.is_some() { format!("opens {group}'s home") } else { format!("creates & opens {group}'s home") };
+                Plan::sends(say, move || engine::open_or_create_group_home(hub, group.clone(), None))
+            }
             GroupCommand::PostHome { group, path, body } => {
+                let say = if path.is_some() { format!("to {group}'s home") } else { format!("creates {group}'s home & sends") };
                 let t = t.to_owned();
-                Plan::sends(format!("to {group}'s home"), move || engine::submit_to_paths(hub, t.clone(), body.clone(), vec![path.clone()]))
+                Plan::sends(say, move || engine::open_or_create_group_home(hub, group.clone(), Some((t.clone(), body.clone()))))
             }
             GroupCommand::AllUsage(group) => Plan::says(format!("say what to send to all in {group}")),
             GroupCommand::NoMembers(group) => Plan::says(format!("{group} has no member tabs")),
@@ -929,10 +931,8 @@ fn row(env: &Rc<Env>, handle_of: Memo<HashMap<String, String>>, now: Signal<f64>
 enum GroupCommand {
     NotInGroup,
     Usage(String),
-    NoHome(String),
-    HomeUsage(String),
-    OpenHome { group: String, path: String },
-    PostHome { group: String, path: String, body: String },
+    OpenHome { group: String, path: Option<String> },
+    PostHome { group: String, path: Option<String>, body: String },
     AllUsage(String),
     NoMembers(String),
     PostAll { group: String, paths: Vec<String>, body: String },
@@ -958,13 +958,8 @@ fn parse_group_subcommand(s: &crate::settings::Settings, group: String, rest: &s
     };
     match sub.to_lowercase().as_str() {
         "home" => {
-            let Some(home) = crate::workspace::group_home(s, &group) else {
-                return GroupCommand::NoHome(group);
-            };
-            let path = home.path.clone();
-            if tail.is_empty() {
-                GroupCommand::HomeUsage(group)
-            } else if tail.eq_ignore_ascii_case("o") {
+            let path = crate::workspace::group_home(s, &group).map(|h| h.path.clone());
+            if tail.is_empty() || tail.eq_ignore_ascii_case("o") {
                 GroupCommand::OpenHome { group, path }
             } else {
                 GroupCommand::PostHome { group, path, body: tail.to_owned() }
@@ -1021,11 +1016,12 @@ mod tests {
     #[test]
     fn group_home_o_opens_home_from_any_child_or_subdir() {
         let mut s = sample();
-        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::OpenHome { group: "feat".into(), path: "/w/feat-home".into() });
+        assert_eq!(parse_group_command(&s, " home"), GroupCommand::OpenHome { group: "feat".into(), path: Some("/w/feat-home".into()) });
+        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::OpenHome { group: "feat".into(), path: Some("/w/feat-home".into()) });
         s.directory = "/w/pinned-b".into();
-        assert_eq!(parse_group_command(&s, " HOME O"), GroupCommand::OpenHome { group: "feat".into(), path: "/w/feat-home".into() });
+        assert_eq!(parse_group_command(&s, " HOME O"), GroupCommand::OpenHome { group: "feat".into(), path: Some("/w/feat-home".into()) });
         s.directory = "/w/child-a/nested/dir".into();
-        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::OpenHome { group: "feat".into(), path: "/w/feat-home".into() });
+        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::OpenHome { group: "feat".into(), path: Some("/w/feat-home".into()) });
     }
 
     #[test]
@@ -1033,9 +1029,8 @@ mod tests {
         let s = sample();
         assert_eq!(
             parse_group_command(&s, " home sync branches"),
-            GroupCommand::PostHome { group: "feat".into(), path: "/w/feat-home".into(), body: "sync branches".into() }
+            GroupCommand::PostHome { group: "feat".into(), path: Some("/w/feat-home".into()), body: "sync branches".into() }
         );
-        assert_eq!(parse_group_command(&s, " home"), GroupCommand::HomeUsage("feat".into()));
     }
 
     #[test]
@@ -1076,7 +1071,12 @@ mod tests {
 
         s.tabs.retain(|t| !t.home);
         s.directory = "/w/child-a".into();
-        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::NoHome("feat".into()));
+        assert_eq!(parse_group_command(&s, " home"), GroupCommand::OpenHome { group: "feat".into(), path: None });
+        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::OpenHome { group: "feat".into(), path: None });
+        assert_eq!(
+            parse_group_command(&s, " home sync"),
+            GroupCommand::PostHome { group: "feat".into(), path: None, body: "sync".into() }
+        );
     }
 
     #[test]
@@ -1085,7 +1085,11 @@ mod tests {
         s.directory = "/w/loose".into();
         assert_eq!(
             parse_group_subcommand(&s, "feat".into(), " home o"),
-            GroupCommand::OpenHome { group: "feat".into(), path: "/w/feat-home".into() }
+            GroupCommand::OpenHome { group: "feat".into(), path: Some("/w/feat-home".into()) }
+        );
+        assert_eq!(
+            parse_group_subcommand(&s, "feat".into(), " home"),
+            GroupCommand::OpenHome { group: "feat".into(), path: Some("/w/feat-home".into()) }
         );
         assert_eq!(
             parse_group_subcommand(&s, "feat".into(), " all check"),

@@ -147,7 +147,7 @@ pub fn suggestions(
         if is_group && all(typed, is_word) {
             let lower = typed.to_lowercase();
             let items: Vec<Suggestion> = [
-                ("home", "group home: o to open, or a message"),
+                ("home", "open or create group home, or send a message"),
                 ("all", "broadcast to every member tab"),
             ]
             .into_iter()

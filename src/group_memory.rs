@@ -305,6 +305,14 @@ fn refresh_home(group: &str, path: &str, dir: &str, memories: &[(String, String)
     write_prompts(path, |h| is_home_prompt(h) || is_member_prompt(h), |files| session_prompt(group, path, &branch, &repo, dir, memories, files))
 }
 
+/// Writes the group session's prompt for a newly created home worktree,
+/// reading its current memories from `dir` so instructions are on disk before
+/// the home's first terminal starts.
+pub(crate) fn write_home_prompt(group: &str, path: &str, dir: &Path) -> Result<(), String> {
+    let (dir_str, memories) = read_memories(dir);
+    refresh_home(group, path, &dir_str, &memories)
+}
+
 fn write_member(m: &Member, dir: &str, memories: &[(String, String)]) -> Result<(), String> {
     write_prompts(&m.path, is_member_prompt, |files| member_prompt(&m.group, &m.path, m.home.as_deref(), dir, memories, files))
 }

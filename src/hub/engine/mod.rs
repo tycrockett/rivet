@@ -243,9 +243,10 @@ pub fn reveal_member(hub: Hub, cwd: &str, session_id: Option<&str>) {
     fleet::reveal_member(hub, cwd, session_id);
 }
 
-/// Switches to `cwd`, opening a terminal there first when it has no tab yet.
-pub fn open_workspace(hub: Hub, cwd: &str) {
-    fleet::open_workspace(hub, cwd);
+/// Opens `group`'s home (or delivers `post` to it), creating the home branch,
+/// worktree and hidden tab first when the group has none yet.
+pub fn open_or_create_group_home(hub: Hub, group: String, post: Option<(String, String)>) {
+    fleet::open_or_create_group_home(hub, group, post);
 }
 
 /// Delivers `body` to each workspace in `paths`, recording `text` in the thread.

@@ -330,7 +330,7 @@ pub fn reveal_member(hub: Hub, cwd: &str, session_id: Option<&str>) {
 
 /// Switches to `cwd`, opening a terminal there first when it has no tab yet,
 /// and closes the palette.
-pub fn open_workspace(hub: Hub, cwd: &str) {
+fn open_workspace(hub: Hub, cwd: &str) {
     let shell = hub.shell;
     let shown = shell.columns.with_untracked(|c| c.get(cwd).and_then(crate::panes::Columns::shown));
     let session = match shown {
@@ -344,6 +344,123 @@ pub fn open_workspace(hub: Hub, cwd: &str) {
         },
     };
     reveal_member(hub, cwd, session.as_deref());
+}
+
+/// Picks the `main_repo_path` most `paths` belong to (keeping the first-seen
+/// repo on a tie), falling back to `fallback` when none are in a git repo.
+fn pick_group_repo(paths: &[String], fallback: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for p in paths {
+        let Some(repo) = resolve(p) else { continue };
+        if let Some((_, n)) = counts.iter_mut().find(|(r, _)| r == &repo) {
+            *n += 1;
+        } else {
+            counts.push((repo, 1));
+        }
+    }
+    let mut best: Option<(String, usize)> = None;
+    for (repo, n) in counts {
+        if best.as_ref().is_none_or(|(_, bn)| n > *bn) {
+            best = Some((repo, n));
+        }
+    }
+    best.map(|(r, _)| r).or_else(|| resolve(fallback))
+}
+
+fn home_branch_name(group: &str) -> String {
+    let b = crate::hub::slug(group);
+    if b.is_empty() { "group".to_owned() } else { b }
+}
+
+fn create_group_home_on_disk(
+    group: &str,
+    branch: &str,
+    member_paths: &[String],
+    fallback_dir: &str,
+    home_env: &str,
+    existing_paths: &[String],
+    mem_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let repo = pick_group_repo(member_paths, fallback_dir, |p| git::worktree_context(p).ok().map(|w| w.main_repo_path))
+        .ok_or_else(|| format!("{group} has no git workspace to create a home in"))?;
+    let default = git::default_branch(&repo);
+    let parent = git::git(&["rev-parse", "--verify", &default], &repo).ok().map(|_| default);
+    let (cuts, err) = super::script::cut_branches(&repo, &[branch.to_owned()], parent.as_deref(), home_env);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let cut = cuts.into_iter().next().ok_or_else(|| format!("Could not create home for {group}"))?;
+    if existing_paths.iter().any(|p| p == &cut.path) {
+        return Err(format!("{} is already open as a workspace tab", cut.path));
+    }
+    if let Some(dir) = mem_dir
+        && let Err(e) = crate::group_memory::write_home_prompt(group, &cut.path, dir)
+    {
+        eprintln!("rivet: group home {}: instructions not written: {e}", cut.path);
+    }
+    Ok(cut.path)
+}
+
+/// Opens `group`'s home workspace (or delivers `post = Some((text, body))` to
+/// it), creating the home branch, worktree and hidden home tab first when the
+/// group does not have one yet.
+pub fn open_or_create_group_home(hub: Hub, group: String, post: Option<(String, String)>) {
+    let shell = hub.shell;
+    let s = shell.settings.get_untracked();
+    if let Some(home) = crate::workspace::group_home(&s, &group) {
+        let path = home.path.clone();
+        match post {
+            Some((text, body)) => submit_to_paths(hub, text, body, vec![path]),
+            None => open_workspace(hub, &path),
+        }
+        return;
+    }
+    let member_paths: Vec<String> = s
+        .pinned
+        .iter()
+        .chain(&s.tabs)
+        .filter(|t| !t.home && crate::workspace::group_key(t, &s.groups) == Some(group.as_str()))
+        .map(|t| t.path.clone())
+        .collect();
+    let existing_paths: Vec<String> = s.pinned.iter().chain(&s.tabs).map(|t| t.path.clone()).collect();
+    let fallback_dir = s.directory.clone();
+    let home_env = s.home.clone();
+    let mem_dir = crate::notes::memories_dir(&s, &group);
+    let branch = home_branch_name(&group);
+    spawn_root(async move {
+        let (g, b) = (group.clone(), branch.clone());
+        let created = git::off_thread(move || {
+            create_group_home_on_disk(&g, &b, &member_paths, &fallback_dir, &home_env, &existing_paths, mem_dir.as_deref())
+        })
+        .await;
+        match created {
+            Ok(path) => {
+                let final_path = {
+                    let mut resolved = path.clone();
+                    shell.update_settings(|s| {
+                        if let Some(existing) = crate::workspace::group_home(s, &group) {
+                            resolved = existing.path.clone();
+                            return;
+                        }
+                        let tab = crate::settings::Tab {
+                            hidden: true,
+                            home: true,
+                            group: Some(group.clone()),
+                            ..crate::settings::Tab::new(branch.clone(), path.clone())
+                        };
+                        s.tabs.push(tab);
+                        s.tabs = crate::workspace::regroup(std::mem::take(&mut s.tabs), &s.groups);
+                    });
+                    resolved
+                };
+                match post {
+                    Some((text, body)) => submit_to_paths(hub, text, body, vec![final_path]),
+                    None => open_workspace(hub, &final_path),
+                }
+            }
+            Err(e) => hub.post(say_error(ME, e)),
+        }
+    });
 }
 
 // ---- posting ----------------------------------------------------------------
@@ -588,5 +705,31 @@ mod tests {
         assert_eq!(expand_board_refs("@board:nobody x", &thread, &targets), "@board:nobody x");
         let cards = board_cards(&thread, &targets);
         assert_eq!(cards.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["latest", "web/abcd"]);
+    }
+
+    #[test]
+    fn pick_group_repo_uses_majority_then_first_tie_then_fallback() {
+        let resolve = |p: &str| match p {
+            "/a1" | "/a2" => Some("/repo-a".into()),
+            "/b1" | "/b2" => Some("/repo-b".into()),
+            "/fb" => Some("/repo-fb".into()),
+            _ => None,
+        };
+        // Majority wins.
+        assert_eq!(
+            pick_group_repo(&["/a1".into(), "/b1".into(), "/b2".into()], "/fb", resolve),
+            Some("/repo-b".into())
+        );
+        // Tie preserves first-seen order.
+        assert_eq!(
+            pick_group_repo(&["/a1".into(), "/b1".into()], "/fb", resolve),
+            Some("/repo-a".into())
+        );
+        // Non-git members skipped; falls back to active workspace when none are git repos.
+        assert_eq!(
+            pick_group_repo(&["/nope".into()], "/fb", resolve),
+            Some("/repo-fb".into())
+        );
+        assert_eq!(pick_group_repo(&["/nope".into()], "/also-nope", resolve), None);
     }
 }
