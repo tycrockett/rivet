@@ -1,6 +1,6 @@
-//! Bolt's hint overlay (`HintOverlay`, ⌘⏎, `hints.activate`): every
+//! The hint overlay (⌘⏎, `hints.activate`): every
 //! clickable thing on screen gets a short label; typing a label clicks it,
-//! Escape leaves. Bolt finds the targets by scanning the DOM; here views
+//! Escape leaves. The targets are not found by scanning the DOM; here views
 //! register theirs ([`hint`]) with what a click on them does, and the
 //! overlay measures where each one is when it opens.
 

@@ -1,4 +1,4 @@
-//! The workspace strip (Bolt's `WorkspacesPanel`): pinned rows, then each
+//! The workspace strip: pinned rows, then each
 //! group's rows, then the ungrouped ones, each with its git dot, its ports
 //! and ⌘N (× to close on hover), and under a row the chips of its
 //! terminals, with what each is doing, and of its open PR. Pinned and the
@@ -149,7 +149,7 @@ fn status_color(status: &str, needs_input: bool) -> Hsla {
     } else {
         match status {
             "agent" => 0x98c379,
-            "working" => crate::theme::BOLT_THEME.vars.accent,
+            "working" => crate::theme::THEME.vars.accent,
             _ => 0xe5c07b,
         }
     };
@@ -172,12 +172,12 @@ fn badge(color: impl Fn() -> Hsla + 'static, glyph: &'static str) -> View {
                 .text_size(px(9.0))
                 .line_height(px(12.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(crate::theme::BOLT_THEME.xterm.background)),
+                .text_color(rgb(crate::theme::THEME.xterm.background)),
         )
 }
 
-/// Bolt's `WAITING_CYAN` (a terminal waiting for the user), and the color
-/// its dots have otherwise (`--theme-success`).
+/// The color of a terminal waiting for the user, and the color its dots
+/// have otherwise (`--theme-success`).
 const WAITING_CYAN: u32 = 0x39c5cf;
 const PULSE: u32 = 0x98c379;
 
@@ -228,7 +228,7 @@ fn random() -> f32 {
 
 /// One dot's twinkle (`pulseDot`: opacity 0.3, up to 1 and back, `ease-in-out`,
 /// over 1.2 to 2.4 s) on the animation graph, which plays it natively with no
-/// engine work per frame. Bolt starts each dot at a random phase with a
+/// engine work per frame. A dot could start at a random phase with a
 /// negative `animation-delay`; here it starts at a random opacity on its way
 /// up, which is as good as a phase once the periods differ. It stops with the
 /// owner (a loop outlives the value it moves otherwise).
@@ -244,10 +244,10 @@ fn twinkle() -> AnimatedValue {
     value
 }
 
-/// `PulseDots`' ring around a badge, `color` dots twinkling over it, each
-/// bound to one of a few shared [`twinkle`]s. Bolt also bursts the dots
-/// outwards when the pulse ends, and fires sparks from a waiting badge: not
-/// drawn here (each would need its own run of animated values per spark).
+/// A ring around a badge, `color` dots twinkling over it, each
+/// bound to one of a few shared [`twinkle`]s. The dots do not burst
+/// outwards when the pulse ends, and a waiting badge fires no sparks
+/// (each would need its own run of animated values per spark).
 fn pulse_dots(color: u32) -> View {
     let channels: Vec<AnimatedValue> = (0..CHANNELS).map(|_| twinkle()).collect();
     let dots: Vec<AnyElement> = ring(12.0, 12.0, 3.0)
@@ -283,16 +283,15 @@ fn pulsing(badge: View, pulse: impl Fn() -> Option<u32> + 'static) -> View {
 pub fn sidebar() -> impl IntoElement {
     let shell = shell();
     let hub = hub::hub();
-    // The terminal's background (the editor theme's), as Bolt's left pane
-    // has `--theme-bg`; rounded like the terminal box on the side it faces.
+    // The terminal's background (the editor theme's); rounded like the terminal box on the side it faces.
     view()
         .flex_1()
-        .bg(rgb(crate::theme::BOLT_THEME.xterm.background))
+        .bg(rgb(crate::theme::THEME.xterm.background))
         .rounded_r(px(12.0))
         .overflow_hidden()
         // The hidden title bar's room: the traffic lights sit in it, and it
-        // moves the window. Bolt's sidebar tabs bar holds the ⌘0 cycle's
-        // dots, right of the traffic lights here.
+        // moves the window. The ⌘0 cycle's dots sit right of the
+        // traffic lights.
         .child(
             view()
                 .h(move || nsh_core::element::desktop::title_bar().top)
@@ -326,7 +325,7 @@ pub fn sidebar() -> impl IntoElement {
 fn cycle_dots(shell: Shell) -> impl IntoElement {
     const DOT: f32 = 10.0;
     const GAP: f32 = 3.0;
-    let v = &crate::theme::BOLT_THEME.vars;
+    let v = &crate::theme::THEME.vars;
     let (surface, accent, faint) = (v.bg_surface, v.accent, crate::theme::mix(v.fg_muted, 0.6, v.bg));
     let shown = signal(false);
     let x = animated_value(0.0);
@@ -473,7 +472,7 @@ struct Held {
     live: bool,
 }
 
-/// Makes `el` draggable up and down (Bolt's `draggable` cards): it follows
+/// Makes `el` draggable up and down (a draggable card): it follows
 /// the pointer while the rows it would pass slide out of the way, and where
 /// it is let go decides where `item` lands ([`drag::drop_at`]); it settles
 /// there, then the settings take the new order.
@@ -637,13 +636,12 @@ const CARD_HOVER: f32 = 0.11;
 const CARD_ACTIVE: f32 = 0.16;
 
 fn card_tone(amount: f32) -> Hsla {
-    rgb(crate::theme::lighten(crate::theme::BOLT_THEME.xterm.background, amount)).into()
+    rgb(crate::theme::lighten(crate::theme::THEME.xterm.background, amount)).into()
 }
 
 /// One tab: its dot, its name, its ports, its ⌘N (× while hovered or
 /// active), and under them the chips of its terminals and PR, all one card:
-/// a click on it goes there (`cd <path> --absolute`, as Bolt's
-/// `handleTabClick`), a right click opens its menu, a drag moves it; a
+/// a click on it goes there (`cd <path> --absolute`), a right click opens its menu, a drag moves it; a
 /// chip's own click shows its terminal.
 fn row(hub: Hub, live: Live, tab: &Tab, number: Option<usize>, item: Item, list: ElementRef) -> AnyElement {
     let shell = hub.shell;
@@ -707,9 +705,8 @@ fn row(hub: Hub, live: Live, tab: &Tab, number: Option<usize>, item: Item, list:
     draggable(shell, card, item)
 }
 
-/// The row's ⌘N, and over it the × that closes the row (Bolt's close
-/// button, asking as ⇧⌘X does), shown while the row is hovered or active.
-/// Both stay mounted and trade opacity, as Bolt's do: swapping the × in
+/// The row's ⌘N, and over it the × that closes the row (asking as ⇧⌘X does), shown while the row is hovered or active.
+/// Both stay mounted and trade opacity: swapping the × in
 /// and out under the pointer lost the click to the row.
 fn close_or_number(hub: Hub, path: String, number: Option<usize>, show_close: impl Fn() -> bool + Clone + 'static) -> impl IntoElement {
     let hide_number = show_close.clone();
@@ -747,7 +744,7 @@ fn close_or_number(hub: Hub, path: String, number: Option<usize>, show_close: im
         )
 }
 
-/// The row's listening ports (Bolt's port pill): the first, and how many
+/// The row's listening ports (a port pill): the first, and how many
 /// more; a click lists them to kill.
 fn port_pill(live: Live, path: String) -> impl IntoElement {
     dynamic(move || {
@@ -848,7 +845,7 @@ fn split_branch(b: &str) -> (String, String) {
     }
 }
 
-/// How long ago, as Bolt writes it (`formatAge`): `45s`, `12m`, `3h 5m`,
+/// How long ago: `45s`, `12m`, `3h 5m`,
 /// `2d 4h`, `5mo 9d`, `1y 2mo` (months of 30 days, years of 12 months).
 pub(crate) fn format_age(ms: u64) -> String {
     let sec = ms / 1000;
@@ -915,7 +912,7 @@ fn chips(shell: Shell, live: Live, path: String, list: ElementRef) -> impl IntoE
         .child(each(items, |t| t.id, move |term, _| {
             let id = term.get_untracked().id;
             let cwd = term.get_untracked().cwd;
-            // Shown in its column (Bolt's chip dot is the active column's).
+            // Shown in its column (a chip dot is the active column's).
             let shown = move || shell.shown(&cwd) == Some(id);
             let go = term.get_untracked().cwd;
             let open = move || {
@@ -977,7 +974,7 @@ fn pr_chip(live: Live, path: String) -> impl IntoElement {
     dynamic(move || {
         let pr = live.prs.with(|m| m.get(&path).and_then(|(_, pr)| pr.clone()))?;
         let color = match pr.badge() {
-            Badge::Failed => crate::theme::BOLT_THEME.vars.error,
+            Badge::Failed => crate::theme::THEME.vars.error,
             Badge::Running => 0xe5c07b,
             Badge::Approved => 0x3fb950,
             Badge::Idle => 0x238636,
@@ -1001,7 +998,7 @@ fn pr_chip(live: Live, path: String) -> impl IntoElement {
     })
 }
 
-/// Bolt's right-click menu (Pin / Unpin, Hide) plus the ⌘; overlay's moves
+/// The right-click menu (Pin / Unpin, Hide) plus the ⌘; overlay's moves
 /// and group cycling, applied to the clicked tab, and Close.
 fn tab_menu(hub: Hub, path: String, pinned: bool) {
     let shell = hub.shell;
@@ -1039,7 +1036,7 @@ fn tab_menu(hub: Hub, path: String, pinned: bool) {
     let _ = popup_menu(items);
 }
 
-/// Bolt's close-tab choice in the palette (`requestCloseTab`): `a` closes
+/// The close-tab choice in the palette: `a` closes
 /// the tab, kills its terminals and deletes its worktree and branch; `s`
 /// closes the tab and keeps its files and terminals; `d` cancels.
 pub fn request_close_tab(hub: Hub, path: String) {
@@ -1070,28 +1067,36 @@ pub fn request_close_tab(hub: Hub, path: String) {
     );
 }
 
-/// Asks, then removes group `name`: its tabs stay, ungrouped; its home
-/// leaves the strip with the group session's prompt (its worktree stays on
-/// disk); its memories are deleted, as the sessions' prompts promise.
-fn request_remove_group(hub: Hub, name: String) {
-    let shell = hub.shell;
-    let (home, dir, tabs) = shell.settings.with_untracked(|s| {
-        let tabs = s.tabs.iter().chain(&s.pinned).filter(|t| !t.home && t.group.as_deref() == Some(name.as_str())).count();
-        (group_home(s, &name).map(|t| t.path.clone()), notes::memories_dir(s, &name), tabs)
-    });
-    let memories = dir.as_deref().map_or(0, |d| notes::md_files(d).len());
+fn remove_group_hint(tabs: usize, has_home: bool, memories: usize, notes: usize) -> String {
     let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
     let mut parts = Vec::new();
     if tabs > 0 {
         parts.push(format!("ungroup its {}", count(tabs, "tab", "tabs")));
     }
-    if home.is_some() {
+    if has_home {
         parts.push("close its home (the worktree stays)".to_owned());
     }
-    if memories > 0 {
-        parts.push(format!("delete its {}", count(memories, "memory", "memories")));
+    match (memories > 0, notes > 0) {
+        (true, true) => parts.push(format!("delete its {} and {}", count(memories, "memory", "memories"), count(notes, "note", "notes"))),
+        (true, false) => parts.push(format!("delete its {}", count(memories, "memory", "memories"))),
+        (false, true) => parts.push(format!("delete its {}", count(notes, "note", "notes"))),
+        (false, false) => {}
     }
-    let hint = if parts.is_empty() { "It has no tabs or memories".to_owned() } else { format!("Remove it, {}", parts.join(", ")) };
+    if parts.is_empty() { "It has no tabs, notes or memories".to_owned() } else { format!("Remove it, {}", parts.join(", ")) }
+}
+
+/// Asks, then removes group `name`: its tabs stay, ungrouped; its home
+/// leaves the strip with the group session's prompt (its worktree stays on
+/// disk); its memories and group notes are deleted.
+fn request_remove_group(hub: Hub, name: String) {
+    let shell = hub.shell;
+    let (home, mem_dir, notes_dir, tabs) = shell.settings.with_untracked(|s| {
+        let tabs = s.tabs.iter().chain(&s.pinned).filter(|t| !t.home && t.group.as_deref() == Some(name.as_str())).count();
+        (group_home(s, &name).map(|t| t.path.clone()), notes::memories_dir(s, &name), notes::group_notes_dir(s, &name), tabs)
+    });
+    let memories = mem_dir.as_deref().map_or(0, |d| notes::md_files(d).len());
+    let group_notes = notes_dir.as_deref().map_or(0, |d| notes::md_files(d).len());
+    let hint = remove_group_hint(tabs, home.is_some(), memories, group_notes);
     let option = |key: &str, label: &str, hint: &str, tone: &str| ChoiceOption {
         key: key.into(),
         label: label.into(),
@@ -1113,12 +1118,13 @@ fn request_remove_group(hub: Hub, name: String) {
             if let Some(home) = home {
                 group_memory::clear_home(&home);
             }
-            if let Some(folder) = dir.as_deref().and_then(std::path::Path::parent)
+            if let Some(folder) = mem_dir.as_deref().and_then(std::path::Path::parent)
                 && let Err(e) = std::fs::remove_dir_all(folder)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
-                eprintln!("rivet: group {name}: memories not deleted: {e}");
+                eprintln!("rivet: group {name}: notes and memories not deleted: {e}");
             }
+            notes::refresh();
         },
     );
 }
@@ -1304,7 +1310,7 @@ fn watch(dir: &str, changed: Arc<AtomicBool>) -> Option<notify::RecommendedWatch
 /// else only the uncommitted; nothing when no line changed, a spinner
 /// (`None`) while counting.
 fn loc_badge(loc: Option<git::Loc>) -> Option<AnyElement> {
-    let v = &crate::theme::BOLT_THEME.vars;
+    let v = &crate::theme::THEME.vars;
     let Some(loc) = loc else {
         return Some(spinner(v.fg_faint, v.fg_muted).tooltip(crate::pr_bar::tip("Counting changed lines…")).into_element());
     };
@@ -1373,12 +1379,20 @@ mod tests {
 
     #[test]
     fn a_chip_shows_the_session_title_once() {
-        let title = "π > 🐚 NSH: Port Bolt sidebar";
-        assert_eq!(chip_label(title, "🐚 NSH: Port Bolt sidebar · fix the overflow"), "π > 🐚 NSH: Port Bolt sidebar · fix the overflow");
-        assert_eq!(chip_label(title, "🐚 NSH: Port Bolt sidebar"), title);
+        let title = "π > 🐚 NSH: Fix strip layout";
+        assert_eq!(chip_label(title, "🐚 NSH: Fix strip layout · fix the overflow"), "π > 🐚 NSH: Fix strip layout · fix the overflow");
+        assert_eq!(chip_label(title, "🐚 NSH: Fix strip layout"), title);
         assert_eq!(chip_label("", "a · b"), "a · b");
         assert_eq!(chip_label("zsh", ""), "zsh");
         assert_eq!(chip_label("π > fix the build", "fix the build · fix"), "π > fix the build · fix");
         assert_eq!(chip_label("", ""), "");
+    }
+
+    #[test]
+    fn remove_group_hint_names_both_memories_and_notes() {
+        assert_eq!(remove_group_hint(0, false, 0, 0), "It has no tabs, notes or memories");
+        assert_eq!(remove_group_hint(2, false, 1, 0), "Remove it, ungroup its 2 tabs, delete its 1 memory");
+        assert_eq!(remove_group_hint(0, true, 0, 2), "Remove it, close its home (the worktree stays), delete its 2 notes");
+        assert_eq!(remove_group_hint(1, false, 3, 1), "Remove it, ungroup its 1 tab, delete its 3 memories and 1 note");
     }
 }

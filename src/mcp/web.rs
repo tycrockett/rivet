@@ -1,9 +1,8 @@
-//! The web tab tools of Bolt's MCP server (`useMcpBridge.ts`'s `browse` and
+//! The web tab tools of Rivet's MCP server (`browse` and
 //! `getInspectedElement`) over Rivet's web tabs (`web.rs`). `browse` acts on
 //! the web tab showing in the current workspace, and navigates, clicks and
-//! types only while that tab is armed (its toolbar's AI switch). What needs
-//! a picture of the page or Chromium's debugger (`screenshot`, `draw`,
-//! `clear`, `network`, `devtools`) says it is not supported here.
+//! types only while that tab is armed (its toolbar's AI switch); it also
+//! reads the page and its console.
 
 use serde_json::Value;
 
@@ -12,15 +11,8 @@ use nsh_core::{WebInput, prelude::*};
 use super::ToolResult;
 use crate::{state::Shell, web};
 
-/// What a read or a log answers at most (Bolt's `MAX_READ`).
+/// What a read or a log answers at most.
 const MAX_READ: usize = 20_000;
-
-/// Prepended to the listed descriptions of the tools Rivet backs only in
-/// part.
-pub const NOTES: &[(&str, &str)] = &[
-    ("browse", "In Rivet, `screenshot`, `draw`, `clear`, `network` and `devtools` return an error."),
-    ("getInspectedElement", "In Rivet it has no screenshot of the element."),
-];
 
 pub async fn call(shell: Shell, name: &str, args: &Value) -> Option<ToolResult> {
     Some(match name {
@@ -30,8 +22,7 @@ pub async fn call(shell: Shell, name: &str, args: &Value) -> Option<ToolResult> 
     })
 }
 
-/// `getInspectedElement` (`handleGetInspectedElement`): the element last
-/// shift-clicked in a web tab, without Bolt's cropped screenshot.
+/// `getInspectedElement`: the element last shift-clicked in a web tab.
 fn inspected() -> ToolResult {
     let el = web::inspected().ok_or("Nothing inspected yet. Ask the user to hold shift and click the element in a Rivet web tab.")?;
     Ok(serde_json::to_string_pretty(&el).unwrap_or_default())
@@ -49,7 +40,7 @@ fn last_chars(s: &str, n: usize) -> &str {
     s.char_indices().nth(count - n).map_or(s, |(at, _)| &s[at..])
 }
 
-/// `browse` (`handleBrowse`).
+/// `browse`.
 async fn browse(shell: Shell, args: &Value) -> ToolResult {
     let id = web::shown(shell).ok_or("No web tab is showing in Rivet. Ask the user to open one with `browser <url>`.")?;
     let web = shell.web(id).ok_or("The web tab is gone")?;
@@ -132,7 +123,6 @@ async fn browse(shell: Shell, args: &Value) -> ToolResult {
             }
             Ok(format!("{}\n\n{}", web.url, last_chars(&lines.join("\n"), MAX_READ)))
         }
-        "screenshot" | "draw" | "clear" | "network" | "devtools" => Err(format!("browse {action} is not supported in Rivet")),
         _ => Err(format!("Unknown browse action: {action}")),
     }
 }

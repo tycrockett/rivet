@@ -1,5 +1,4 @@
-//! Bolt's web tab (`WebTab.tsx`, `webviewPreload.js`, the `<webview>` half
-//! of `main.js`): a page in a column, under a toolbar with back, forward,
+//! The web tab: a page in a column, under a toolbar with back, forward,
 //! reload, the URL bar, the switch that lets the `browse` MCP tool drive
 //! it, and Copy URL.
 //!
@@ -16,7 +15,7 @@
 //! The page runs [`PRELOAD`] before its own scripts: shift-click inspects
 //! an element (`getInspectedElement`), the console is kept for `browse
 //! console`, and links and `window.open` calls that would open a window go
-//! to the system browser, as Bolt's `setWindowOpenHandler` sends them (a
+//! to the system browser (a
 //! web view without a window of its own opens nothing for them).
 //!
 //! [`evaluate`] does not use the web view ref's `evaluate`: nsh 0.6.1's
@@ -38,10 +37,10 @@ use crate::{
     hints::{self, Opts},
     hub::engine::spawn_root,
     state::{Shell, Web},
-    theme::BOLT_THEME,
+    theme::THEME,
 };
 
-/// Console entries a tab keeps (Bolt's `pushLog`).
+/// Console entries a tab keeps.
 const CONSOLE_MAX: usize = 500;
 
 /// Where a page no column shows is parked: left of the window.
@@ -53,8 +52,8 @@ const FIRST_SIZE: (f32, f32) = (1024.0, 768.0);
 /// How long [`evaluate`] waits for the page.
 const EVAL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Runs in every page before its own scripts (`webviewPreload.js`, plus
-/// what Electron's `console-message` and `setWindowOpenHandler` gave Bolt
+/// Runs in every page before its own scripts (plus
+/// what Electron's `console-message` and `setWindowOpenHandler` would give
 /// for free). It reports through the web view's script message handler as
 /// JSON (the page may replace `window.nsh`, not WebKit's handler): `t` is
 /// `inspect`, `console` or `open`.
@@ -460,7 +459,7 @@ pub fn tab_view(shell: Shell, layer: Layer, id: u64, column_active: bool) -> imp
         set_timeout(Duration::from_millis(1500), move || sent.set(false));
     });
 
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (bg, fg, muted, border, hover) = (v.bg, v.fg, v.fg_muted, v.border, v.bg_hover);
     let button = move |label: &'static str, on: fn(Shell, u64), enabled: Box<dyn Fn() -> bool>| {
         let enabled: std::rc::Rc<dyn Fn() -> bool> = enabled.into();
@@ -686,7 +685,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn to_url_matches_bolt() {
+    fn to_url_normalizes_input() {
         assert_eq!(to_url("https://example.com/a"), "https://example.com/a");
         assert_eq!(to_url("localhost:3000/x"), "http://localhost:3000/x");
         assert_eq!(to_url("localhost"), "http://localhost");
@@ -696,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn label_matches_bolt() {
+    fn label_summarizes_url() {
         assert_eq!(label(""), "New Tab");
         assert_eq!(label("https://github.com/o/r/pull/42/files"), "PR #42");
         assert_eq!(label("https://github.com/o/r/compare/main...b?expand=1"), "Compare");

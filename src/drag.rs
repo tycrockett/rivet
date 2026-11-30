@@ -1,12 +1,12 @@
-//! Where a dragged row or group heading of the strip lands (Bolt's
-//! `WorkspacesPanel` drag: `targetBefore` + `previewOrder`, its drop on a
+//! Where a dragged row or group heading of the strip lands (the
+//! workspace strip's drag, its drop on a
 //! group heading). The views register what can be dragged past
 //! ([`slot`]); a drag measures them once as it starts ([`measure`]), and
 //! [`Session`] then keeps [`drop_at`]'s answer for the pointer's place in
 //! view as it moves: the rows it would pass slide out of the way
-//! ([`offsets`], Bolt's `previewOrder` with its FLIP animation).
+//! ([`offsets`], with its animation).
 //!
-//! Bolt reorders a row only inside its own group and moves it into a group
+//! A row reorders only inside its own group and moves into a group
 //! by a drop on the heading. Here a row also lands between another group's
 //! rows (it joins that group) and below everything (it leaves its group).
 

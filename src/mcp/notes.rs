@@ -1,6 +1,5 @@
-//! The `saveNote` tool (`handleSaveNote`, `noteSignature`, `noteFileName`,
-//! `signNote`, `writeNote`): writes a rivet note, a `.md` in the
-//! `bolt-notes` folder shared with the Electron Bolt or, with `scope`
+//! The `saveNote` tool: writes a rivet note, a `.md` in the
+//! notes folder ([`notes::notes_dir`]) or, with `scope`
 //! "group", in the caller's group's notes folder; signs it with the
 //! caller's handle and repo, and nudges the notes strip to re-read it.
 
@@ -16,7 +15,7 @@ use crate::{
     state::Shell,
 };
 
-/// The file name for a note name (`noteFileName`): one path segment, always
+/// The file name for a note name: one path segment, always
 /// `.md`. A name that already exists is replaced, which is how a note is
 /// edited.
 fn note_file_name(name: &str) -> Option<String> {
@@ -29,7 +28,7 @@ fn note_file_name(name: &str) -> Option<String> {
 }
 
 /// Re-signing an edited note replaces its old signature rather than
-/// stacking a second one (`signNote`).
+/// stacking a second one.
 fn sign_note(text: &str, from: Option<&str>) -> String {
     let (body, _) = notes::split_signature(text.trim_end());
     match from {
@@ -43,7 +42,7 @@ fn trim_slash(s: &str) -> &str {
     if t.is_empty() && s.trim().starts_with('/') { "/" } else { t }
 }
 
-/// The terminal the caller runs in (`callerTerminal`): its agent session id
+/// The terminal the caller runs in: its agent session id
 /// when it sent one, else the one agent terminal at or above its cwd, the
 /// streaming one when several are.
 fn caller_terminal(shell: Shell, args: &Value) -> Option<String> {
@@ -87,7 +86,7 @@ fn caller_terminal(shell: Shell, args: &Value) -> Option<String> {
     None
 }
 
-/// `@handle · repo (branch)`, whatever of it can be found (`noteSignature`).
+/// `@handle · repo (branch)`, whatever of it can be found.
 async fn note_signature(shell: Shell, term: Option<&str>, cwd: Option<String>) -> Option<String> {
     let handle = term.and_then(|id| {
         hub::targets(shell)

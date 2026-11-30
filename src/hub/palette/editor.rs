@@ -1,12 +1,12 @@
 //! The palette's input (`components/Editor/ScriptEditor.tsx`): a
 //! multi-line field whose Return sends and Shift+Return breaks the line,
-//! with a menu that opens upward at the caret for `/` commands, `:` Bolt
+//! with a menu that opens upward at the caret for `/` commands, `:` script
 //! commands, `#` script words, `{vars}`, `$var:types` and `@` handles.
 
 use std::rc::Rc;
 
 use nsh_base::{input, theme};
-use nsh_core::{keymap::When, prelude::*};
+use nsh_core::{element::measure_text, keymap::When, prelude::*};
 
 use super::help::HELP;
 use crate::hub::{HubTarget, engine};
@@ -138,6 +138,20 @@ pub fn suggestions(
             .collect();
         return Some(Menu { from: 0, items });
     }
+    if let Some(typed) = before.strip_prefix("@group ").map(str::trim_start).filter(|t| all(t, is_word)) {
+        let lower = typed.to_lowercase();
+        let items: Vec<Suggestion> = [
+            ("home", "group home: o to open, or a message"),
+            ("all", "broadcast to every member tab"),
+        ]
+        .into_iter()
+        .filter(|(w, _)| w.starts_with(&lower))
+        .map(|(w, hint)| sug(format!("{w} "), w, hint))
+        .collect();
+        if !items.is_empty() {
+            return Some(Menu { from: caret - typed.len(), items });
+        }
+    }
     if let Some(typed) = before.strip_prefix(':').filter(|t| all(t, |c| is_word(c) || c == '-')) {
         let matched = scripts.iter().filter(|c| c.keyword.starts_with(typed)).collect();
         let items = exact_first(matched, typed)
@@ -256,8 +270,11 @@ pub fn suggestions(
         let typed = &before[before.len() - typed_len..];
         let lower = typed.to_lowercase();
         let mut items = Vec::new();
-        if before == format!("@{typed}") && "bolt".starts_with(&lower) {
-            items.push(sug("@bolt ", "@bolt", "ask an agent to drive Bolt"));
+        if before == format!("@{typed}") && "app".starts_with(&lower) {
+            items.push(sug("@app ", "@app", "ask an agent to drive Rivet"));
+        }
+        if before == format!("@{typed}") && "group".starts_with(&lower) {
+            items.push(sug("@group ", "@group", "active group: home o | all <message>"));
         }
         items.extend(
             handles
@@ -330,7 +347,10 @@ pub fn editor(e: Editor) -> impl IntoElement {
     let caret = signal(0_usize);
     let sel = signal(0_usize);
     let dismissed = signal(None::<usize>);
-    let caret_x = signal(0.0_f32);
+    // The caret's place in the field: x, y and its line's height (0 while
+    // the platform could not place it).
+    let caret_at = signal((0.0_f32, 0.0_f32, 0.0_f32));
+    let collapsed = signal(true);
     let height = signal(44.0_f32);
     let force = signal_with((0_u32, 0_u32), SignalEquals::Never);
 
@@ -438,6 +458,7 @@ pub fn editor(e: Editor) -> impl IntoElement {
         .relative()
         .on_layout(move |b: &Bounds<Points>| field.set(b.size.width.0))
         .child(view().absolute().top_0().left_0().right_0().px(px(10.0)).py(px(8.0)).child(backdrop))
+        .child(block_caret(value, caret, caret_at, focused, collapsed))
         .child(
             input()
                 .element_ref(&input_ref)
@@ -450,9 +471,10 @@ pub fn editor(e: Editor) -> impl IntoElement {
                 .on_blur(move || focused.set(false))
                 .on_selection_change(move |s: &Selection| {
                     caret.set(s.start as usize);
+                    collapsed.set(s.start == s.end);
                     sel.set(0);
                 })
-                .on_caret_move(move |c: &CaretEvent| caret_x.set(c.bounds.origin.x.0))
+                .on_caret_move(move |c: &CaretEvent| caret_at.set((c.bounds.origin.x.0, c.bounds.origin.y.0, c.bounds.size.height.0)))
                 .on_content_size_change(move |s: &Size<Points>| height.set((s.height.0 + 16.0).clamp(44.0, 160.0)))
                 .selected_range(move || force.get())
                 .auto_focus(true)
@@ -460,7 +482,7 @@ pub fn editor(e: Editor) -> impl IntoElement {
                 .auto_capitalize(AutoCapitalize::None)
                 .placeholder(move || placeholder.get().to_owned())
                 .placeholder_color(rgba(0xffffff80))
-                .caret_color(white())
+                .caret_color(rgba(0xffffff00))
                 .selection_color(rgba(0xffffff40))
                 .font_family("ui-monospace")
                 .text_size(px(12.0))
@@ -475,7 +497,7 @@ pub fn editor(e: Editor) -> impl IntoElement {
             let items = move || open.get().map(|m| m.items).unwrap_or_default();
             // At the caret, moved left when the field leaves no room for
             // its narrowest; never wider than what is right of it.
-            let left = computed(move || caret_x.get().clamp(0.0, (field.get() - 220.0).max(0.0)));
+            let left = computed(move || caret_at.get().0.clamp(0.0, (field.get() - 220.0).max(0.0)));
             view()
                 .absolute()
                 .bottom(px(height.get_untracked() + 4.0))
@@ -520,6 +542,48 @@ pub fn editor(e: Editor) -> impl IntoElement {
             });
             view()
         }))
+}
+
+/// The terminal's caret (`ScriptEditor`'s mark): a white block one cell
+/// wide, 1.2em tall and centered on its line, over the glyph it sits on,
+/// which it shows in black. Shown only while focused with nothing
+/// selected; the input's own caret is clear. Always mounted: a view added
+/// beside the input as it takes the focus restacks the native field, which
+/// resigns it and loses the focus again.
+fn block_caret(
+    value: Signal<String>,
+    caret: Signal<usize>,
+    caret_at: Signal<(f32, f32, f32)>,
+    focused: Signal<bool>,
+    collapsed: Signal<bool>,
+) -> impl IntoElement {
+    const TALL: f32 = 14.4;
+    let cell = measure_text("12px ui-monospace", "0").0;
+    let under = move || {
+        let v = value.get();
+        let at = byte_of(&v, caret.get()).min(v.len());
+        v[at..].chars().next().filter(|c| *c != '\n').map(String::from).unwrap_or_default()
+    };
+    view()
+        .absolute()
+        .opacity(move || if focused.get() && collapsed.get() && caret_at.get().2 > 0.0 { 1.0_f32 } else { 0.0 })
+        .left(move || px(caret_at.get().0))
+        .top(move || {
+            let (_, y, h) = caret_at.get();
+            px(y + (h - TALL) / 2.0)
+        })
+        .w(px(cell))
+        .h(px(TALL))
+        .bg(white())
+        .pointer_events(PointerEvents::None)
+        .child(
+            text(under)
+                .font_family("ui-monospace")
+                .text_size(px(12.0))
+                .line_height(px(TALL))
+                .number_of_lines(1)
+                .text_color(rgb(0x000000)),
+        )
 }
 
 #[cfg(test)]
@@ -587,5 +651,17 @@ mod tests {
         assert_eq!(byte_of("a😀b", 1), 1);
         assert_eq!(byte_of("a😀b", 3), 5);
         assert_eq!(utf16_of("a😀b", 5), 3);
+    }
+
+    #[test]
+    fn at_group_offers_handle_and_subcommands_only() {
+        assert_eq!(labels(at("@gr")), ["@group"]);
+        assert_eq!(labels(at("@group ")), ["home", "all"]);
+        assert_eq!(labels(at("@group h")), ["home"]);
+        assert_eq!(labels(at("@group a")), ["all"]);
+        // Once a subcommand is in, no menu intercepts Enter for `o` or a message.
+        assert!(at("@group home ").is_none());
+        assert!(at("@group home o").is_none());
+        assert!(at("@group all ").is_none());
     }
 }

@@ -1,4 +1,4 @@
-//! What a result card draws beyond its text (Bolt's `CommandResult` types
+//! What a result card draws beyond its text (the `CommandResult` types
 //! other than a plain `message`, as `SwitchResults` renders them). The
 //! text stays the whole answer for anything that reads results as text (a
 //! hop, MCP); this only shapes the card.
@@ -51,7 +51,7 @@ pub struct GitStatus {
     pub renamed: Vec<String>,
     pub copied: Vec<String>,
     pub untracked: Vec<String>,
-    /// Ahead/behind its upstream, as Bolt words it.
+    /// Ahead/behind its upstream, as worded for the card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_stats: Option<String>,
     /// Commits not on the upstream.
@@ -83,7 +83,7 @@ pub struct Branch {
     pub name: String,
     pub has_remote: bool,
     pub is_worktree: bool,
-    /// Its last commit's subject (and age, as Bolt shows it).
+    /// Its last commit's subject (and its age).
     #[serde(default)]
     pub last_commit: String,
 }

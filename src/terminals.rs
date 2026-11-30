@@ -1,4 +1,4 @@
-//! The terminals of the current workspace, in columns (Bolt's editor
+//! The terminals of the current workspace, in columns (the editor
 //! groups): each column a tab bar over a framed box (`TermGraphSplit`) that
 //! shows its active terminal, with the rivet notes strip under it. Columns
 //! are dragged wider and narrower, and rearranged from the pane overlay
@@ -28,7 +28,7 @@ use crate::{
     notes,
     panes::{Columns, ROWS},
     state::{self, Doc, Shell, Term, Web, shell},
-    theme::{BOLT_THEME, Xterm},
+    theme::{THEME, Xterm},
     viewer,
     web::{self, Layer},
 };
@@ -43,7 +43,7 @@ fn current(shell: Shell) -> Columns {
     shell.columns.with(|c| c.get(&dir).cloned().unwrap_or_default())
 }
 
-/// Bolt's active-column bar (`EditorPanel`'s `bar`): one blue bar in the gap
+/// The active-column bar: one blue bar in the gap
 /// under the active column, centered and at most 250 wide, sliding between
 /// columns, shown while the focus is in a column.
 #[derive(Clone, Copy)]
@@ -89,7 +89,7 @@ impl ActiveBar {
             .bottom(px(4.0))
             .h(px(4.0))
             .rounded_full()
-            // Fixed, as in Bolt: the theme's info color is yellow in some themes.
+            // Fixed: the theme's info color is yellow in some themes.
             .bg(color(0x3b82f6))
             .pointer_events(nsh_core::PointerEvents::None)
             .w(move || px(width()))
@@ -201,7 +201,7 @@ impl TabItem {
         match self {
             TabItem::Term(t) if t.title.trim().is_empty() => format!("shell {}", t.id),
             TabItem::Term(t) => crate::paths::tilde(&t.title),
-            // Bolt's diff tab label (`Diff: <file name>`).
+            // The diff tab label (`Diff: <file name>`).
             TabItem::Doc(d) => {
                 let name = Path::new(&d.path).file_name().map_or_else(|| d.path.clone(), |n| n.to_string_lossy().into_owned());
                 if d.proposal.is_some() { format!("Diff: {name}") } else { name }
@@ -215,8 +215,8 @@ impl TabItem {
 
 /// One column: its tabs, its shown terminal or file, the notes strip under
 /// a terminal. `joins` (left, right): that edge borders another column,
-/// whose padding is the other half of the gap (Bolt's `joinsLeft` /
-/// `joinsRight`); it changes as columns come and go beside it.
+/// whose padding is the other half of the gap; it changes as columns come
+/// and go beside it.
 fn column(
     shell: Shell,
     hub: Hub,
@@ -227,7 +227,7 @@ fn column(
 ) -> impl IntoElement {
     let left = move || if joins().0 { 6.0 } else { 12.0 };
     let right = move || if joins().1 { 6.0 } else { 12.0 };
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (fg, fg_muted, accent) = (v.fg, v.fg_muted, v.accent);
     let items = move || {
         let cols = current(shell);
@@ -324,8 +324,8 @@ fn column(
                         .flex_1()
                         .rounded(px(12.0))
                         .overflow_hidden()
-                        .bg(color(BOLT_THEME.xterm.background))
-                        // Bolt's frame: `1px solid color-mix(in srgb,
+                        .bg(color(THEME.xterm.background))
+                        // The frame: `1px solid color-mix(in srgb,
                         // var(--theme-fg) 9%, transparent)`.
                         .border_1()
                         .border_color(color(fg).opacity(0.09))
@@ -360,7 +360,7 @@ fn column(
 /// keys; a key runs its action and the panel stays up so actions chain;
 /// Escape closes it. Actions that cannot run are dimmed.
 fn panes_overlay(shell: Shell) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (widget, fg, faint, lighter) = (v.bg_widget, v.fg, v.fg_muted, crate::theme::lighten(v.bg, 0.04));
     when(shell.panes_overlay, move || {
         on_key_with("escape", KeyOptions { when: nsh_core::keymap::When::Always, ..Default::default() }, move |_| {
@@ -437,9 +437,9 @@ pub(crate) fn font_family() -> &'static str {
     if installed { "JetBrains Mono" } else { "Menlo" }
 }
 
-/// The terminal's emulator, shared with the shell state, with Bolt's xterm
+/// The terminal's emulator, shared with the shell state, with the xterm
 /// theme: the 16 ANSI colors and the default foreground from the editor
-/// theme, as `monacoToXtermTheme` gives xterm; and mode 2004 reported to
+/// theme, as xterm takes them; and mode 2004 reported to
 /// the shell state, for pastes.
 struct Themed {
     id: u64,
@@ -500,7 +500,7 @@ impl TerminalEmulator for Themed {
 /// cannot start says why in the palette.
 pub fn open_here(hub: Hub) {
     if let Err(e) = hub.shell.open_terminal(hub.shell.directory()) {
-        hub.post(HubEntry::Say { id: next_id(), from: "bolt".into(), text: e, error: true, to: None });
+        hub.post(HubEntry::Say { id: next_id(), from: "rivet".into(), text: e, error: true, to: None });
         if hub.palette.with_untracked(Option::is_none) {
             hub.toggle_palette();
         }
@@ -510,7 +510,7 @@ pub fn open_here(hub: Hub) {
 fn item_tab(shell: Shell, item: ReadSignal<TabItem>, shown: Memo<Option<u64>>) -> impl IntoElement {
     let id = item.get_untracked().id();
     let selected = move || shown.get() == Some(id);
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (fg, fg_muted) = (v.fg, v.fg_muted);
     // The cap is the tab's, the label shrinking inside it: a cap on the
     // label alone clips its text, but the tab is still laid out as wide as
@@ -561,8 +561,8 @@ pub fn TermView(props: TermViewProps) -> impl IntoElement {
     let id = u64::from(props.term.get_untracked());
     let group = u64::from(props.group.get_untracked());
     let column_active = computed(move || current(shell).active_group == group);
-    // Bolt's xterm colors over the terminal's shared emulator.
-    let xterm = &BOLT_THEME.xterm;
+    // The xterm colors over the terminal's shared emulator.
+    let xterm = &THEME.xterm;
     provide_context(TerminalEmulatorFactory::new(move |size, scrollback| {
         Box::new(Themed { id, inner: state::emulator(id, size, scrollback), xterm })
     }));
@@ -583,6 +583,17 @@ pub fn TermView(props: TermViewProps) -> impl IntoElement {
             state::clear_view(id, t);
         }
     });
+    // The terminal with the keyboard focus (`terminal.sendText`'s target):
+    // the focus coming into this view or leaving it, or the view going.
+    let release = move || {
+        if shell.key_terminal.try_get() == Some(Some(id)) {
+            shell.key_terminal.try_set(None);
+        }
+    };
+    let focus_ref = element_ref();
+    focus_ref.on_focus_in(move || shell.key_terminal.set(Some(id)));
+    focus_ref.on_focus_out(release);
+    cleanup(release);
     // The active column's terminal takes the keys when it shows, when its
     // column becomes active, and when the palette or the pane overlay
     // closes over it. While the palette is open only a tab or column
@@ -605,21 +616,23 @@ pub fn TermView(props: TermViewProps) -> impl IntoElement {
             untracked(|| shell.focus_pending.set(false));
         }
     });
-    terminal()
-        .component_ref(&tref)
-        .accessibility_label("Shell")
-        .font_family(font_family())
-        .font_size(move || Points(shell.font_size_tracked()))
-        .line_height(move || Points((shell.font_size_tracked() * TERMINAL_LINE).round()))
-        .cursor_style(|s| s.bg(color(BOLT_THEME.xterm.cursor)))
-        .scrollback(state::SCROLLBACK as u32)
-        .on_data(move |data: &SharedString| state::pty_write(id, data))
-        .on_resize(move |e: &TerminalEvent| {
-            if let &TerminalEvent::Resize(cols, rows) = e {
-                state::pty_resize(id, cols, rows);
-            }
-        })
-        .on_title_change(move |title: &SharedString| shell.set_title(id, title.to_string()))
-        .flex_1()
-        .p_2()
+    view().element_ref(&focus_ref).flex_1().child(
+        terminal()
+            .component_ref(&tref)
+            .accessibility_label("Shell")
+            .font_family(font_family())
+            .font_size(move || Points(shell.font_size_tracked()))
+            .line_height(move || Points((shell.font_size_tracked() * TERMINAL_LINE).round()))
+            .cursor_style(|s| s.bg(color(THEME.xterm.cursor)))
+            .scrollback(state::SCROLLBACK as u32)
+            .on_data(move |data: &SharedString| state::pty_write(id, data))
+            .on_resize(move |e: &TerminalEvent| {
+                if let &TerminalEvent::Resize(cols, rows) = e {
+                    state::pty_resize(id, cols, rows);
+                }
+            })
+            .on_title_change(move |title: &SharedString| shell.set_title(id, title.to_string()))
+            .flex_1()
+            .p_2(),
+    )
 }

@@ -1,4 +1,4 @@
-//! The TCP ports listening in each workspace (Bolt's `usePorts`): every
+//! The TCP ports listening in each workspace: every
 //! listener of this user's, keyed by its process's working directory, as
 //! the row's port pill shows them. Read with `lsof` every 30 s and after a
 //! kill.

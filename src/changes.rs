@@ -1,4 +1,4 @@
-//! The Changes tab (Bolt's `ChangesTab` and `changesStore`, read-only for
+//! The Changes tab (read-only for
 //! now): the files a diff touches on the left, the selected one's diff on
 //! the right. `diff` opens it on the working tree, or on the branch's
 //! commits when the tree is clean (`resolveChangesModeAtom`); `diff
@@ -17,11 +17,11 @@ use crate::{
     git,
     hints::{self, Opts},
     state::{Shell, shell},
-    theme::BOLT_THEME,
+    theme::THEME,
 };
 
-/// How often the working tree is looked at while the tab shows: Bolt
-/// reloads on file system events (`useDirectoryWatch`, 500 ms debounce).
+/// How often the working tree is looked at while the tab shows: it is
+/// polled rather than watched for file system events.
 const POLL: Duration = Duration::from_secs(2);
 
 fn color(c: u32) -> Hsla {
@@ -77,7 +77,7 @@ impl ChangedFile {
             'R' => ('R', 0x61afef),
             '?' => ('U', 0x98c379),
             'U' => ('C', 0xe06c75),
-            other => (other, BOLT_THEME.vars.fg_muted),
+            other => (other, THEME.vars.fg_muted),
         }
     }
 }
@@ -300,8 +300,8 @@ pub fn ChangesView(props: ChangesViewProps) -> impl IntoElement {
         });
     });
 
-    // The working tree, looked at while the tab shows it (Bolt watches only
-    // then, too: a commit or range does not change under it).
+    // The working tree, looked at while the tab shows it (a
+    // commit or range does not change under it).
     let watcher = spawn(async move {
         loop {
             timer(POLL).await;
@@ -315,7 +315,7 @@ pub fn ChangesView(props: ChangesViewProps) -> impl IntoElement {
     });
     cleanup(move || watcher.cancel());
 
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (bg, muted) = (v.bg, v.fg_muted);
     let list_width = signal(200.0_f32);
     h_resizable()
@@ -389,7 +389,7 @@ fn file_list(
     shown: Signal<Option<(String, String, String)>>,
     reload: Signal<u64>,
 ) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (muted, faint) = (v.fg_muted, crate::theme::mix(v.fg_muted, 0.65, v.bg));
     let cwd = move || tab.with_untracked(|t| t.as_ref().map(|t| t.0.clone()).unwrap_or_default());
     let select = move |path: String| {
@@ -505,7 +505,7 @@ fn file_row(
     select: impl Fn(String) + Copy + 'static,
     list: ElementRef,
 ) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (fg, muted, accent) = (v.fg, v.fg_muted, v.accent);
     let (letter, letter_color) = file.status();
     let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_owned();

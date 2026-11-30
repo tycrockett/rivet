@@ -1,12 +1,12 @@
-//! Bolt command scripts: the node types, the parser and the pure helpers
-//! the runner leans on (`src/services/boltCommands/types.ts`).
+//! Command scripts: the node types, the parser and the pure helpers
+//! the runner leans on.
 
 use std::{cell::Cell, collections::{BTreeMap, HashMap}};
 
 use nsh_core::time::unix_ms;
 use serde_json::Value;
 
-use crate::hub::BoltCommand;
+use crate::hub::ScriptCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InAppAction {
@@ -69,13 +69,13 @@ pub enum IfOp {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum BoltNode {
+pub enum ScriptNode {
     InApp { id: String, action: InAppAction, args: BTreeMap<String, String> },
     Fetch { id: String, target: String, prompt: String, as_: Option<FetchType>, into: Option<String>, mode: FetchMode },
     Send { id: String, target: String, text: String, mode: SendMode, into: Option<String> },
     Read { id: String, target: String, into: Option<String> },
-    ForEach { id: String, over: String, item: String, body: Vec<BoltNode> },
-    If { id: String, var: String, op: IfOp, value: String, then: Vec<BoltNode>, else_: Vec<BoltNode> },
+    ForEach { id: String, over: String, item: String, body: Vec<ScriptNode> },
+    If { id: String, var: String, op: IfOp, value: String, then: Vec<ScriptNode>, else_: Vec<ScriptNode> },
     Approve { id: String, say: String },
     Alert { id: String, say: String },
     Set { id: String, into: String, value: String },
@@ -297,7 +297,7 @@ fn handle_spans(text: &str) -> Vec<(usize, usize, String)> {
 /// bound to each of its slots.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandMatch {
-    pub command: BoltCommand,
+    pub command: ScriptCommand,
     pub bound: HashMap<String, String>,
     /// The slots no handle was bound to.
     pub missing: Vec<String>,
@@ -307,7 +307,7 @@ pub struct CommandMatch {
 
 /// `do-thing @a @b` or `@a do-thing @b`: a leading handle is the first
 /// target, so the compose box's prefilled @ still works.
-pub fn match_command(text: &str, commands: &[BoltCommand], handles: &[String]) -> Option<CommandMatch> {
+pub fn match_command(text: &str, commands: &[ScriptCommand], handles: &[String]) -> Option<CommandMatch> {
     let known = |h: &str| handles.iter().any(|k| k == h);
     let mut rest = text.trim();
     let mut lead: Vec<String> = Vec::new();
@@ -549,7 +549,7 @@ impl Parser {
         self.errors.push(ScriptError { line: self.all[at].line, message: message.into() });
     }
 
-    fn block(&mut self, start: usize, indent: usize) -> (Vec<BoltNode>, usize) {
+    fn block(&mut self, start: usize, indent: usize) -> (Vec<ScriptNode>, usize) {
         let mut nodes = Vec::new();
         let mut i = start;
         while i < self.all.len() && self.all[i].indent >= indent {
@@ -561,18 +561,18 @@ impl Parser {
             }
             let has_kids = j > i + 1;
             let mut node = self.one(at, has_kids.then_some(i + 1));
-            if has_kids && node.as_ref().is_some_and(|n| !matches!(n, BoltNode::ForEach { .. } | BoltNode::If { .. })) {
+            if has_kids && node.as_ref().is_some_and(|n| !matches!(n, ScriptNode::ForEach { .. } | ScriptNode::If { .. })) {
                 self.fail(i + 1, "only #for-each and #if take indented lines");
             }
             i = j;
-            if matches!(node, Some(BoltNode::If { .. })) && i < self.all.len() && self.all[i].word == "else" && self.all[i].indent == it_indent {
+            if matches!(node, Some(ScriptNode::If { .. })) && i < self.all.len() && self.all[i].word == "else" && self.all[i].indent == it_indent {
                 let e = i;
                 i += 1;
                 while i < self.all.len() && self.all[i].indent > it_indent {
                     i += 1;
                 }
                 let body = if i > e + 1 { self.block(e + 1, self.all[e + 1].indent).0 } else { Vec::new() };
-                if let Some(BoltNode::If { else_, .. }) = &mut node {
+                if let Some(ScriptNode::If { else_, .. }) = &mut node {
                     *else_ = body;
                 }
             }
@@ -583,7 +583,7 @@ impl Parser {
         (nodes, i)
     }
 
-    fn kids(&mut self, first: Option<usize>) -> Vec<BoltNode> {
+    fn kids(&mut self, first: Option<usize>) -> Vec<ScriptNode> {
         match first {
             Some(i) => {
                 let indent = self.all.get(i).map_or(0, |x| x.indent);
@@ -593,7 +593,7 @@ impl Parser {
         }
     }
 
-    fn one(&mut self, at: usize, kids: Option<usize>) -> Option<BoltNode> {
+    fn one(&mut self, at: usize, kids: Option<usize>) -> Option<ScriptNode> {
         let id = new_id("n");
         let word = self.all[at].word.clone();
         let rest = self.all[at].rest.trim().to_owned();
@@ -618,9 +618,9 @@ impl Parser {
                 let (into, as_) = clause.map_or((None, None), |(n, t)| (Some(n), t));
                 // An untyped ask of a target is a headless send, which fans out over a group.
                 if let (Some(target), false, None) = (&target, live, as_) {
-                    return Some(BoltNode::Send { id, text: prompt, target: target.clone(), mode: SendMode::Headless, into });
+                    return Some(ScriptNode::Send { id, text: prompt, target: target.clone(), mode: SendMode::Headless, into });
                 }
-                Some(BoltNode::Fetch {
+                Some(ScriptNode::Fetch {
                     id,
                     mode: if live { FetchMode::Live } else if target.is_some() { FetchMode::Fork } else { FetchMode::Fresh },
                     target: target.unwrap_or_default(),
@@ -631,25 +631,25 @@ impl Parser {
             }
             "fetch" => {
                 let Some((live, target, prompt, (name, ty))) = parse_fetch(rest) else { bad!() };
-                Some(BoltNode::Fetch { id, mode: if live { FetchMode::Live } else { FetchMode::Fork }, target, prompt, into: Some(name), as_: Some(ty.unwrap_or(FetchType::String)) })
+                Some(ScriptNode::Fetch { id, mode: if live { FetchMode::Live } else { FetchMode::Fork }, target, prompt, into: Some(name), as_: Some(ty.unwrap_or(FetchType::String)) })
             }
             "prompt" => {
                 let Some((prompt, (name, ty))) = parse_quoted_as(rest) else { bad!() };
-                Some(BoltNode::Fetch { id, mode: FetchMode::Fresh, target: String::new(), prompt, into: Some(name), as_: Some(ty.unwrap_or(FetchType::String)) })
+                Some(ScriptNode::Fetch { id, mode: FetchMode::Fresh, target: String::new(), prompt, into: Some(name), as_: Some(ty.unwrap_or(FetchType::String)) })
             }
             "send" => {
                 let Some((headless, text, target, into)) = parse_send(rest) else { bad!() };
-                Some(BoltNode::Send { id, text, target, mode: if headless { SendMode::Headless } else { SendMode::Terminal }, into })
+                Some(ScriptNode::Send { id, text, target, mode: if headless { SendMode::Headless } else { SendMode::Terminal }, into })
             }
             "read" => {
                 let Some((target, tail)) = target_of(rest, true) else { bad!() };
                 let Some(into) = opt_as_clause_exact(tail) else { bad!() };
-                Some(BoltNode::Read { id, target: target.to_owned(), into })
+                Some(ScriptNode::Read { id, target: target.to_owned(), into })
             }
             "for-each" => {
                 let Some((over, item)) = parse_for_each(rest) else { bad!() };
                 let body = self.kids(kids);
-                Some(BoltNode::ForEach { id, over, item, body })
+                Some(ScriptNode::ForEach { id, over, item, body })
             }
             "if" => {
                 let Some((var, tail)) = rest.split_once(char::is_whitespace) else { bad!() };
@@ -666,9 +666,9 @@ impl Parser {
                 let var = var.strip_prefix('{').unwrap_or(var);
                 let var = var.strip_suffix('}').unwrap_or(var);
                 let then = self.kids(kids);
-                Some(BoltNode::If { id, var: var.to_owned(), op, value, then, else_: Vec::new() })
+                Some(ScriptNode::If { id, var: var.to_owned(), op, value, then, else_: Vec::new() })
             }
-            "approve" => Some(BoltNode::Approve { id, say: rest.to_owned() }),
+            "approve" => Some(ScriptNode::Approve { id, say: rest.to_owned() }),
             "alert" => {
                 let q = rest.chars().next().filter(|c| *c == '"' || *c == '\'');
                 let parsed = q.and_then(|q| {
@@ -684,8 +684,8 @@ impl Parser {
                     Some((rest[1..end].to_owned(), wait))
                 });
                 match parsed {
-                    Some((say, true)) => Some(BoltNode::Approve { id, say }),
-                    Some((say, false)) => Some(BoltNode::Alert { id, say }),
+                    Some((say, true)) => Some(ScriptNode::Approve { id, say }),
+                    Some((say, false)) => Some(ScriptNode::Alert { id, say }),
                     None => bad!(),
                 }
             }
@@ -695,7 +695,7 @@ impl Parser {
                     (q.len() >= 2 && q.starts_with('"') && q.ends_with('"')).then(|| (name.to_owned(), q[1..q.len() - 1].to_owned()))
                 });
                 match parsed {
-                    Some((into, value)) => Some(BoltNode::Set { id, into, value }),
+                    Some((into, value)) => Some(ScriptNode::Set { id, into, value }),
                     None => bad!(),
                 }
             }
@@ -715,7 +715,7 @@ impl Parser {
                         args.insert("command".to_owned(), rest.to_owned());
                     }
                 }
-                Some(BoltNode::InApp { id, action: InAppAction::Palette, args })
+                Some(ScriptNode::InApp { id, action: InAppAction::Palette, args })
             }
             "else" => {
                 self.fail(at, "#else must follow an #if at the same indent");
@@ -733,12 +733,12 @@ impl Parser {
                     return None;
                 }
                 let args = BTreeMap::from([("command".to_owned(), (*command).to_owned()), ("target".to_owned(), parts[0].to_owned())]);
-                Some(BoltNode::InApp { id, action: InAppAction::Palette, args })
+                Some(ScriptNode::InApp { id, action: InAppAction::Palette, args })
             }
         }
     }
 
-    fn create(&mut self, at: usize, id: String, rest: &str) -> Option<BoltNode> {
+    fn create(&mut self, at: usize, id: String, rest: &str) -> Option<ScriptNode> {
         // ` as $name` at the end, whose whitespace run starts the cut.
         let named = rest.rfind('$').and_then(|p| {
             let name = &rest[p + 1..];
@@ -806,7 +806,7 @@ impl Parser {
             self.fail(at, format!("expected #create {}", spec.hint));
             return None;
         }
-        Some(BoltNode::InApp { id, action: spec.action, args: out })
+        Some(ScriptNode::InApp { id, action: spec.action, args: out })
     }
 }
 
@@ -896,7 +896,7 @@ fn opt_as_clause_exact(tail: &str) -> Option<Option<String>> {
 }
 
 /// The nodes of `script` and the lines that did not parse (`parseScript`).
-pub fn parse_script(script: &str) -> (Vec<BoltNode>, Vec<ScriptError>) {
+pub fn parse_script(script: &str) -> (Vec<ScriptNode>, Vec<ScriptError>) {
     let mut p = Parser { all: items(script), errors: Vec::new() };
     let (nodes, _) = p.block(0, 0);
     (nodes, p.errors)
@@ -914,8 +914,8 @@ mod tests {
         Var::Str(v.into())
     }
 
-    fn cmd(keyword: &str, targets: &[&str]) -> BoltCommand {
-        BoltCommand { id: "c".into(), name: keyword.into(), keyword: keyword.into(), targets: targets.iter().map(|t| (*t).to_owned()).collect(), script: String::new() }
+    fn cmd(keyword: &str, targets: &[&str]) -> ScriptCommand {
+        ScriptCommand { id: "c".into(), name: keyword.into(), keyword: keyword.into(), targets: targets.iter().map(|t| (*t).to_owned()).collect(), script: String::new() }
     }
 
     #[test]
@@ -984,7 +984,7 @@ mod tests {
         assert!(match_command("", &cmds, &handles).is_none());
     }
 
-    fn one(script: &str) -> BoltNode {
+    fn one(script: &str) -> ScriptNode {
         let (nodes, errors) = parse_script(script);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(nodes.len(), 1);
@@ -999,7 +999,7 @@ mod tests {
     #[test]
     fn parses_ask_fetch_and_prompt() {
         match one("#ask \"what now\" as $x:string[]") {
-            BoltNode::Fetch { mode: FetchMode::Fresh, target, prompt, into, as_, .. } => {
+            ScriptNode::Fetch { mode: FetchMode::Fresh, target, prompt, into, as_, .. } => {
                 assert_eq!((target.as_str(), prompt.as_str()), ("", "what now"));
                 assert_eq!(into.as_deref(), Some("x"));
                 assert_eq!(as_, Some(FetchType::StringList));
@@ -1007,59 +1007,59 @@ mod tests {
             n => panic!("{n:?}"),
         }
         // An untyped ask of a target is a headless send.
-        assert!(matches!(&one("#ask {t1} \"q\""), BoltNode::Send { mode: SendMode::Headless, target, .. } if target == "{t1}"));
-        assert!(matches!(&one("#ask @a \"q\" as $r"), BoltNode::Send { mode: SendMode::Headless, into: Some(i), .. } if i == "r"));
-        assert!(matches!(one("#ask {t1} \"q\" as $r:number"), BoltNode::Fetch { mode: FetchMode::Fork, as_: Some(FetchType::Number), .. }));
-        assert!(matches!(one("#ask live {t1} \"q\""), BoltNode::Fetch { mode: FetchMode::Live, .. }));
+        assert!(matches!(&one("#ask {t1} \"q\""), ScriptNode::Send { mode: SendMode::Headless, target, .. } if target == "{t1}"));
+        assert!(matches!(&one("#ask @a \"q\" as $r"), ScriptNode::Send { mode: SendMode::Headless, into: Some(i), .. } if i == "r"));
+        assert!(matches!(one("#ask {t1} \"q\" as $r:number"), ScriptNode::Fetch { mode: FetchMode::Fork, as_: Some(FetchType::Number), .. }));
+        assert!(matches!(one("#ask live {t1} \"q\""), ScriptNode::Fetch { mode: FetchMode::Live, .. }));
         assert_eq!(err("#ask live \"q\""), "1:#ask live needs a {target}");
         assert!(err("#ask nonsense").starts_with("1:expected #ask"));
         match one("#fetch live {t1} \"say \"hi\" ok\" as $v") {
-            BoltNode::Fetch { mode: FetchMode::Live, prompt, as_: Some(FetchType::String), .. } => assert_eq!(prompt, "say \"hi\" ok"),
+            ScriptNode::Fetch { mode: FetchMode::Live, prompt, as_: Some(FetchType::String), .. } => assert_eq!(prompt, "say \"hi\" ok"),
             n => panic!("{n:?}"),
         }
         // `live` as a target name still works.
-        assert!(matches!(&one("#fetch live \"q\" as $v"), BoltNode::Fetch { mode: FetchMode::Fork, target, .. } if target == "live"));
+        assert!(matches!(&one("#fetch live \"q\" as $v"), ScriptNode::Fetch { mode: FetchMode::Fork, target, .. } if target == "live"));
         assert!(err("#fetch {t1} \"q\"").starts_with("1:expected #fetch"));
-        assert!(matches!(one("#prompt \"p\" as $v:boolean"), BoltNode::Fetch { mode: FetchMode::Fresh, as_: Some(FetchType::Boolean), .. }));
+        assert!(matches!(one("#prompt \"p\" as $v:boolean"), ScriptNode::Fetch { mode: FetchMode::Fresh, as_: Some(FetchType::Boolean), .. }));
     }
 
     #[test]
     fn parses_send_read_set_alert_run() {
         match one("#send headless \"do it\" to @web/k3f9 as $out") {
-            BoltNode::Send { mode: SendMode::Headless, text, target, into, .. } => {
+            ScriptNode::Send { mode: SendMode::Headless, text, target, into, .. } => {
                 assert_eq!((text.as_str(), target.as_str(), into.as_deref()), ("do it", "@web/k3f9", Some("out")));
             }
             n => panic!("{n:?}"),
         }
-        assert!(matches!(one("#send \"x\" to {t1}"), BoltNode::Send { mode: SendMode::Terminal, into: None, .. }));
-        assert!(matches!(&one("#send \"x\" to web"), BoltNode::Send { target, .. } if target == "web"));
+        assert!(matches!(one("#send \"x\" to {t1}"), ScriptNode::Send { mode: SendMode::Terminal, into: None, .. }));
+        assert!(matches!(&one("#send \"x\" to web"), ScriptNode::Send { target, .. } if target == "web"));
         assert!(err("#send x to y").starts_with("1:expected #send"));
-        assert!(matches!(&one("#read {t1} as $r"), BoltNode::Read { into: Some(i), .. } if i == "r"));
-        assert!(matches!(one("#read @a"), BoltNode::Read { into: None, .. }));
-        assert!(matches!(&one("#set $v \"a b\""), BoltNode::Set { into, value, .. } if into == "v" && value == "a b"));
+        assert!(matches!(&one("#read {t1} as $r"), ScriptNode::Read { into: Some(i), .. } if i == "r"));
+        assert!(matches!(one("#read @a"), ScriptNode::Read { into: None, .. }));
+        assert!(matches!(&one("#set $v \"a b\""), ScriptNode::Set { into, value, .. } if into == "v" && value == "a b"));
         assert!(err("#set v \"x\"").starts_with("1:expected #set"));
-        assert!(matches!(&one("#alert \"hi\""), BoltNode::Alert { say, .. } if say == "hi"));
-        assert!(matches!(&one("#alert 'hi' wait"), BoltNode::Approve { say, .. } if say == "hi"));
+        assert!(matches!(&one("#alert \"hi\""), ScriptNode::Alert { say, .. } if say == "hi"));
+        assert!(matches!(&one("#alert 'hi' wait"), ScriptNode::Approve { say, .. } if say == "hi"));
         assert!(err("#alert hi").starts_with("1:expected #alert"));
-        assert!(matches!(&one("#approve go on?"), BoltNode::Approve { say, .. } if say == "go on?"));
+        assert!(matches!(&one("#approve go on?"), ScriptNode::Approve { say, .. } if say == "go on?"));
         match one("#run {t1} commit -m \"x\"") {
-            BoltNode::InApp { action: InAppAction::Palette, args, .. } => {
+            ScriptNode::InApp { action: InAppAction::Palette, args, .. } => {
                 assert_eq!(args["command"], "commit -m \"x\"");
                 assert_eq!(args["target"], "{t1}");
             }
             n => panic!("{n:?}"),
         }
         match one("#run status") {
-            BoltNode::InApp { args, .. } => assert!(!args.contains_key("target") && args["command"] == "status"),
+            ScriptNode::InApp { args, .. } => assert!(!args.contains_key("target") && args["command"] == "status"),
             n => panic!("{n:?}"),
         }
         assert_eq!(err("#run"), "1:expected #run [{target}] <palette command>");
         match one("#sync {t1}") {
-            BoltNode::InApp { args, .. } => assert_eq!((args["command"].as_str(), args["target"].as_str()), ("sync", "{t1}")),
+            ScriptNode::InApp { args, .. } => assert_eq!((args["command"].as_str(), args["target"].as_str()), ("sync", "{t1}")),
             n => panic!("{n:?}"),
         }
         match one("#git-fetch {t1}") {
-            BoltNode::InApp { args, .. } => assert_eq!(args["command"], "fetch"),
+            ScriptNode::InApp { args, .. } => assert_eq!(args["command"], "fetch"),
             n => panic!("{n:?}"),
         }
         assert_eq!(err("#sync"), "1:expected #sync {target}");
@@ -1075,20 +1075,20 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(nodes.len(), 3);
         match &nodes[0] {
-            BoltNode::ForEach { over, item, body, .. } => {
+            ScriptNode::ForEach { over, item, body, .. } => {
                 assert_eq!((over.as_str(), item.as_str(), body.len()), ("{wts}", "w", 2));
             }
             n => panic!("{n:?}"),
         }
         match &nodes[1] {
-            BoltNode::If { var, op: IfOp::Equals, value, then, else_, .. } => {
+            ScriptNode::If { var, op: IfOp::Equals, value, then, else_, .. } => {
                 assert_eq!((var.as_str(), value.as_str(), then.len(), else_.len()), ("a", "b c", 1, 2));
             }
             n => panic!("{n:?}"),
         }
-        assert!(matches!(nodes[2], BoltNode::Alert { .. }));
-        assert!(matches!(one("#if {a} not-empty"), BoltNode::If { op: IfOp::NotEmpty, .. }));
-        assert!(matches!(&one("#if a empty"), BoltNode::If { op: IfOp::Empty, var, .. } if var == "a"));
+        assert!(matches!(nodes[2], ScriptNode::Alert { .. }));
+        assert!(matches!(one("#if {a} not-empty"), ScriptNode::If { op: IfOp::NotEmpty, .. }));
+        assert!(matches!(&one("#if a empty"), ScriptNode::If { op: IfOp::Empty, var, .. } if var == "a"));
         assert!(err("#if a maybe").starts_with("1:expected #if"));
         assert_eq!(err("#set $a \"b\"\n  #alert \"x\""), "2:only #for-each and #if take indented lines");
         assert!(err("#for-each x").starts_with("1:expected #for-each"));
@@ -1097,7 +1097,7 @@ mod tests {
     #[test]
     fn continuation_lines_extend_the_node() {
         match one("#send \"line one\nline two\" to {t1}") {
-            BoltNode::Send { text, .. } => assert_eq!(text, "line one\nline two"),
+            ScriptNode::Send { text, .. } => assert_eq!(text, "line one\nline two"),
             n => panic!("{n:?}"),
         }
     }
@@ -1105,7 +1105,7 @@ mod tests {
     #[test]
     fn parses_create() {
         match one("#create {t1} terminal \"npm run dev\" as $term") {
-            BoltNode::InApp { action: InAppAction::Terminal, args, .. } => {
+            ScriptNode::InApp { action: InAppAction::Terminal, args, .. } => {
                 assert_eq!(args["target"], "{t1}");
                 assert_eq!(args["command"], "npm run dev");
                 assert_eq!(args["as"], "term");
@@ -1114,12 +1114,12 @@ mod tests {
         }
         for line in ["#create agent {t1} \"fix it\"", "#create claude {t1} \"fix it\""] {
             match one(line) {
-                BoltNode::InApp { action: InAppAction::StartAgents, args, .. } => assert_eq!((args["target"].as_str(), args["prompt"].as_str()), ("{t1}", "fix it")),
+                ScriptNode::InApp { action: InAppAction::StartAgents, args, .. } => assert_eq!((args["target"].as_str(), args["prompt"].as_str()), ("{t1}", "fix it")),
                 n => panic!("{n:?}"),
             }
         }
         match one("#create {t1} worktree \"a, b\" from main in my cut as $wts") {
-            BoltNode::InApp { action: InAppAction::CreateWorktrees, args, .. } => {
+            ScriptNode::InApp { action: InAppAction::CreateWorktrees, args, .. } => {
                 assert_eq!(args["branches"], "a, b");
                 assert_eq!(args["parent"], "main");
                 assert_eq!(args["group"], "my cut");
@@ -1128,15 +1128,15 @@ mod tests {
             n => panic!("{n:?}"),
         }
         match one("#create {t1} worktree feat") {
-            BoltNode::InApp { args, .. } => assert_eq!(args["branches"], "feat"),
+            ScriptNode::InApp { args, .. } => assert_eq!(args["branches"], "feat"),
             n => panic!("{n:?}"),
         }
         match one("#create tab \"/tmp/x\" in grp") {
-            BoltNode::InApp { action: InAppAction::Tab, args, .. } => assert_eq!((args["path"].as_str(), args["group"].as_str()), ("/tmp/x", "grp")),
+            ScriptNode::InApp { action: InAppAction::Tab, args, .. } => assert_eq!((args["path"].as_str(), args["group"].as_str()), ("/tmp/x", "grp")),
             n => panic!("{n:?}"),
         }
         match one("#create group \"g\" with {wts}") {
-            BoltNode::InApp { action: InAppAction::Group, args, .. } => assert_eq!((args["name"].as_str(), args["tabs"].as_str()), ("g", "{wts}")),
+            ScriptNode::InApp { action: InAppAction::Group, args, .. } => assert_eq!((args["name"].as_str(), args["tabs"].as_str()), ("g", "{wts}")),
             n => panic!("{n:?}"),
         }
         assert!(err("#create").contains("expected #create {target} terminal"));

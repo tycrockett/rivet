@@ -10,20 +10,23 @@
 
 use std::{
     cell::RefCell,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
-use nsh_core::prelude::{effect, spawn};
+use nsh_core::prelude::{cleanup, effect, signal, spawn, timer};
 
 use crate::{
     git,
     hub::engine::agents::codex_home,
-    notes::{md_files, memories_dir},
+    import,
+    notes::{self, groups_root, md_files, memories_dir},
     state::Shell,
     workspace::{group_home, group_key},
 };
@@ -93,19 +96,17 @@ fn codex_user_instructions() -> Option<String> {
 /// A member's prompt opens with this line. Only a member prompt that carries
 /// it is rewritten or deleted, so a worktree's own instructions are never
 /// touched.
-const MEMBER_MARK: &str = "<!-- Bolt group member prompt: rewritten by Bolt, deleted when this tab leaves the group -->";
+const MEMBER_MARK: &str = "<!-- Rivet group member prompt: rewritten by Rivet, deleted when this tab leaves the group -->";
 
-/// How the group session's prompt opens, Rivet's and the Electron Bolt's:
-/// what a home's prompt is known by.
-const SESSION_LEAD: &str = "You are a group session for the Bolt workspace group";
-const BOLT_SESSION_LEAD: &str = "You are the group session for the Bolt workspace group";
+/// How the group session's prompt opens: what a home's prompt is known by.
+const SESSION_LEAD: &str = "You are a group session for the Rivet workspace group";
 
 fn is_member_prompt(head: &str) -> bool {
-    head.starts_with(MEMBER_MARK)
+    head.starts_with(MEMBER_MARK) || head.starts_with(import::OLD_MEMBER_MARK)
 }
 
 fn is_home_prompt(head: &str) -> bool {
-    head.starts_with(SESSION_LEAD) || head.starts_with(BOLT_SESSION_LEAD)
+    head.starts_with(SESSION_LEAD) || import::OLD_SESSION_LEADS.iter().any(|lead| head.starts_with(lead))
 }
 
 struct Member {
@@ -116,12 +117,27 @@ struct Member {
     dir: PathBuf,
 }
 
+#[derive(Default)]
+struct SyncState {
+    ran: u64,
+    /// Last written memories snapshot per group.
+    memories: HashMap<String, Vec<(String, String)>>,
+    /// Last written home path per group.
+    homes: HashMap<String, String>,
+    /// Last written `(group, home)` per member worktree path.
+    members: HashMap<String, (String, Option<String>)>,
+    /// Non-member paths already cleared since startup or leaving a group.
+    cleared: HashSet<String>,
+}
+
 /// One writer at a time, in the order the changes came (`memberSync`'s
-/// chain): the generation of the last write that ran. A write older than it
-/// leaves the members alone, so a tab that leaves a group and rejoins can't
-/// have its delete land after the rewrite.
-static WRITES: Mutex<u64> = Mutex::new(0);
+/// chain): tracks the generation and what was last written so a stale run
+/// leaves newer state alone and memory edits only rewrite affected groups.
+static WRITES: Mutex<Option<SyncState>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+const WATCH_TICK: Duration = Duration::from_millis(500);
+const FALLBACK_POLL: Duration = Duration::from_secs(3);
 
 /// Each memory's name and body, newest edit first (`readMemories`).
 fn read_memories(dir: &Path) -> (String, Vec<(String, String)>) {
@@ -145,13 +161,13 @@ fn memories_section(dir: &str, memories: &[(String, String)]) -> String {
     [
         "# Group memories".to_owned(),
         format!("{dir} is this group's memory. It outlives your session, every session of this group is given it, and it is deleted when the group is. Facts about this group go there, not in any global or per-repo memory."),
-        "Save a memory when you learn something a later session of this group would need: a decision and why, a convention, which member owns what, the state of the sync, anything the user asks you to remember. Each memory is its own file in that folder: the file name is a short title the user sees on a tile in Bolt (a few words, ending in .md, no slashes), and the body is the memory, a few lines at most. Create the folder if it does not exist. Update a memory by editing its file, forget one by deleting it. Other sessions write there too: list the folder and read a file before relying on it, and never overwrite a file another session wrote without reading it first.".to_owned(),
+        "Save a memory when you learn something a later session of this group would need: a decision and why, a convention, which member owns what, the state of the sync, anything the user asks you to remember. Each memory is its own file in that folder: the file name is a short title the user sees on a tile in Rivet (a few words, ending in .md, no slashes), and the body is the memory, a few lines at most. Create the folder if it does not exist. Update a memory by editing its file, forget one by deleting it. Other sessions write there too: list the folder and read a file before relying on it, and never overwrite a file another session wrote without reading it first.".to_owned(),
         snapshot,
     ]
     .join("\n\n")
 }
 
-/// The group session's instructions (`groupSessionPrompt`). Names the home
+/// The group session's instructions. Names the home
 /// path rather than leaning on the group name alone: a rename moves the
 /// tab's group, and the path is how it finds itself. Membership is
 /// described by rule, not listed, since it changes without this file being
@@ -159,11 +175,11 @@ fn memories_section(dir: &str, memories: &[(String, String)]) -> String {
 fn session_prompt(group: &str, path: &str, branch: &str, repo: &str, dir: &str, memories: &[(String, String)], files: &str) -> String {
     let lead = [
         format!("{SESSION_LEAD} \"{group}\". Your worktree is {path}, on the group branch {branch} of the repo {repo}. Other sessions of this group may be running in the same worktree."),
-        format!("The group's other workspace tabs are worktrees for slices of the same work. Membership changes, so read it fresh with the Bolt MCP tool getWorkspaceTabs: your group is the one whose tab with groupHome true has the path {path}, and every other tab in that group is a member. Each member lists its mainRepoPath, branch, ahead/behind, dirty state and terminals."),
+        format!("The group's other workspace tabs are worktrees for slices of the same work. Membership changes, so read it fresh with the Rivet MCP tool getWorkspaceTabs: your group is the one whose tab with groupHome true has the path {path}, and every other tab in that group is a member. Each member lists its mainRepoPath, branch, ahead/behind, dirty state and terminals."),
         "A group can span repos, and its members are of two kinds, which you tell apart by mainRepoPath:".to_owned(),
         format!("Branch members have mainRepoPath {repo}, the same repo as you. You write the shared code on the group branch and keep their branches in sync with it: merge the group branch into branch members that fall behind, and bring a branch member's work into the group branch when the user asks, resolving conflicts yourself."),
-        "Outside members have any other mainRepoPath. There is no shared branch with them: never merge, rebase or cherry-pick between repos. Coordinate them instead: follow their status through getWorkspaceTabs, edit files in an outside member's worktree path when the user asks, and talk to their terminals with sendToTerminals or a board. The contracts shared between the repos (API types, request and response shapes, error codes) are yours to keep consistent: a change on one side of one is not done until the other side matches.".to_owned(),
-        "Shape the group with Bolt's tools: createWorktrees with that group adds tabs, setTabGroup moves tabs in or out, closeTabs closes tabs (their worktrees stay on disk).".to_owned(),
+        "Outside members have any other mainRepoPath. There is no shared branch with them: never merge, rebase or cherry-pick between repos. Coordinate them instead: follow their status through getWorkspaceTabs, edit files in an outside member's worktree path when the user asks, and talk to their terminals with sendToTerminals. The contracts shared between the repos (API types, request and response shapes, error codes) are yours to keep consistent: a change on one side of one is not done until the other side matches.".to_owned(),
+        "Shape the group with Rivet's tools: createWorktrees with that group adds tabs, setTabGroup moves tabs in or out, closeTabs closes tabs (their worktrees stay on disk).".to_owned(),
         format!("A member whose terminal is working or agent has another session in it: ask before committing, merging or checking out there, and before sending its terminal anything. Never push unless the user asks. Never commit {files}."),
     ]
     .join(" ");
@@ -171,8 +187,7 @@ fn session_prompt(group: &str, path: &str, branch: &str, repo: &str, dir: &str, 
 }
 
 /// A member is not the group session: it gets the memories, and is told the
-/// group branch and the syncing belong to the home, when the group has one
-/// (`groupMemberPrompt`).
+/// group branch and the syncing belong to the home, when the group has one.
 fn member_prompt(group: &str, path: &str, home: Option<&str>, dir: &str, memories: &[(String, String)], files: &str) -> String {
     let role = match home {
         Some(home) => format!("The group's session runs in its home worktree {home}; the group branch, merging between members and keeping them in sync are its job, not yours, unless the user asks."),
@@ -180,7 +195,7 @@ fn member_prompt(group: &str, path: &str, home: Option<&str>, dir: &str, memorie
     };
     [
         MEMBER_MARK.to_owned(),
-        format!("You are working in a member of the Bolt workspace group \"{group}\": your worktree {path} is one slice of the group's work. {role} Never commit {files}."),
+        format!("You are working in a member of the Rivet workspace group \"{group}\": your worktree {path} is one slice of the group's work. {role} Never commit {files}."),
         memories_section(dir, memories),
     ]
     .join("\n\n")
@@ -284,16 +299,14 @@ fn remove_prompts(path: &str, ours: fn(&str) -> bool) {
 
 /// The home's instructions with a fresh memories snapshot (`refreshGroupHome`).
 /// A member prompt there is the tab's from before it became the home.
-fn refresh_home(group: &str, path: &str, dir: &Path) -> Result<(), String> {
-    let (dir, memories) = read_memories(dir);
+fn refresh_home(group: &str, path: &str, dir: &str, memories: &[(String, String)]) -> Result<(), String> {
     let branch = git::current_branch(path)?;
     let repo = git::worktree_context(path)?.main_repo_path;
-    write_prompts(path, |h| is_home_prompt(h) || is_member_prompt(h), |files| session_prompt(group, path, &branch, &repo, &dir, &memories, files))
+    write_prompts(path, |h| is_home_prompt(h) || is_member_prompt(h), |files| session_prompt(group, path, &branch, &repo, dir, memories, files))
 }
 
-fn write_member(m: &Member) -> Result<(), String> {
-    let (dir, memories) = read_memories(&m.dir);
-    write_prompts(&m.path, is_member_prompt, |files| member_prompt(&m.group, &m.path, m.home.as_deref(), &dir, &memories, files))
+fn write_member(m: &Member, dir: &str, memories: &[(String, String)]) -> Result<(), String> {
+    write_prompts(&m.path, is_member_prompt, |files| member_prompt(&m.group, &m.path, m.home.as_deref(), dir, memories, files))
 }
 
 fn clear_member(path: &str) {
@@ -306,14 +319,122 @@ pub fn clear_home(path: &str) {
     remove_prompts(path, is_home_prompt);
 }
 
-/// Keeps every group home's and member's prompt current, as `App`'s two
-/// effects do: keyed on group→home path, and on group/home/member path, so
-/// it reruns on load, a new home, a rename and a membership change, not on
-/// every settings write.
+fn is_memory_path(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    !rel.components().any(|c| c.as_os_str() == "notes")
+}
+
+/// Watches `root` (`groups/`) for edits outside `notes/`, raising `changed`
+/// so group prompt snapshots and the notes strip pick up memory changes.
+fn watch_memories(root: &Path, changed: Arc<AtomicBool>) -> Option<notify::RecommendedWatcher> {
+    use notify::Watcher;
+    std::fs::create_dir_all(root).ok()?;
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else { return };
+        let relevant = event.need_rescan()
+            || (!event.kind.is_access()
+                && (event.paths.is_empty() || event.paths.iter().any(|p| is_memory_path(&canonical, p))));
+        if relevant {
+            changed.store(true, Ordering::Relaxed);
+        }
+    })
+    .ok()?;
+    watcher.watch(root, notify::RecursiveMode::Recursive).ok()?;
+    Some(watcher)
+}
+
+fn sync_groups(state: &mut SyncState, generation: u64, homes: &[(String, String, PathBuf)], members: &[Member], others: &[String]) {
+    if generation < state.ran {
+        return;
+    }
+    state.ran = generation;
+
+    let mut current: HashMap<String, (String, Vec<(String, String)>)> = HashMap::new();
+    for (group, _, dir) in homes {
+        current.entry(group.clone()).or_insert_with(|| read_memories(dir));
+    }
+    for m in members {
+        current.entry(m.group.clone()).or_insert_with(|| read_memories(&m.dir));
+    }
+
+    let mem_changed = |group: &str| {
+        current.get(group).is_some_and(|(_, mems)| state.memories.get(group) != Some(mems))
+    };
+
+    for (group, path, _) in homes {
+        if state.homes.get(group).map(String::as_str) != Some(path.as_str()) || mem_changed(group) {
+            let (dir, memories) = &current[group];
+            if let Err(e) = refresh_home(group, path, dir, memories) {
+                eprintln!("rivet: group home {path}: instructions not written: {e}");
+            }
+            state.homes.insert(group.clone(), path.clone());
+        }
+    }
+    let home_groups: HashSet<&str> = homes.iter().map(|(g, ..)| g.as_str()).collect();
+    state.homes.retain(|g, _| home_groups.contains(g.as_str()));
+
+    for m in members {
+        let key = (m.group.clone(), m.home.clone());
+        if state.members.get(&m.path) != Some(&key) || mem_changed(&m.group) {
+            let (dir, memories) = &current[&m.group];
+            if let Err(e) = write_member(m, dir, memories) {
+                eprintln!("rivet: group member {}: memories prompt not written: {e}", m.path);
+            }
+            state.members.insert(m.path.clone(), key);
+            state.cleared.remove(&m.path);
+        }
+    }
+    let member_paths: HashSet<&str> = members.iter().map(|m| m.path.as_str()).collect();
+    state.members.retain(|p, _| member_paths.contains(p.as_str()));
+
+    state.memories = current.into_iter().map(|(g, (_, mems))| (g, mems)).collect();
+
+    for p in others {
+        if state.cleared.insert(p.clone()) {
+            clear_member(p);
+        }
+    }
+    let other_set: HashSet<&str> = others.iter().map(String::as_str).collect();
+    state.cleared.retain(|p| other_set.contains(p.as_str()));
+}
+
+/// Keeps every group home's and member's prompt current: reruns on load, a
+/// new home, a rename, a membership change (pinned tabs included), and any
+/// change to a group's memory files on disk.
 pub fn provide(shell: Shell) {
-    let last = Rc::new(RefCell::new((None::<String>, None::<String>, Vec::<String>::new())));
+    let memory_tick = signal(0_u32);
+    let watch_task = spawn(async move {
+        let changed = Arc::new(AtomicBool::new(false));
+        let mut watcher: Option<notify::RecommendedWatcher> = None;
+        let mut looked: Option<Instant> = None;
+        loop {
+            let has_groups = shell.settings.with_untracked(|s| !s.groups.is_empty());
+            if has_groups {
+                if watcher.is_none() {
+                    let (root, flag) = (groups_root(), changed.clone());
+                    watcher = git::off_thread(move || watch_memories(&root, flag)).await;
+                }
+                let touched = changed.swap(false, Ordering::Relaxed);
+                let poll = watcher.is_none() && looked.is_none_or(|t| t.elapsed() >= FALLBACK_POLL);
+                if touched || poll {
+                    looked = Some(Instant::now());
+                    memory_tick.update(|n| *n += 1);
+                    notes::refresh();
+                }
+            } else if watcher.is_some() {
+                watcher = None;
+                changed.store(false, Ordering::Relaxed);
+            }
+            timer(WATCH_TICK).await;
+        }
+    });
+    cleanup(move || watch_task.cancel());
+
+    let last = Rc::new(RefCell::new((None::<String>, None::<String>, Vec::<String>::new(), 0_u32)));
     effect(move || {
         let s = shell.settings.get();
+        let tick = memory_tick.get();
         let homes: Vec<(String, String, PathBuf)> = s
             .groups
             .iter()
@@ -322,6 +443,7 @@ pub fn provide(shell: Shell) {
         let members: Vec<Member> = s
             .tabs
             .iter()
+            .chain(&s.pinned)
             .filter(|t| !t.home)
             .filter_map(|t| {
                 let group = group_key(t, &s.groups)?;
@@ -334,7 +456,9 @@ pub fn provide(shell: Shell) {
         let mut last = last.borrow_mut();
         let homes_changed = last.0.as_deref() != Some(&home_key);
         let members_changed = last.1.as_deref() != Some(&member_key);
-        if !homes_changed && !members_changed {
+        let tick_changed = last.3 != tick;
+        if !homes_changed && !members_changed && (!tick_changed || (homes.is_empty() && members.is_empty())) {
+            last.3 = tick;
             return;
         }
         // Paths that must not carry a member prompt: every other tab, and
@@ -352,30 +476,13 @@ pub fn provide(shell: Shell) {
         if members_changed {
             last.1 = Some(member_key);
         }
-        let write_homes = homes_changed;
+        last.3 = tick;
         let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         spawn(async move {
             git::off_thread(move || {
-                let mut ran = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-                if write_homes {
-                    for (group, path, dir) in &homes {
-                        if let Err(e) = refresh_home(group, path, dir) {
-                            eprintln!("rivet: group home {path}: instructions not written: {e}");
-                        }
-                    }
-                }
-                if generation < *ran {
-                    return;
-                }
-                *ran = generation;
-                for m in &members {
-                    if let Err(e) = write_member(m) {
-                        eprintln!("rivet: group member {}: memories prompt not written: {e}", m.path);
-                    }
-                }
-                for p in &others {
-                    clear_member(p);
-                }
+                let mut guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+                let state = guard.get_or_insert_with(SyncState::default);
+                sync_groups(state, generation, &homes, &members, &others);
             })
             .await;
         });
@@ -395,5 +502,52 @@ mod tests {
             assert!(is_home_prompt(slot.head(&slot.render(&home))), "{}", slot.file());
             assert!(!is_member_prompt(slot.head("model = \"o3\"\n")), "{}", slot.file());
         }
+    }
+
+    #[test]
+    fn memory_path_filter_skips_group_notes_only() {
+        let root = Path::new("/tmp/notes/Rivet/groups");
+        assert!(is_memory_path(root, &root.join("group-1/memories/decision.md")));
+        assert!(is_memory_path(root, &root.join("group-1/memories")));
+        assert!(!is_memory_path(root, &root.join("group-1/notes/handoff.md")));
+    }
+
+    #[test]
+    fn sync_rewrites_member_prompts_when_memories_change_and_clears_on_leave() {
+        let base = std::env::temp_dir().join(format!("rivet-group-mem-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let mem_dir = base.join("memories");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        git::git(&["init", "-q"], &repo_str).unwrap();
+
+        let member = Member { group: "g".into(), home: None, path: repo_str.clone(), dir: mem_dir.clone() };
+        let mut state = SyncState::default();
+
+        sync_groups(&mut state, 1, &[], std::slice::from_ref(&member), &[]);
+        let omp = repo.join(Slot::Omp.file());
+        assert!(std::fs::read_to_string(&omp).unwrap().contains("It was empty when this prompt was written."));
+
+        std::fs::write(mem_dir.join("API contract.md"), "Use v2 endpoint.\n").unwrap();
+        sync_groups(&mut state, 2, &[], std::slice::from_ref(&member), &[]);
+        let body = std::fs::read_to_string(&omp).unwrap();
+        assert!(body.contains("## API contract\nUse v2 endpoint."));
+
+        std::fs::write(mem_dir.join("API contract.md"), "Use v3 endpoint.\n").unwrap();
+        sync_groups(&mut state, 3, &[], std::slice::from_ref(&member), &[]);
+        assert!(std::fs::read_to_string(&omp).unwrap().contains("Use v3 endpoint."));
+
+        // Stale generation is ignored.
+        std::fs::write(mem_dir.join("API contract.md"), "Stale.\n").unwrap();
+        sync_groups(&mut state, 2, &[], std::slice::from_ref(&member), &[]);
+        assert!(std::fs::read_to_string(&omp).unwrap().contains("Use v3 endpoint."));
+
+        // Leaving the group clears member prompts.
+        sync_groups(&mut state, 4, &[], &[], std::slice::from_ref(&repo_str));
+        assert!(!omp.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

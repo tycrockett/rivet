@@ -1,8 +1,7 @@
-//! Bolt's shell in Native Shell: the workspace strip, the terminals of each
-//! workspace, and the Rivet palette (⌘;, Bolt's palette) beside them, driving the command
-//! registry and the hub. Settings are Bolt's `settings.json` schema, kept
-//! in this app's own data directory and seeded from Bolt's on first run
-//! (`settings.rs`).
+//! Rivet's shell in Native Shell: the workspace strip, the terminals of each
+//! workspace, and the Rivet palette (⌘;) beside them, driving the command
+//! registry and the hub. Settings are kept in this app's own data
+//! directory (`settings.rs`).
 
 mod changes;
 mod collapse;
@@ -13,6 +12,7 @@ mod group_memory;
 mod hub;
 mod hints;
 mod drag;
+mod import;
 mod keybindings;
 mod mcp;
 mod notes;
@@ -24,7 +24,7 @@ mod prs;
 mod pty;
 pub mod ptyd;
 mod settings;
-pub use settings::adopt_legacy_data_dir;
+pub use import::import_legacy_data;
 mod settings_tab;
 mod sidebar;
 mod state;
@@ -50,14 +50,14 @@ fn native(registry: &mut Registry) {
 
 /// The shell: the strip on the left, the palette right of it when open,
 /// the current workspace's columns on the right, the PR bar above the
-/// columns. The boundaries between them drag (Bolt's `useSplitPane`): the
+/// columns. The boundaries between them drag: the
 /// strip keeps at least 100 points, the palette at least 240 (400 until
 /// dragged), the terminals at least 300, and the widths they are left at
 /// are saved on release.
 #[component]
 pub fn App() -> impl IntoElement {
-    // Bolt's editor theme for NSH's own tokens, before anything reads them.
-    match nsh_base::tokens_of(Some(&theme::BOLT_THEME.tokens_json())) {
+    // The editor theme for NSH's own tokens, before anything reads them.
+    match nsh_base::tokens_of(Some(&theme::THEME.tokens_json())) {
         Ok(tokens) => set_tokens(tokens),
         Err(e) => eprintln!("rivet: the editor theme's tokens: {e}"),
     }
@@ -75,8 +75,8 @@ pub fn App() -> impl IntoElement {
     for path in paths {
         shell.refresh_status(path);
     }
-    let width = signal(saved_width(SIDEBAR_WIDTH_FILE, &[settings::data_dir(), settings::bolt_data_dir()]).unwrap_or(300.0));
-    let palette_width = signal(saved_width(PALETTE_WIDTH_FILE, &[settings::data_dir()]).unwrap_or(400.0));
+    let width = signal(saved_width(SIDEBAR_WIDTH_FILE).unwrap_or(300.0));
+    let palette_width = signal(saved_width(PALETTE_WIDTH_FILE).unwrap_or(400.0));
     view()
         .flex_1()
         .relative()
@@ -121,19 +121,15 @@ pub fn App() -> impl IntoElement {
         .child(hints::overlay(hints))
 }
 
-/// The strip's width (`{ width }`), as Bolt saves it.
+/// The strip's width (`{ width }`).
 const SIDEBAR_WIDTH_FILE: &str = "left-pane-width.json";
 /// The palette's width, saved the same way.
 const PALETTE_WIDTH_FILE: &str = "palette-width.json";
 
-/// The width saved in `file` (`{ width }`) in the first of `dirs` that has
-/// one: the strip's in this app's, else the Electron Bolt's; the palette's
-/// in this app's.
-fn saved_width(file: &str, dirs: &[std::path::PathBuf]) -> Option<f32> {
-    dirs.iter().find_map(|d| {
-        let text = std::fs::read_to_string(d.join(file)).ok()?;
-        serde_json::from_str::<serde_json::Value>(&text).ok()?.get("width")?.as_f64().map(|w| w as f32)
-    })
+/// The width saved in `file` (`{ width }`) in the data directory.
+fn saved_width(file: &str) -> Option<f32> {
+    let text = std::fs::read_to_string(settings::data_dir().join(file)).ok()?;
+    serde_json::from_str::<serde_json::Value>(&text).ok()?.get("width")?.as_f64().map(|w| w as f32)
 }
 
 fn save_width(file: &str, width: f32, what: &str) {
@@ -145,7 +141,7 @@ fn save_width(file: &str, width: f32, what: &str) {
     }
 }
 
-/// Bolt's keybindings (`keybindings.json` merged with the defaults,
+/// The keybindings (`keybindings.json` merged with the defaults,
 /// [`keybindings::load`]) for the commands this shell has; the others
 /// (the editor toggle, search, restart, …) bind nothing yet.
 fn keys(shell: Shell, hub: hub::Hub, hints: hints::Hints, pr: pr_bar::PrBar) {
@@ -155,7 +151,7 @@ fn keys(shell: Shell, hub: hub::Hub, hints: hints::Hints, pr: pr_bar::PrBar) {
     for kb in keybindings::load() {
         let chord = keybindings::chord(&kb.key);
         match kb.command.as_str() {
-            "bolt.palette" => on_key(&chord, move |_| hub.toggle_palette()),
+            "rivet.palette" => on_key(&chord, move |_| hub.toggle_palette()),
             "hints.activate" => on_key_with(&chord, always(), move |_| hints.activate()),
             "sidebar.toggle" => on_key(&chord, move |_| shell.sidebar_open.update(|o| *o = !*o)),
             "pinned.toggle" => on_key(&chord, move |_| shell.cycle_collapse()),
@@ -175,8 +171,7 @@ fn keys(shell: Shell, hub: hub::Hub, hints: hints::Hints, pr: pr_bar::PrBar) {
             // The code text of terminals, files and diffs, wherever the focus is.
             "view.zoomIn" => on_key_with(&chord, always(), move |_| shell.zoom_text(1.0)),
             "view.zoomOut" => on_key_with(&chord, always(), move |_| shell.zoom_text(-1.0)),
-            // ⌘2–⌘9 number the rows on screen; index 0 (⌘1) is Bolt's
-            // fleet view, not here.
+            // ⌘2–⌘9 number the rows on screen; index 0 (⌘1) is not bound.
             "workspace.switchTab" => {
                 let Some(index) = kb.args.as_ref().and_then(|a| a["index"].as_u64()).filter(|i| *i > 0) else { continue };
                 on_key(&chord, move |_| {
@@ -189,10 +184,22 @@ fn keys(shell: Shell, hub: hub::Hub, hints: hints::Hints, pr: pr_bar::PrBar) {
                     }
                 })
             }
+            // Bound only while a terminal has the keys, so Rivet's editors
+            // and inputs keep theirs (Shift+Enter, their newline); `Always`
+            // past the terminal's hidden input; repeating as its keys do.
+            "terminal.sendText" => {
+                let Some(text) = kb.args.as_ref().and_then(|a| a["text"].as_str()).map(str::to_owned) else { continue };
+                effect(move || {
+                    if let Some(id) = shell.key_terminal.get() {
+                        let text = text.clone();
+                        on_key_with(&chord, KeyOptions { repeat: true, ..always() }, move |_| state::pty_write(id, &text));
+                    }
+                });
+            }
             _ => continue,
         };
     }
-    // Not in Bolt's list: the strip's previous / next row.
+    // Not in the keybindings list: the strip's previous / next row.
     on_key("mod+alt+up", move |_| step_workspace(shell, -1));
     on_key("mod+alt+down", move |_| step_workspace(shell, 1));
 }

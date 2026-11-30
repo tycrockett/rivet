@@ -1,4 +1,4 @@
-//! The Settings tab (Bolt's `SettingsTab`, opened by `settings`), with the
+//! The Settings tab (opened by `settings`), with the
 //! settings this shell uses: Open in New Column, the agent command and its
 //! harness, and the keybindings file.
 
@@ -12,7 +12,7 @@ use crate::{
     },
     keybindings,
     state::Shell,
-    theme::{BOLT_THEME, lighten},
+    theme::{THEME, lighten},
 };
 
 fn color(c: u32) -> Hsla {
@@ -21,7 +21,7 @@ fn color(c: u32) -> Hsla {
 
 /// The tab's page: a heading per category, a row per setting.
 pub fn settings_view(shell: Shell) -> AnyElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let open_in_new_column = move || shell.opens_new_column_tracked();
     scroll()
         .flex_1()
@@ -52,7 +52,7 @@ pub fn settings_view(shell: Shell) -> AnyElement {
                 ))
                 .child(row(
                     "Agent harness",
-                    "Which CLI the agent command starts. Headless hops and @bolt run on it, and its hops reopen through the agent command",
+                    "Which CLI the agent command starts. Headless hops and @app run on it, and its hops reopen through the agent command",
                     choice(&Harness::ALL.map(|h| (h, h.id())), move || shell.settings.with(fleet::agent_harness_of), move |h| fleet::set_agent_harness(shell, h)),
                 ))
                 .child(view().h(px(24.0)))
@@ -70,13 +70,13 @@ pub fn settings_view(shell: Shell) -> AnyElement {
 }
 
 fn category(label: &'static str) -> impl IntoElement {
-    text(label.to_uppercase()).text_xs().font_weight(FontWeight::MEDIUM).letter_spacing(px(0.6)).mb_2().text_color(color(BOLT_THEME.vars.fg_muted).opacity(0.7))
+    text(label.to_uppercase()).text_xs().font_weight(FontWeight::MEDIUM).letter_spacing(px(0.6)).mb_2().text_color(color(THEME.vars.fg_muted).opacity(0.7))
 }
 
 /// A setting: its label and description at the left, its control at the
-/// right, within Bolt's `max-w-md`.
+/// right, within a narrow column.
 fn row(label: &'static str, description: &'static str, control: impl IntoElement) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     view()
         .flex_row()
         .items_center()
@@ -94,10 +94,10 @@ fn row(label: &'static str, description: &'static str, control: impl IntoElement
         .child(control)
 }
 
-/// Bolt's boolean setting: a 32×18 track, the accent when on, a 12pt
+/// A boolean setting: a 32×18 track, the accent when on, a 12pt
 /// knob that slides.
 fn toggle(on: impl Fn() -> bool + Clone + 'static, flip: impl Fn() + 'static) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (accent, off, border, fg) = (v.accent, lighten(v.bg, 0.08), v.border, v.fg);
     let knob = on.clone();
     view()
@@ -114,7 +114,7 @@ fn toggle(on: impl Fn() -> bool + Clone + 'static, flip: impl Fn() + 'static) ->
 }
 
 fn button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     view()
         .flex_shrink(0.0)
         .px_3()
@@ -130,7 +130,7 @@ fn button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElemen
 
 /// One of a few values: a row of segments, the current one in the accent.
 fn choice<T: Copy + PartialEq + 'static>(options: &[(T, &'static str)], current: impl Fn() -> T + Clone + 'static, pick: impl Fn(T) + Clone + 'static) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (accent, widget, hover, border, fg) = (v.accent, v.bg_widget, v.bg_hover, v.border, v.fg);
     let mut segments = view().flex_row().flex_shrink(0.0).gap_1();
     for &(value, label) in options {
@@ -151,11 +151,11 @@ fn choice<T: Copy + PartialEq + 'static>(options: &[(T, &'static str)], current:
     segments
 }
 
-/// Bolt's text setting: a one-line field, `placeholder` while empty. What
+/// A text setting: a one-line field, `placeholder` while empty. What
 /// is typed is saved on Enter, when the field loses focus, and when the
 /// tab closes; Escape puts back what was saved.
 fn text_field(value: String, placeholder: String, save: impl Fn(&str) + 'static) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let saved = signal(value.clone());
     let draft = signal(value);
     let save = std::rc::Rc::new(move || {

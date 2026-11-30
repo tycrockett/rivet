@@ -1,13 +1,11 @@
-//! Bolt's hub (`src/stores/fleetStore.ts`): the thread the palette shows,
+//! The hub: the thread the palette shows,
 //! the handles a line can address, and open choices. The thread is saved
-//! as Bolt saves it (`hub-thread.json`, `{ entries }`, the last 300), in
+//! (`hub-thread.json`, `{ entries }`, the last 300), in
 //! this app's data directory.
 //!
 //! - [`engine`]: what a sent line does — posts to terminals, headless
-//!   agent hops, Bolt commands and scripts (`fleetStore`'s hop half,
-//!   `boltCommandStore`, `terminalSendStore`).
-//! - [`palette`]: the palette and its cards (`BoltPalette`, `HubCards`,
-//!   `ScriptEditor`).
+//!   agent hops, script commands and scripts.
+//! - [`palette`]: the palette and its cards.
 
 pub mod engine;
 pub mod palette;
@@ -87,7 +85,7 @@ pub struct ChoiceOption {
     pub tone: Option<String>,
 }
 
-/// One entry of the thread (`HubEntry`), in Bolt's JSON shape.
+/// One entry of the thread (`HubEntry`), in its JSON shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum HubEntry {
@@ -113,7 +111,7 @@ pub enum HubEntry {
         from: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delivered: bool,
-        /// The script a Bolt command ran, for its card.
+        /// The script a command ran, for its card.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,7 +190,7 @@ impl HubEntry {
                     steps,
                     status: if running { JobStatus::Failed } else { status },
                     hop,
-                    error: if running { error.or_else(|| Some("Bolt closed while this was running".into())) } else { error },
+                    error: if running { error.or_else(|| Some("Rivet closed while this was running".into())) } else { error },
                 }
             }
             other => other,
@@ -210,9 +208,9 @@ pub fn next_id() -> String {
     format!("hub:{}-{n}", unix_ms() as u64)
 }
 
-/// A Bolt command (`BoltCommand`), from `bolt-commands.json`.
+/// A script command (`ScriptCommand`), from the commands file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BoltCommand {
+pub struct ScriptCommand {
     pub id: String,
     pub name: String,
     pub keyword: String,
@@ -229,7 +227,7 @@ pub struct ComposeSelf {
     pub session_id: Option<String>,
 }
 
-/// The palette while open (`boltPaletteAtom`); `n` remounts it.
+/// The palette while open; `n` remounts it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaletteOpen {
     pub n: u64,
@@ -273,7 +271,7 @@ pub struct Hub {
     pub palette_input: ElementRef,
     /// Whether that input has the focus.
     pub palette_focused: Signal<bool>,
-    pub commands: Signal<Vec<BoltCommand>>,
+    pub commands: Signal<Vec<ScriptCommand>>,
     /// While true a directory change keeps the palette open
     /// (`navigateInPalette`).
     pub navigating: Signal<bool>,
@@ -326,7 +324,7 @@ fn save_thread(entries: &[HubEntry]) {
     }
 }
 
-/// Makes the hub and provides it below: the saved thread, the Bolt
+/// Makes the hub and provides it below: the saved thread, the script
 /// commands, and the rules that tie them to the shell (a debounced save, a
 /// closed palette cancelling choices and finders, a directory change
 /// closing it unless the palette itself navigated).
@@ -393,7 +391,7 @@ pub fn hub() -> Hub {
 }
 
 impl Hub {
-    /// `bolt.palette` (⌘;): opens the palette as Bolt does, speaking as the
+    /// The palette action (⌘;): opens the palette, speaking as the
     /// current workspace, and as its shown terminal when it has one; an
     /// open palette without the focus takes it, and one with it closes.
     pub fn toggle_palette(&self) {
@@ -687,8 +685,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_tags_match_bolts_fnv_hash() {
-        // Bolt's `sessionTag` (node) gives these for the same ids.
+    fn session_tags_match_fnv_hash() {
+        // `session_tag` gives these for the same ids.
         assert_eq!(session_tag("pty-1-1", true), "1hyxdss");
         assert_eq!(session_tag("pty-1-1", false), "xdss");
         assert_eq!(session_tag("pty-1785988222668-3", false), "hr5h");

@@ -1,7 +1,7 @@
-//! Running Bolt command scripts (`src/stores/boltCommandStore.ts`): the
+//! Running command scripts: the
 //! node runner, the targets a node names, the in-app actions mapped onto
 //! the shell, and the ways a line becomes a script run (a keyword, a `#`
-//! script, a `@bolt` chat).
+//! script, a `@app` chat).
 
 use std::{cell::RefCell, collections::HashMap, future::Future, pin::Pin, time::Duration};
 
@@ -22,7 +22,7 @@ use super::{
     hop::{HopResult, HopSpec, Role, fork_from, is_cancelled, kill_hops, mark_cancelled, run_hop},
     send::{self, Readiness, dispatch_to_terminals, readiness, status_by_session},
     types::{
-        BoltNode, FetchMode, FetchType, IfOp, InAppAction, SendMode, Var, Vars, answer_tail, fill, fill_plain, list_of, match_command, new_id, palette_safe,
+        ScriptNode, FetchMode, FetchType, IfOp, InAppAction, SendMode, Var, Vars, answer_tail, fill, fill_plain, list_of, match_command, new_id, palette_safe,
         parse_answer, parse_script, truthy,
     },
 };
@@ -581,10 +581,10 @@ async fn fetch_node(
 
 // ---- running nodes ---------------------------------------------------------------
 
-fn label(node: &BoltNode, vars: &Vars) -> String {
+fn label(node: &ScriptNode, vars: &Vars) -> String {
     let f = |t: &str| fill_plain(t, vars);
     match node {
-        BoltNode::InApp { action, args, .. } => {
+        ScriptNode::InApp { action, args, .. } => {
             let name = match action {
                 InAppAction::CreateWorktrees => "createWorktrees",
                 InAppAction::StartAgents => "startAgents",
@@ -596,7 +596,7 @@ fn label(node: &BoltNode, vars: &Vars) -> String {
             let which = args.get("target").filter(|t| !t.is_empty()).or_else(|| args.get("command")).map_or("", String::as_str);
             format!("{name} {}", f(which)).trim().to_owned()
         }
-        BoltNode::Fetch { mode, target, into, as_, .. } => format!(
+        ScriptNode::Fetch { mode, target, into, as_, .. } => format!(
             "ask{}{}",
             if *mode == FetchMode::Fresh { String::new() } else { format!(" {}", f(target)) },
             match into {
@@ -604,10 +604,10 @@ fn label(node: &BoltNode, vars: &Vars) -> String {
                 None => String::new(),
             }
         ),
-        BoltNode::Send { target, text, .. } => format!("send {}: {}", f(target), f(text)),
-        BoltNode::Read { target, .. } => format!("read {}", f(target)),
-        BoltNode::ForEach { item, over, .. } => format!("for each {item} in {over}"),
-        BoltNode::If { var, op, value, .. } => format!(
+        ScriptNode::Send { target, text, .. } => format!("send {}: {}", f(target), f(text)),
+        ScriptNode::Read { target, .. } => format!("read {}", f(target)),
+        ScriptNode::ForEach { item, over, .. } => format!("for each {item} in {over}"),
+        ScriptNode::If { var, op, value, .. } => format!(
             "if {var} {}{}",
             match op {
                 IfOp::Empty => "empty",
@@ -616,9 +616,9 @@ fn label(node: &BoltNode, vars: &Vars) -> String {
             },
             if *op == IfOp::Equals { format!(" {value}") } else { String::new() }
         ),
-        BoltNode::Approve { .. } => "approve".into(),
-        BoltNode::Alert { .. } => "alert".into(),
-        BoltNode::Set { into, .. } => format!("set {into}"),
+        ScriptNode::Approve { .. } => "approve".into(),
+        ScriptNode::Alert { .. } => "alert".into(),
+        ScriptNode::Set { into, .. } => format!("set {into}"),
     }
 }
 
@@ -632,7 +632,7 @@ fn notify(title: &str, body: &str) {
 
 /// Runs `nodes` in order; a failing node closes its step failed and stops
 /// the rest (`runNodes`).
-fn run_nodes<'a>(hub: Hub, job_id: &'a str, nodes: &'a [BoltNode], vars: &'a mut Vars) -> Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
+fn run_nodes<'a>(hub: Hub, job_id: &'a str, nodes: &'a [ScriptNode], vars: &'a mut Vars) -> Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
     Box::pin(async move {
         for node in nodes {
             if is_cancelled(job_id) {
@@ -648,13 +648,13 @@ fn run_nodes<'a>(hub: Hub, job_id: &'a str, nodes: &'a [BoltNode], vars: &'a mut
     })
 }
 
-async fn run_node(hub: Hub, job_id: &str, node: &BoltNode, vars: &mut Vars, at: usize) -> Result<(), String> {
+async fn run_node(hub: Hub, job_id: &str, node: &ScriptNode, vars: &mut Vars, at: usize) -> Result<(), String> {
     match node {
-        BoltNode::InApp { action, args, .. } => {
+        ScriptNode::InApp { action, args, .. } => {
             let reply = in_app(hub, job_id, *action, args, vars).await?;
             close_step(hub, job_id, at, StepStatus::Done, &reply);
         }
-        BoltNode::Fetch { mode, target, prompt, as_, into, .. } => {
+        ScriptNode::Fetch { mode, target, prompt, as_, into, .. } => {
             let v = fetch_node(hub, job_id, *mode, target, prompt, *as_, into.as_deref(), vars).await?;
             let shown = match &v {
                 Var::List(l) => serde_json::to_string(l).unwrap_or_default(),
@@ -665,7 +665,7 @@ async fn run_node(hub: Hub, job_id: &str, node: &BoltNode, vars: &mut Vars, at: 
             }
             close_step(hub, job_id, at, StepStatus::Done, &shown);
         }
-        BoltNode::Send { target, text, mode, into, .. } => {
+        ScriptNode::Send { target, text, mode, into, .. } => {
             let text = fill_plain(text, vars);
             let members = members_of(hub, target, vars)?;
             let reply = if *mode == SendMode::Headless {
@@ -708,7 +708,7 @@ async fn run_node(hub: Hub, job_id: &str, node: &BoltNode, vars: &mut Vars, at: 
             }
             close_step(hub, job_id, at, StepStatus::Done, &reply);
         }
-        BoltNode::Read { target, into, .. } => {
+        ScriptNode::Read { target, into, .. } => {
             let members: Vec<HubMember> = members_of(hub, target, vars)?.into_iter().filter(|m| m.session_id.is_some()).collect();
             if members.is_empty() {
                 return Err(format!("{} has no open terminal", fill_plain(target, vars)));
@@ -719,7 +719,7 @@ async fn run_node(hub: Hub, job_id: &str, node: &BoltNode, vars: &mut Vars, at: 
             }
             close_step(hub, job_id, at, StepStatus::Done, &text);
         }
-        BoltNode::ForEach { over, item, body, .. } => {
+        ScriptNode::ForEach { over, item, body, .. } => {
             let items = list_of(over, vars);
             close_step(hub, job_id, at, StepStatus::Done, &if items.is_empty() { "nothing to run".to_owned() } else { items.join(", ") });
             let name = if item.is_empty() { "item".to_owned() } else { item.clone() };
@@ -734,7 +734,7 @@ async fn run_node(hub: Hub, job_id: &str, node: &BoltNode, vars: &mut Vars, at: 
                 .collect();
             all(tasks).await?;
         }
-        BoltNode::If { var, op, value, then, else_, .. } => {
+        ScriptNode::If { var, op, value, then, else_, .. } => {
             let v = vars.get(var.as_str());
             let yes = match op {
                 IfOp::Equals => v.map(Var::text).unwrap_or_default() == fill_plain(value, vars),
@@ -754,17 +754,17 @@ async fn run_node(hub: Hub, job_id: &str, node: &BoltNode, vars: &mut Vars, at: 
             close_step(hub, job_id, at, StepStatus::Done, &reply);
             run_nodes(hub, job_id, if yes { then } else { else_ }, vars).await?;
         }
-        BoltNode::Set { into, value, .. } => {
+        ScriptNode::Set { into, value, .. } => {
             let v = fill_plain(value, vars);
             vars.insert(into.clone(), Var::Str(v.clone()));
             close_step(hub, job_id, at, StepStatus::Done, &v);
         }
-        BoltNode::Alert { say, .. } => {
+        ScriptNode::Alert { say, .. } => {
             let say = fill_plain(say, vars);
-            notify("Bolt", &say);
+            notify("Rivet", &say);
             close_step(hub, job_id, at, StepStatus::Done, &say);
         }
-        BoltNode::Approve { say, .. } => {
+        ScriptNode::Approve { say, .. } => {
             let say = fill_plain(say, vars);
             patch_job(hub, job_id, |j| {
                 if let Some(s) = j.steps.get_mut(at) {
@@ -812,7 +812,7 @@ async fn run_script(hub: Hub, label: String, script: String, text: String, mut v
     finish_job(hub, &job_id, result.err().map(|e| if e.is_empty() { "failed".to_owned() } else { e }));
 }
 
-// ---- @bolt ------------------------------------------------------------------------
+// ---- @app -------------------------------------------------------------------------
 
 fn finish_hop(hub: Hub, job_id: &str, at: usize, hop: &HopResult, cwd: &str) {
     let said = hop.text.trim().split('\n').next_back().unwrap_or_default().to_owned();
@@ -828,9 +828,9 @@ fn finish_hop(hub: Hub, job_id: &str, at: usize, hop: &HopResult, cwd: &str) {
     });
 }
 
-/// `@bolt …` (`chatBoltAtom`): a leading @terminal forks its agent; a
+/// `@app …`: a leading @terminal forks its agent; a
 /// @workspace or no handle is a fresh session there.
-pub async fn chat_bolt(hub: Hub, text: String) {
+pub async fn chat_app(hub: Hub, text: String) {
     let all = targets(hub.shell);
     let handles: Vec<String> = all.iter().map(|t| t.handle.clone()).collect();
     let post = parse_post(&text, &handles);
@@ -840,7 +840,7 @@ pub async fn chat_bolt(hub: Hub, text: String) {
     }
     let job_id = new_id("run:");
     let to = post.to.clone();
-    hub.post(new_job(job_id.clone(), post.body.trim().to_owned(), to.as_ref().map_or("bolt".to_owned(), |t| format!("bolt @{t}")), Some("bolt".into()), None, Vec::new()));
+    hub.post(new_job(job_id.clone(), post.body.trim().to_owned(), to.as_ref().map_or("app".to_owned(), |t| format!("app @{t}")), Some("rivet".into()), None, Vec::new()));
     let fail = |error: String| finish_job(hub, &job_id, Some(error));
     let cwd = hub.shell.directory();
     let mut run_in = cwd.clone();
@@ -861,7 +861,7 @@ pub async fn chat_bolt(hub: Hub, text: String) {
     let hop = run_hop(
         &run_in,
         &format!(
-            "You are driving the Bolt IDE open at {cwd}. Do this using only the tools of the bolt MCP server, passing cwd \"{cwd}\". A \"tab\" means a workspace tab on its own branch and worktree: create whichever of the three is missing, with createWorktrees. Then reply with one line saying what you did:\n\n{prompt}"
+            "You are driving the Rivet app open at {cwd}. Do this using only the tools of the rivet MCP server, passing cwd \"{cwd}\". A \"tab\" means a workspace tab on its own branch and worktree: create whichever of the three is missing, with createWorktrees. Then reply with one line saying what you did:\n\n{prompt}"
         ),
         spec,
         Some(&job_id),
@@ -870,8 +870,8 @@ pub async fn chat_bolt(hub: Hub, text: String) {
     finish_hop(hub, &job_id, at, &hop, &run_in);
 }
 
-/// A reply typed under a `@bolt` job (`replyBoltAtom`).
-pub async fn reply_bolt(hub: Hub, job_id: String, text: String) {
+/// A reply typed under a `@app` job.
+pub async fn reply_app(hub: Hub, job_id: String, text: String) {
     let job = hub.thread.with_untracked(|t| {
         t.iter().find_map(|e| match e {
             HubEntry::Job { id, hop, status, .. } if *id == job_id => Some((hop.clone(), *status)),
@@ -905,7 +905,7 @@ fn self_ref(self_: &ComposeSelf) -> String {
     }
 }
 
-/// Returns true when the text named a Bolt command, so the caller does not
+/// Returns true when the text named a command, so the caller does not
 /// also deliver it (`tryRun`).
 pub fn try_run(hub: Hub, text: &str, self_: Option<&ComposeSelf>) -> bool {
     let handles: Vec<String> = targets(hub.shell).into_iter().map(|t| t.handle).collect();
@@ -937,8 +937,8 @@ pub fn try_run(hub: Hub, text: &str, self_: Option<&ComposeSelf>) -> bool {
     true
 }
 
-/// A post or a Bolt command from the board (`submitBoltAtom`).
-pub fn submit_bolt(hub: Hub, text: String) {
+/// A post or a command from the board.
+pub fn submit_rivet(hub: Hub, text: String) {
     if super::is_script(&text) {
         let t = text.trim().to_owned();
         super::spawn_root(run_script(hub, "board".into(), t.clone(), t, HashMap::from([("input".to_owned(), Var::Str(String::new()))])));
@@ -962,14 +962,14 @@ pub fn compose_send(hub: Hub, text: String, self_: ComposeSelf) {
         return;
     }
     if text.starts_with('@') {
-        return submit_bolt(hub, text);
+        return submit_rivet(hub, text);
     }
     let addressed = format!("@{} {text}", self_.handle);
     if try_run(hub, &addressed, Some(&self_)) {
         return;
     }
     match self_.session_id {
-        Some(session_id) => super::spawn_root(fleet::bolt_fork(hub, session_id, text)),
+        Some(session_id) => super::spawn_root(fleet::rivet_fork(hub, session_id, text)),
         None => super::spawn_root(submit_post(hub, addressed)),
     }
 }

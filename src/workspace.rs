@@ -1,5 +1,4 @@
-//! The workspace strip's rules, ported from Bolt's
-//! `src/services/workspaces/workspaceActions.ts` with the same index
+//! The workspace strip's rules, with these index
 //! semantics: the active tab is the one whose path is the current
 //! directory, pinned rows come first, and the stored `tabs` order is the
 //! drawn order (grouped, groups in `groups` order, ungrouped last).

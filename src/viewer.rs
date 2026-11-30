@@ -1,5 +1,5 @@
 //! A file tab for the files edited in place (notes, `keybindings.json`,
-//! what the MCP `openFile` shows; Bolt's Monaco file and diff tabs): the file
+//! what the MCP `openFile` shows): the file
 //! in nsh-base's `Editor`, saved as it is typed, or its changes against
 //! `HEAD` in its `DiffView`; and the diff tab of the MCP `openDiff`, the
 //! file as it was against the text proposed for it.
@@ -12,7 +12,7 @@ use nsh_core::prelude::*;
 use crate::{
     git,
     state::{Doc, DocMode, Shell, shell},
-    theme::BOLT_THEME,
+    theme::THEME,
 };
 
 /// Files past this size are not opened: the viewer holds the whole text.
@@ -29,8 +29,8 @@ thread_local! {
     static OPEN: RefCell<HashMap<u64, (Rc<RefCell<Option<String>>>, String)>> = RefCell::new(HashMap::new());
 }
 
-/// Whether file tab `id` holds typing not yet written (Bolt's `isDirty`;
-/// here it lasts the 400 ms before the save).
+/// Whether file tab `id` holds typing not yet written;
+/// it lasts the 400 ms before the save.
 pub fn is_dirty(id: u64) -> bool {
     OPEN.with(|o| o.borrow().get(&id).is_some_and(|(pending, _)| pending.borrow().is_some()))
 }
@@ -77,7 +77,7 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
         return proposal_view(shell, id, doc, rel, language).into_element();
     }
     let loaded = signal(None::<Result<Loaded, String>>);
-    // Saved 400 ms after typing stops (Bolt saves on ⌘S; here nothing
+    // Saved 400 ms after typing stops (nothing
     // asks), and at once if the tab goes away before then.
     let pending = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
     OPEN.with(|o| o.borrow_mut().insert(id, (pending.clone(), path.clone())));
@@ -152,7 +152,7 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
             }
         });
     });
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (bg, muted) = (v.bg, v.fg_muted);
 
     let body = dynamic(move || {
@@ -209,12 +209,12 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
         .into_element()
 }
 
-/// The diff tab of a [`crate::state::Proposal`] (Bolt's `diff` tab): the file
+/// The diff tab of a [`crate::state::Proposal`]: the file
 /// as it was when the tab opened against the text proposed for it, Split or
 /// Unified. Nothing is read from or written to the file.
 fn proposal_view(shell: Shell, id: u64, doc: Memo<Option<Doc>>, rel: String, language: String) -> impl IntoElement {
     let mode = computed(move || doc.with(|d| d.as_ref().map_or(DocMode::Diff { unified: false }, |d| d.mode)));
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (bg, muted) = (v.bg, v.fg_muted);
     let body = dynamic(move || {
         let layout = if matches!(mode.get(), DocMode::Diff { unified: true }) { DiffLayout::Unified } else { DiffLayout::Split };
@@ -254,7 +254,7 @@ fn proposal_view(shell: Shell, id: u64, doc: Memo<Option<Doc>>, rel: String, lan
 /// File / Diff, and Split / Unified while the diff shows (always for a
 /// proposal, which has no file to switch to).
 fn mode_switch(shell: Shell, id: u64, mode: Memo<DocMode>, proposal: bool) -> impl IntoElement {
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (fg, muted, widget) = (v.fg, v.fg_muted, v.bg_widget);
     let pill = move |label: &'static str, on: fn(DocMode) -> bool, to: DocMode| {
         text(label)

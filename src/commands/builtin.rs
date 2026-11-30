@@ -1,6 +1,5 @@
-//! Built-in and terminal-kind handlers, ported from Bolt's
-//! `commandHandlers/{tabCommand,bookmarkCommand,directoryCommand,terminalCommand}.ts`
-//! and `useCommandExecution`'s `directCommand`.
+//! Built-in and terminal-kind handlers: the tab, bookmark, directory and
+//! terminal commands, and the direct commands.
 
 use std::{path::Path, time::Duration};
 
@@ -85,7 +84,7 @@ pub fn tab(ctx: &Ctx) -> Result {
             let name = Some(rest(1)).filter(|n| !n.is_empty()).or_else(|| here.and_then(|t| group_key(t, &s.groups).map(str::to_owned)));
             match name {
                 None => ctx.add_error("tabSession", "Usage: tab session <group-name>"),
-                Some(n) => ctx.add_error("tabSession", format!("{n}'s group session runs only in the Electron Bolt for now")),
+                Some(n) => ctx.add_error("tabSession", format!("{n}'s group session is not available in Rivet")),
             }
         }
         Some("rm") => {
@@ -125,13 +124,13 @@ pub fn tab(ctx: &Ctx) -> Result {
     Ok(())
 }
 
-/// `bm add <name>`, `bm list`, `bm rm <name>`. `bm` and `bm go` open Bolt's
+/// `bm add <name>`, `bm list`, `bm rm <name>`. `bm` and `bm go` open a
 /// bookmark view, which this shell does not have.
 pub fn bookmark(ctx: &Ctx) -> Result {
     let shell = ctx.shell;
     let name = ctx.args.get(1).cloned();
     match ctx.args.first().map(String::as_str) {
-        None | Some("go") => Err("The bookmark view runs only in the Electron Bolt for now".into()),
+        None | Some("go") => Err("Rivet has no bookmark view".into()),
         Some("add") => {
             let name = name.ok_or("No bookmark name provided")?;
             let dir = ctx.directory.clone();
@@ -175,7 +174,7 @@ pub fn help(ctx: &Ctx) -> Result {
         section(Kind::BuiltIn, "built-in"),
         section(Kind::Terminal, "terminal"),
         format!("custom: {}", custom.join(" ")),
-        "git <args> passes through; :cmd [*N] runs cmd in N new terminals; (name) runs only in the Electron Bolt".into(),
+        "git <args> passes through; :cmd [*N] runs cmd in N new terminals; (name) is not available in Rivet".into(),
     ]
     .join("\n"),);
     Ok(())
@@ -204,8 +203,7 @@ pub fn diff(ctx: &Ctx) -> Result {
 }
 
 /// `browser [url]` (`webCommand`): a web tab here, on `url` or blank;
-/// `browser <url> -o` hands it to the system browser instead (Bolt asks
-/// which browser window).
+/// `browser <url> -o` hands it to the system browser instead.
 pub fn browser(ctx: &Ctx) -> Result {
     let url = ctx.positional().map(crate::web::to_url);
     if ctx.flag(&["--open", "-o"]) {
@@ -316,10 +314,10 @@ async fn change_directory(ctx: &Ctx, arg: &str) -> Result {
     listing(ctx, path).await
 }
 
-/// Where `notes` keeps its files: the Electron Bolt's `notes` folder, so
-/// both apps show the same notes.
+/// Where `notes` keeps its files: the `directory-notes` folder of Rivet's
+/// data directory.
 fn notes_dir() -> std::path::PathBuf {
-    crate::settings::bolt_data_dir().join("notes")
+    crate::settings::data_dir().join("directory-notes")
 }
 
 /// `notesCommand`: `notes` opens this directory's notes (made with its
@@ -362,11 +360,11 @@ pub async fn notes(ctx: &Ctx) -> Result {
     Ok(())
 }
 
-/// `settings` opens the Settings tab (Bolt's footer gear); `settings set`
+/// `settings` opens the Settings tab; `settings set`
 /// and `settings list` are not here.
 pub fn settings(ctx: &Ctx) -> Result {
     if !ctx.args.is_empty() {
-        return Err("'settings set' and 'settings list' run only in the Electron Bolt; 'settings' opens the Settings tab".into());
+        return Err("'settings set' and 'settings list' are not available in Rivet; 'settings' opens the Settings tab".into());
     }
     ctx.shell.open_settings();
     Ok(())

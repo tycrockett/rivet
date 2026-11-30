@@ -1,6 +1,5 @@
-//! The terminal tools of Bolt's MCP bridge: `sendToTerminals`
-//! (`handleSendToTerminals`) and `startAgents` (`handleStartAgents` in
-//! `useMcpBridge.ts`).
+//! The terminal tools of Rivet's MCP server: `sendToTerminals` and
+//! `startAgents`.
 
 use std::collections::HashSet;
 

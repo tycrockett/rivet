@@ -73,7 +73,7 @@ pub const AGENT_HARNESS_KEY: &str = "agentHarness";
 
 /// The harness the agent command is known to start: `settings.agentHarness`,
 /// else the one the command runs by name, else claude for the default `c`
-/// (Bolt's alias for it). None for an alias of the user's own.
+/// (the alias for it). None for an alias of the user's own.
 fn known_harness(s: &Settings) -> Option<Harness> {
     let set = s.extra.get(AGENT_HARNESS_KEY).and_then(|v| v.as_str()).and_then(Harness::from_id);
     let named = || match s.extra.get(AGENT_COMMAND_KEY).and_then(|v| v.as_str()).map(str::trim).filter(|c| !c.is_empty()) {
@@ -269,8 +269,8 @@ pub async fn run_job(hub: Hub, member: &HubMember, ask: String, prompt: String, 
 }
 
 /// The clicked terminal's own context does the work, in a fork, so nothing
-/// lands on its screen (`boltForkAtom`).
-pub async fn bolt_fork(hub: Hub, session_id: String, text: String) {
+/// lands on its screen.
+pub async fn rivet_fork(hub: Hub, session_id: String, text: String) {
     let Some(member) = hub_members(hub.shell).into_iter().find(|m| m.session_id.as_deref() == Some(&session_id)) else { return };
     let all = targets(hub.shell);
     let handles: Vec<String> = all.iter().map(|t| t.handle.clone()).collect();
@@ -329,6 +329,24 @@ pub fn reveal_member(hub: Hub, cwd: &str, session_id: Option<&str>) {
     hub.palette.set(None);
 }
 
+/// Switches to `cwd`, opening a terminal there first when it has no tab yet,
+/// and closes the palette.
+pub fn open_workspace(hub: Hub, cwd: &str) {
+    let shell = hub.shell;
+    let shown = shell.columns.with_untracked(|c| c.get(cwd).and_then(crate::panes::Columns::shown));
+    let session = match shown {
+        Some(id) => shell.terms.with_untracked(|ts| ts.iter().find(|t| t.id == id).map(|t| t.session_id.clone())),
+        None => match open_workspace_terminal(shell, cwd) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                hub.post(say_error(ME, e));
+                return;
+            }
+        },
+    };
+    reveal_member(hub, cwd, session.as_deref());
+}
+
 // ---- posting ----------------------------------------------------------------
 
 thread_local! {
@@ -363,6 +381,34 @@ pub async fn submit_post(hub: Hub, text: String) {
         for member in &target.members {
             deliver(hub, member, &steps);
         }
+    }
+}
+
+/// A post addressed by workspace path (such as `@group all …` or
+/// `@group home …`), typed into each matching workspace's terminal through the
+/// same board-ref and step-splitting path as [`submit_post`].
+pub fn submit_to_paths(hub: Hub, text: String, body: String, paths: Vec<String>) {
+    let all = targets(hub.shell);
+    hub.post(say(ME, text));
+    let body = body.trim();
+    if body.is_empty() {
+        return;
+    }
+    let members: Vec<&HubMember> = paths
+        .iter()
+        .filter_map(|p| {
+            all.iter()
+                .find(|t| t.kind == crate::hub::TargetKind::Workspace && t.path.as_deref() == Some(p.as_str()))
+                .and_then(|t| t.members.first())
+        })
+        .collect();
+    if members.is_empty() {
+        hub.post(say(ME, "No member matched."));
+        return;
+    }
+    let steps = hub.thread.with_untracked(|t| split_steps(&expand_board_refs(body, t, &all)));
+    for member in members {
+        deliver(hub, member, &steps);
     }
 }
 

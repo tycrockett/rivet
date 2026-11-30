@@ -1,7 +1,7 @@
-//! What a palette line does once sent (`fleetStore`'s hops and posts,
-//! `boltCommandStore`, `terminalSendStore`, `services/boltCommands/types`).
+//! What a palette line does once sent: hops and posts, script commands,
+//! sends to terminals.
 //!
-//! - [`types`]: Bolt command scripts: nodes, parser, pure helpers.
+//! - [`types`]: script commands: nodes, parser, pure helpers.
 //! - [`script`]: the node runner and the ways a line becomes a run.
 //! - [`fleet`]: posts to terminals, board notes, jobs, what comes back.
 //! - [`hop`]: headless agent hops, on any [`agents::Harness`].
@@ -22,7 +22,7 @@ use nsh_core::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{BoltCommand, ComposeSelf, Hub};
+use super::{ScriptCommand, ComposeSelf, Hub};
 use crate::settings;
 
 pub use types::match_command;
@@ -31,7 +31,7 @@ pub use types::match_command;
 /// label }`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TermStatus {
-    /// Bolt's names: `idle` at the shell's prompt, `working` while
+    /// The names: `idle` at the shell's prompt, `working` while
     /// something runs in front of it (or an agent rests at its prompt),
     /// `agent` while an agent streams output.
     pub status: String,
@@ -97,29 +97,24 @@ pub fn terminal_status(id: u64) -> TermStatus {
     agents::status_of(id)
 }
 
-const COMMANDS_FILE: &str = "bolt-commands.json";
+const COMMANDS_FILE: &str = "commands.json";
 
 fn commands_path() -> PathBuf {
     settings::data_dir().join(COMMANDS_FILE)
-}
-
-/// Bolt's own commands file, which seeds ours on first run.
-fn bolt_commands_path() -> PathBuf {
-    settings::bolt_data_dir().join(COMMANDS_FILE)
 }
 
 fn str_of(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
 }
 
-fn read_commands(path: &PathBuf) -> Option<Vec<BoltCommand>> {
+fn read_commands(path: &PathBuf) -> Option<Vec<ScriptCommand>> {
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     Some(
         saved
             .get("commands")?
             .as_array()?
             .iter()
-            .map(|c| BoltCommand {
+            .map(|c| ScriptCommand {
                 id: Some(str_of(c, "id")).filter(|i| !i.is_empty()).unwrap_or_else(|| types::new_id("cmd")),
                 name: str_of(c, "name"),
                 keyword: str_of(c, "keyword"),
@@ -130,22 +125,21 @@ fn read_commands(path: &PathBuf) -> Option<Vec<BoltCommand>> {
     )
 }
 
-/// The Bolt commands, from `bolt-commands.json` (`initBoltCommands`): this
-/// app's own file, else Bolt's.
-pub fn load_commands() -> Vec<BoltCommand> {
+/// The script commands, from `commands.json`.
+pub fn load_commands() -> Vec<ScriptCommand> {
     if ROOT.get().is_none() {
         ROOT.set(Some(Owner::current()));
     }
-    read_commands(&commands_path()).or_else(|| read_commands(&bolt_commands_path())).unwrap_or_default()
+    read_commands(&commands_path()).unwrap_or_default()
 }
 
 #[derive(Serialize)]
 struct SavedCommands<'a> {
-    commands: &'a [BoltCommand],
+    commands: &'a [ScriptCommand],
 }
 
-/// Writes the commands as Bolt writes them (`flushBoltCommands`).
-pub fn save_commands(commands: &[BoltCommand]) {
+/// Writes the commands to `commands.json`.
+pub fn save_commands(commands: &[ScriptCommand]) {
     let path = commands_path();
     let write = || -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
@@ -156,12 +150,12 @@ pub fn save_commands(commands: &[BoltCommand]) {
         std::fs::rename(tmp, &path)
     };
     if let Err(e) = write() {
-        eprintln!("rivet: could not save the Bolt commands: {e}");
+        eprintln!("rivet: could not save the commands: {e}");
     }
 }
 
 /// Starts what runs beside the hub for as long as the app does: the save of
-/// edited Bolt commands (debounced 500 ms, as Bolt does) and the poll that
+/// edited script commands (debounced 500 ms) and the poll that
 /// types held lines into terminals and brings back what they answer. Call
 /// once, from the root, after the hub is provided.
 pub fn start(hub: Hub) {
@@ -202,9 +196,9 @@ pub fn create_words() -> Vec<(&'static str, &'static str)> {
     types::CREATE_OBJECTS.iter().map(|o| (o.name, o.hint)).chain(types::CREATE_WORDS.iter().copied()).collect()
 }
 
-/// A post or a Bolt command from the board (`submitBoltAtom`).
-pub fn submit_bolt(hub: Hub, text: String) {
-    script::submit_bolt(hub, text);
+/// A post or a script command from the board.
+pub fn submit_rivet(hub: Hub, text: String) {
+    script::submit_rivet(hub, text);
 }
 
 /// A line sent as `self_` (`composeSendAtom`).
@@ -212,9 +206,9 @@ pub fn compose_send(hub: Hub, text: String, self_: ComposeSelf) {
     script::compose_send(hub, text, self_);
 }
 
-/// `@bolt …` (`chatBoltAtom`).
-pub fn chat_bolt(hub: Hub, text: String) {
-    spawn_root(script::chat_bolt(hub, text));
+/// `@app …`.
+pub fn chat_app(hub: Hub, text: String) {
+    spawn_root(script::chat_app(hub, text));
 }
 
 /// A job card's Cancel (`cancelJobAtom`).
@@ -228,9 +222,9 @@ pub fn continue_approval(hub: Hub, job_id: &str, at: usize) {
     script::continue_approval(job_id, at);
 }
 
-/// A reply typed under a `@bolt` job (`replyBoltAtom`).
-pub fn reply_bolt(hub: Hub, job_id: &str, text: String) {
-    spawn_root(script::reply_bolt(hub, job_id.to_owned(), text));
+/// A reply typed under a `@app` job.
+pub fn reply_app(hub: Hub, job_id: &str, text: String) {
+    spawn_root(script::reply_app(hub, job_id.to_owned(), text));
 }
 
 /// A job's hop picked up in a terminal (`openHopAtom`).
@@ -247,6 +241,16 @@ pub fn deliver_job(hub: Hub, job_id: &str) {
 /// Leaves the palette for that terminal (`revealMemberAtom`).
 pub fn reveal_member(hub: Hub, cwd: &str, session_id: Option<&str>) {
     fleet::reveal_member(hub, cwd, session_id);
+}
+
+/// Switches to `cwd`, opening a terminal there first when it has no tab yet.
+pub fn open_workspace(hub: Hub, cwd: &str) {
+    fleet::open_workspace(hub, cwd);
+}
+
+/// Delivers `body` to each workspace in `paths`, recording `text` in the thread.
+pub fn submit_to_paths(hub: Hub, text: String, body: String, paths: Vec<String>) {
+    fleet::submit_to_paths(hub, text, body, paths);
 }
 
 /// `{:name}`s of a palette line run as a board job and spliced in

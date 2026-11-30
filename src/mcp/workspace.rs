@@ -1,7 +1,6 @@
-//! The workspace tools of Bolt's MCP server, ported from
-//! `src/hooks/useMcpBridge.ts` (`handleGetWorkspaceTabs`, `handleRunCommand`,
-//! `handleCreateWorktrees`, `handleSetTabGroup`, `handleCloseTabs`) and
-//! `mcpServer.js` (`getWorkspaceFolders`, which Bolt answers in main).
+//! The workspace tools of Rivet's MCP server: `getWorkspaceFolders`,
+//! `getWorkspaceTabs`, `runCommand`, `createWorktrees`, `setTabGroup` and
+//! `closeTabs`.
 
 use serde_json::{Value, json};
 
@@ -14,7 +13,7 @@ use crate::{
     workspace::{group_key, regroup},
 };
 
-/// `MCP_COMMANDS`: the verbs `runCommand` may run — the rest of the registry
+/// The verbs `runCommand` may run — the rest of the registry
 /// deletes, commits or merges, and wants a human at the keyboard.
 const MCP_COMMANDS: &[&str] = &["new", "go", "tab", "edit", "delete", "browser"];
 
@@ -30,7 +29,7 @@ pub async fn call(shell: Shell, name: &str, args: &Value) -> Option<ToolResult> 
     })
 }
 
-/// `trimSlash`: a path as the tools compare it.
+/// A path as the tools compare it: trimmed, without a trailing slash.
 fn trim_slash(v: Option<&Value>) -> String {
     let s = v.and_then(Value::as_str).unwrap_or("").trim();
     if s.len() > 1 { s.trim_end_matches('/').to_owned() } else { s.to_owned() }
@@ -42,7 +41,7 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `pathsOf`: the `paths` argument, trimmed and de-duplicated.
+/// The `paths` argument, trimmed and de-duplicated.
 fn paths_of(args: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for p in str_list(args.get("paths")) {
@@ -58,15 +57,15 @@ fn quoted(cmds: &[String]) -> String {
     cmds.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ")
 }
 
-/// Bolt's workspace folders are `[settings.directory]`.
+/// The workspace folders are `[settings.directory]`.
 fn workspace_folders(shell: Shell) -> String {
     let dir = shell.directory();
     let name = dir.rsplit('/').find(|s| !s.is_empty()).unwrap_or("").to_owned();
     json!([{ "uri": format!("file://{dir}"), "name": name }]).to_string()
 }
 
-/// `getBranchStatus` plus the worktree facts of `getWorktreeContext` and
-/// `getRepoName`, read fresh from one `git status --porcelain=v2 --branch`.
+/// The branch status plus the worktree facts and the repo name of a tab,
+/// read fresh from one `git status --porcelain=v2 --branch`.
 fn tab_git_state(path: &str) -> Value {
     let mut v = json!({
         "exists": true, "inGit": false, "branch": null, "detached": false, "hasCommits": false,
@@ -117,7 +116,7 @@ fn tab_git_state(path: &str) -> Value {
     v
 }
 
-/// `handleGetWorkspaceTabs`.
+/// `getWorkspaceTabs`.
 async fn workspace_tabs(shell: Shell) -> String {
     let s = shell.settings.get_untracked();
     let rows: Vec<(Tab, bool)> = s.pinned.iter().map(|t| (t.clone(), true)).chain(s.tabs.iter().map(|t| (t.clone(), false))).collect();
@@ -167,7 +166,7 @@ async fn workspace_tabs(shell: Shell) -> String {
     json!({ "directory": s.directory, "groups": s.groups, "tabs": tabs }).to_string()
 }
 
-/// `handleRunCommand`: the batch runs in order in the open workspace and
+/// `runCommand`: the batch runs in order in the open workspace and
 /// stops at the first failure.
 async fn run_command(shell: Shell, args: &Value) -> ToolResult {
     let directory = trim_slash(args.get("cwd"));
@@ -226,7 +225,7 @@ async fn run_command(shell: Shell, args: &Value) -> ToolResult {
     Ok(text)
 }
 
-/// `handleCreateWorktrees`: the headless sibling of `new <name> -bw` — the
+/// `createWorktrees`: the headless sibling of `new <name> -bw` — the
 /// user stays where they are.
 async fn create_worktrees(shell: Shell, args: &Value) -> ToolResult {
     let directory = trim_slash(args.get("cwd"));
@@ -264,7 +263,7 @@ async fn create_worktrees(shell: Shell, args: &Value) -> ToolResult {
     Ok(json!({ "directory": directory, "group": group, "created": created }).to_string())
 }
 
-/// `handleSetTabGroup`: all-or-nothing; a path that is not a regular tab
+/// `setTabGroup`: all-or-nothing; a path that is not a regular tab
 /// refuses the call.
 fn set_tab_group(shell: Shell, args: &Value) -> ToolResult {
     let paths = paths_of(args);
@@ -305,7 +304,7 @@ fn set_tab_group(shell: Shell, args: &Value) -> ToolResult {
     })
 }
 
-/// `handleCloseTabs`: the tabs leave the strip; their worktrees, branches
+/// `closeTabs`: the tabs leave the strip; their worktrees, branches
 /// and terminals stay as they are.
 fn close_tabs(shell: Shell, args: &Value) -> ToolResult {
     let paths = paths_of(args);

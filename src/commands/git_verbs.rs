@@ -1,10 +1,10 @@
-//! The remaining git verbs, ported from Bolt's `commandHandlers/{commit,
-//! branch,del,update,stash,status}Command.ts` and the `src/services/git/`
-//! functions behind them. Each runs the same git invocations in the same
-//! order and reports the same text; a result Bolt draws as a card (a git
+//! The remaining git verbs, ported from the
+//! commit, branch, del, update, stash and status command handlers and the
+//! git service functions behind them. Each runs the same git invocations in the same
+//! order and reports the same text; a result drawn as a card (a git
 //! message, a conflict list, the status lists) is plain text here.
 //!
-//! Where Bolt opens a view this app has no counterpart of (a diff tab, the
+//! Where a view is opened that this app has no counterpart of (a diff tab, the
 //! close-tab modal, the AI client) the nearest thing is done instead and
 //! the file says so at that spot.
 
@@ -53,7 +53,7 @@ async fn worktree_for_branch(dir: &str, branch: &str) -> git::Result<Option<Stri
 }
 
 /// A `git-message` result: `icon` (a `gitMessageIconMap` key), the message,
-/// and a detail Bolt draws faint at the right edge. The text carries the
+/// and a detail drawn faint at the right edge. The text carries the
 /// detail too, for anything that reads results as text.
 fn git_message(ctx: &Ctx, key: &str, icon: &str, message: impl Display, detail: &str) {
     if detail.is_empty() {
@@ -132,7 +132,7 @@ async fn checkout_branch(ctx: &Ctx, branch: &str) -> git::Result<Option<String>>
 
 /// `commit` and `amend` (`gitCommitOperations.commit`).
 ///
-/// `commit --ai` needs Bolt's AI client, which this app does not have.
+/// `commit --ai` needs an AI client, which this app does not have.
 pub async fn commit(ctx: &Ctx) -> Result {
     let dir = ctx.directory.as_str();
     let amend = ctx.command == "amend";
@@ -142,7 +142,7 @@ pub async fn commit(ctx: &Ctx) -> Result {
     }
 
     if get_flag(ctx, &["--ai"]).present {
-        return Err(format!("{} --ai runs only in the Electron Bolt for now", ctx.command));
+        return Err(format!("{} --ai is not available in Rivet", ctx.command));
     }
 
     if amend {
@@ -175,7 +175,7 @@ pub async fn commit(ctx: &Ctx) -> Result {
             git::off_thread(move || git::commit_with_message(&cwd, &text, &["--amend"])).await?;
             git_message(ctx, "commitAmend", "commit", format!("Amended last commit: {message}"), "");
         }
-        // Bolt then refreshes a hidden status result; nothing is drawn.
+        // A hidden status result is then refreshed; nothing is drawn.
         return Ok(());
     }
 
@@ -528,7 +528,7 @@ pub async fn delete(ctx: &Ctx) -> Result {
     delete_branch(ctx).await
 }
 
-/// `deleteBranch`. Bolt asks through a close-tab modal before removing a
+/// `deleteBranch`. A close-tab modal would ask before removing a
 /// branch's worktree; without it this takes the handler's own fallback for
 /// "no UI bridge": drop the tab, then remove the worktree and branch.
 async fn delete_branch(ctx: &Ctx) -> Result {
@@ -795,7 +795,7 @@ fn trace_branches(dir: &str) -> git::Result<Vec<(String, u32)>> {
     let default = git::default_branch(dir);
     let mut others: Vec<String> =
         git::branches(dir)?.into_iter().filter(|b| *b != current && !b.starts_with('(')).collect();
-    others.sort_by_key(|b| *b != default); // the default branch leads, as Bolt lists it
+    others.sort_by_key(|b| *b != default); // the default branch leads
 
     let per_thread = others.len().div_ceil(8).max(1);
     let mut found: Vec<(String, u32)> = std::thread::scope(|scope| {
@@ -843,7 +843,7 @@ pub async fn stash(ctx: &Ctx) -> Result {
     Ok(())
 }
 
-/// `apply`: the latest stash (Bolt ignores an index here).
+/// `apply`: the latest stash (an index is ignored here).
 pub async fn apply(ctx: &Ctx) -> Result {
     run(&ctx.directory, &["stash", "apply"]).await?;
     ctx.add("stash", "Applied stash");
@@ -858,7 +858,7 @@ pub async fn pop(ctx: &Ctx) -> Result {
     Ok(())
 }
 
-/// `show [n]`: the stash's patch. Bolt opens it in a diff tab; here it is
+/// `show [n]`: the stash's patch. A diff tab would open it; here it is
 /// the result text.
 pub async fn show(ctx: &Ctx) -> Result {
     let index = stash_index(ctx);
@@ -900,8 +900,8 @@ pub async fn reset(ctx: &Ctx) -> Result {
 
 // ───────────────────────── status ─────────────────────────
 
-/// `status [--all] [--show[=<hash|path>]]`. Bolt opens the diffs `--show`
-/// asks for in a diff or content tab; here they are the result text.
+/// `status [--all] [--show[=<hash|path>]]`. A diff or content tab would show the diffs `--show`
+/// asks for; here they are the result text.
 pub async fn status(ctx: &Ctx) -> Result {
     let dir = ctx.directory.as_str();
     let show = get_flag(ctx, &["--show", "-s"]);

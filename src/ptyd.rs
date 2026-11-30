@@ -1,7 +1,7 @@
-//! Bolt's pty daemon (`src/ptyd/daemon.js`), so terminals outlive the app:
+//! Rivet's pty daemon, so terminals outlive the app:
 //! this executable run as `--ptyd` ([`ENTRY`]) owns every PTY, with the scrollback ring
-//! and last-output time the app asks for when it comes back. Unlike Bolt's
-//! client, a launch does not restart the daemon: surviving a restart of the
+//! and last-output time the app asks for when it comes back. A
+//! launch does not restart the daemon: surviving a restart of the
 //! app is the point (`pty.rs` only replaces a daemon that speaks another
 //! [`PROTOCOL_VERSION`]).
 //!
@@ -109,8 +109,8 @@ impl Modes {
 /// A frame past this is a broken peer, not a message.
 const FRAME_MAX: usize = 64 * 1024 * 1024;
 
-/// Idle shutdown: no live session and no client for this long (Bolt's
-/// `IDLE_TIMEOUT`). `RIVET_PTYD_IDLE_MS` shortens it, for tests.
+/// Idle shutdown: no live session and no client for this long.
+/// `RIVET_PTYD_IDLE_MS` shortens it, for tests.
 const IDLE_MS: u64 = 5 * 60 * 1000;
 const IDLE_ENV: &str = "RIVET_PTYD_IDLE_MS";
 

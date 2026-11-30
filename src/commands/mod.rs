@@ -1,5 +1,5 @@
-//! Bolt's command line (`src/services/commands/`): the same parser, the
-//! same registry in the same order, and the executor's order — `git …`
+//! The command line: the parser, the
+//! registry, and the executor's order — `git …`
 //! passes through, then `/custom` commands from settings, then the
 //! registry; anything else is `command not found`.
 //!
@@ -18,7 +18,7 @@ use nsh_core::prelude::*;
 
 use crate::{git, settings::Settings, state::Shell};
 
-/// One thing a command printed (Bolt's `CommandResult`): what the
+/// One thing a command printed (a `CommandResult`): what the
 /// palette's result card shows for the run. `text` is all of it; `rich`,
 /// when set, is how the card draws it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -86,7 +86,7 @@ pub const REGISTRY: &[Command] = &[
     cmd("edit", Kind::BuiltIn, false),
     cmd("notes", Kind::BuiltIn, true),
     cmd("snippets", Kind::BuiltIn, false),
-    cmd("bolt", Kind::BuiltIn, false),
+    cmd("app", Kind::BuiltIn, false),
     cmd("board", Kind::BuiltIn, false),
     cmd("pwd", Kind::Terminal, true),
     cmd("mkdir", Kind::Terminal, true),
@@ -106,11 +106,11 @@ pub fn is_nav(cmd: &str) -> bool {
 pub fn is_non_result(input: &str) -> bool {
     const NON_RESULT: &[&str] = &[
         "cd", "..", "terminal", "close", "edit", "notes", "snippets", "ai", "open", "browser", "diff",
-        "bolt", "repo", "mkdir", "clear",
+        "app", "repo", "mkdir", "clear",
     ];
     let trimmed = input.trim();
     let first = trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
-    // `notes --list` shows its card (the palette would close on it in Bolt
+    // `notes --list` shows its card (the palette would close on it
     // too, but there the result shows outside the palette); `settings`
     // alone opens its tab.
     if first == "notes" && trimmed.contains("--list") {
@@ -209,7 +209,7 @@ impl Ctx {
         self.push(Output { key: key.into(), error: false, text: text.into(), rich: Some(rich) });
     }
 
-    /// Bolt's `git-message`: `text` after the icon `icon`
+    /// A `git-message`: `text` after the icon `icon`
     /// ([`rich::Rich::Git`]).
     pub fn add_git(&self, key: &str, icon: &str, text: impl Into<String>) {
         self.add_rich(key, text, rich::Rich::Git { icon: icon.into(), detail: None });
@@ -243,7 +243,7 @@ impl Ctx {
     }
 }
 
-/// Runs one line as Bolt's `submit` does and returns what it printed, a
+/// Runs one line as a palette submit does and returns what it printed, a
 /// failure as an error result; then refreshes the git state. `at` runs it
 /// off-screen in that directory instead of the current one, for scripts
 /// (`runPaletteIn`): the window stays where it is.
@@ -278,7 +278,7 @@ pub async fn run(shell: Shell, input: String, at: Option<String>) -> Vec<Output>
 }
 
 /// Runs a line for its effect alone (a tab click, ⌘N): what it printed is
-/// dropped, as Bolt's results stay closed for those.
+/// dropped, as results stay closed for those.
 pub fn submit(shell: Shell, input: String) {
     spawn(async move {
         run(shell, input, None).await;
@@ -306,7 +306,7 @@ async fn execute(ctx: &Ctx) -> Result<(), String> {
         return Err(format!("command not found: {name}"));
     };
     if !entry.ported {
-        return Err(format!("'{name}' runs only in the Electron Bolt for now"));
+        return Err(format!("Rivet has no '{name}' command yet"));
     }
     match name {
         "go" => branch::go(ctx).await,
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn non_result_commands_match_bolt() {
+    fn non_result_commands_are_recognised() {
         assert!(is_non_result("cd src"));
         assert!(is_non_result("bm"));
         assert!(is_non_result(":ls"));

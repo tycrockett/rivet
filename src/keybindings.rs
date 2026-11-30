@@ -1,8 +1,9 @@
-//! Bolt's keybindings (`services/keybindings/keybindings.ts`):
-//! `keybindings.json`'s `{ key, command, args }` list, merged with the
-//! defaults whose keys it does not bind, read once at launch as Bolt does.
+//! Rivet's keybindings: `keybindings.json`'s `{ key, command, args }`
+//! list, merged with the defaults whose keys it does not bind, read once
+//! at launch.
 //! `when` clauses are not read: every binding here applies everywhere a
-//! default one would.
+//! default one would, except `terminal.sendText` (`args.text`), which
+//! binds only while a terminal has the keyboard focus.
 
 use std::path::PathBuf;
 
@@ -27,7 +28,7 @@ fn kb(key: &str, command: &str) -> KeyBinding {
     KeyBinding { key: key.into(), command: command.into(), when: None, args: None }
 }
 
-/// `DEFAULT_KEYBINDINGS`, in Bolt's order.
+/// The default keybindings.
 pub fn defaults() -> Vec<KeyBinding> {
     let mut out: Vec<KeyBinding> = [
         ("e", "editor.toggle"),
@@ -43,7 +44,7 @@ pub fn defaults() -> Vec<KeyBinding> {
         ("shift+f", "search.toggle"),
         ("shift+o", "branch.openRemote"),
         ("'", "panes.activate"),
-        (";", "bolt.palette"),
+        (";", "rivet.palette"),
         ("t", "terminal.toggleGraph"),
         ("`", "editor.openTerminal"),
         ("shift+y", "sidebar.nudgeWidth"),
@@ -61,6 +62,9 @@ pub fn defaults() -> Vec<KeyBinding> {
         kb("cmd+shift+plus", "view.zoomIn"),
         kb("cmd+minus", "view.zoomOut"),
     ]);
+    // A terminal takes Enter as `\r` and has no Shift+Enter of its own:
+    // ESC CR (Alt+Enter) is a newline in omp's prompt and zsh's line.
+    out.push(KeyBinding { args: Some(serde_json::json!({ "text": "\u{1b}\r" })), ..kb("shift+enter", "terminal.sendText") });
     for i in 0..9 {
         for m in ["cmd", "ctrl"] {
             out.push(KeyBinding { args: Some(serde_json::json!({ "index": i })), ..kb(&format!("{m}+{}", i + 1), "workspace.switchTab") });
@@ -74,13 +78,13 @@ pub fn path() -> PathBuf {
     settings::data_dir().join(FILE)
 }
 
-/// `loadKeybindingsAtom`: this app's file, else the Electron Bolt's, else
-/// the defaults; a file's list gets the defaults whose keys it lacks.
+/// This app's file, else the defaults; a file's list gets the defaults
+/// whose keys it lacks.
 pub fn load() -> Vec<KeyBinding> {
-    let stored = [path(), settings::bolt_data_dir().join(FILE)].iter().find_map(|p| {
-        let list: Vec<KeyBinding> = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+    let stored = (|| {
+        let list: Vec<KeyBinding> = serde_json::from_str(&std::fs::read_to_string(path()).ok()?).ok()?;
         (!list.is_empty()).then_some(list)
-    });
+    })();
     match stored {
         Some(list) => merge(list),
         None => defaults(),
@@ -94,8 +98,7 @@ fn merge(mut list: Vec<KeyBinding>) -> Vec<KeyBinding> {
 }
 
 /// Writes the defaults to this app's file unless it already lists
-/// bindings (the Settings tab's "Open keybindings.json"), seeded from the
-/// Electron Bolt's when that has some.
+/// bindings (the Settings tab's "Open keybindings.json").
 pub fn ensure_file() -> std::io::Result<PathBuf> {
     let p = path();
     let has = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Vec<KeyBinding>>(&t).ok()).is_some_and(|l| !l.is_empty());
@@ -106,7 +109,7 @@ pub fn ensure_file() -> std::io::Result<PathBuf> {
     Ok(p)
 }
 
-/// Bolt's key string as NSH's chord: `cmd` is ⌘ on macOS and Control
+/// A key string as NSH's chord: `cmd` is ⌘ on macOS and Control
 /// elsewhere (`parseKeyCombo`), which is NSH's `mod`.
 pub fn chord(key: &str) -> String {
     key.to_lowercase()
@@ -132,11 +135,11 @@ mod tests {
         let merged = merge(vec![kb("cmd+b", "pinned.toggle")]);
         assert_eq!(merged[0], kb("cmd+b", "pinned.toggle"));
         assert_eq!(merged.iter().filter(|k| k.key == "cmd+b").count(), 1);
-        assert!(merged.iter().any(|k| k.key == "cmd+;" && k.command == "bolt.palette"));
+        assert!(merged.iter().any(|k| k.key == "cmd+;" && k.command == "rivet.palette"));
     }
 
     #[test]
-    fn bolt_keys_become_nsh_chords() {
+    fn keys_become_nsh_chords() {
         assert_eq!(chord("cmd+shift+["), "mod+shift+[");
         assert_eq!(chord("Ctrl+Backquote"), "ctrl+`");
     }

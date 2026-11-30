@@ -1,7 +1,6 @@
-//! Bolt's `settings.json`: the workspace tabs, the current directory,
-//! bookmarks and `/custom` commands, in Bolt's own schema (`src/types/app.ts`)
-//! so the file stays readable by both apps. Fields this app does not know
-//! are kept as they were.
+//! Rivet's `settings.json`: the workspace tabs, the current directory,
+//! bookmarks and `/custom` commands. Fields this app does not know are
+//! kept as they were.
 
 use std::{
     collections::BTreeMap,
@@ -12,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// A workspace tab (Bolt's `Tab`).
+/// A workspace tab.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
     pub name: String,
@@ -119,7 +118,7 @@ impl Settings {
                 new.clone_into(g);
             }
         }
-        for t in &mut self.tabs {
+        for t in self.tabs.iter_mut().chain(&mut self.pinned) {
             if t.group.as_deref() == Some(old) {
                 t.group = Some(new.to_owned());
             }
@@ -152,55 +151,18 @@ fn new_group_id() -> String {
     format!("{nanos:x}-{:x}", COUNT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The tab name Bolt gives a directory: its leaf, without a
-/// `<project>--` prefix (`tabNameFor`).
+/// The tab name a directory gets: its leaf, without a `<project>--` prefix.
 pub fn tab_name_for(path: &str) -> String {
     let leaf = path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(path);
     leaf.rsplit("--").next().unwrap_or(leaf).to_owned()
 }
 
-/// Where this app keeps its settings: `$RIVET_DATA_DIR`, else the
-/// platform's data directory under `Rivet`. Its own file, so it never
-/// races the Electron app writing `Bolt/settings.json`.
+/// Where this app keeps its data: `$RIVET_DATA_DIR`, else the platform's
+/// data directory under `Rivet`.
 pub fn data_dir() -> PathBuf {
     std::env::var_os("RIVET_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Rivet"))
-}
-
-/// Moves the data directory of this app's old name (`Bolt Native`) to
-/// `Rivet` the first time Rivet runs without `$RIVET_DATA_DIR`, so its
-/// settings, hub thread and saved terminals carry over. The old daemon's
-/// link (`bolt-ptyd`) is dropped; a live daemon keeps its open file.
-pub fn adopt_legacy_data_dir() {
-    if std::env::var_os("RIVET_DATA_DIR").is_some() {
-        return;
-    }
-    let Some(base) = dirs::data_dir() else { return };
-    let (old, new) = (base.join("Bolt Native"), base.join("Rivet"));
-    if new.exists() || !old.is_dir() {
-        return;
-    }
-    match std::fs::rename(&old, &new) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(new.join("bolt-ptyd"));
-        }
-        Err(e) => eprintln!("rivet: could not move {} to {}: {e}", old.display(), new.display()),
-    }
-}
-
-/// The Electron Bolt's data directory (`app.getPath("userData")`, or
-/// `BOLT_USER_DATA_DIR` as Bolt's `main.js` honours it): what seeds ours,
-/// and where the folders shared with its agents live (`bolt-notes`,
-/// `group-sessions`).
-pub fn bolt_data_dir() -> PathBuf {
-    std::env::var_os("BOLT_USER_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Bolt"))
-}
-
-fn bolt_settings_path() -> PathBuf {
-    bolt_data_dir().join("settings.json")
 }
 
 fn settings_path() -> PathBuf {
@@ -216,22 +178,19 @@ fn read(path: &Path) -> io::Result<Settings> {
     serde_json::from_str(&text).map_err(io::Error::other)
 }
 
-/// Loads our settings, seeding them from Bolt's the first time. A path in
-/// both `pinned` and `tabs` stays pinned, as Bolt's loader keeps it.
+/// Loads our settings. A path in both `pinned` and `tabs` stays pinned.
 pub fn load() -> Settings {
-    let mut settings = read(&settings_path())
-        .or_else(|_| read(&bolt_settings_path()))
-        .unwrap_or_else(|_| Settings {
-            directory: String::new(),
-            home: String::new(),
-            tabs: Vec::new(),
-            pinned: Vec::new(),
-            groups: Vec::new(),
-            group_ids: BTreeMap::new(),
-            bookmarks: BTreeMap::new(),
-            commands: BTreeMap::new(),
-            extra: Map::new(),
-        });
+    let mut settings = read(&settings_path()).unwrap_or_else(|_| Settings {
+        directory: String::new(),
+        home: String::new(),
+        tabs: Vec::new(),
+        pinned: Vec::new(),
+        groups: Vec::new(),
+        group_ids: BTreeMap::new(),
+        bookmarks: BTreeMap::new(),
+        commands: BTreeMap::new(),
+        extra: Map::new(),
+    });
     if settings.home.is_empty() {
         settings.home = home();
     }
@@ -300,5 +259,18 @@ mod tests {
         assert!(!s.assign_group_ids());
         assert_eq!(s.group_ids.keys().collect::<Vec<_>>(), ["h"]);
         assert_eq!(s.group_ids["h"], h);
+    }
+
+    #[test]
+    fn renaming_a_group_updates_pinned_tabs_too() {
+        let json = r#"{"groups":["g"],"tabs":[{"name":"a","path":"/w/a","group":"g"}],"pinned":[{"name":"p","path":"/w/p","group":"g"}]}"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        s.assign_group_ids();
+        let id = s.group_ids["g"].clone();
+        s.rename_group("g", "new");
+        assert_eq!(s.groups, ["new"]);
+        assert_eq!(s.tabs[0].group.as_deref(), Some("new"));
+        assert_eq!(s.pinned[0].group.as_deref(), Some("new"));
+        assert_eq!(s.group_ids.get("new"), Some(&id));
     }
 }

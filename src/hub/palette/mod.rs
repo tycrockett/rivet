@@ -1,4 +1,4 @@
-//! The Rivet palette (Bolt's `components/BoltCompose/BoltPalette.tsx`): ⌘; opens a
+//! The Rivet palette: ⌘; opens a
 //! frame right of the strip, beside the terminals, with the thread and the
 //! input; the line typed is read by [`Env::plan`], which says what sending
 //! it will do.
@@ -24,7 +24,7 @@ use crate::{
         targets as hub_targets,
     },
     state::Shell,
-    theme::BOLT_THEME,
+    theme::THEME,
 };
 
 /// How many of the thread's last entries show (`SHOWN`).
@@ -226,7 +226,7 @@ impl Env {
             let commands = hub.commands.get();
             let handles = self.handles.get();
             let Some(m) = engine::match_command(&line, &commands, &handles) else {
-                return Plan::says(format!("no Bolt command :{}", rest.split_whitespace().next().unwrap_or("")));
+                return Plan::says(format!("no command :{}", rest.split_whitespace().next().unwrap_or("")));
             };
             let slots: Vec<String> = m
                 .command
@@ -237,7 +237,7 @@ impl Env {
             let rest = rest.to_owned();
             let mut plan = Plan::sends(format!("runs {} · {}", m.command.keyword, slots.join(" ")), move || match &self_ {
                 Some(s) => engine::compose_send(hub, rest.clone(), s.clone()),
-                None => engine::submit_bolt(hub, rest.clone()),
+                None => engine::submit_rivet(hub, rest.clone()),
             })
             .echoed();
             plan.keyword = Some(m.command.keyword.clone());
@@ -253,13 +253,13 @@ impl Env {
             let t = t.to_owned();
             return Plan::sends(say, move || match &self_ {
                 Some(s) => engine::compose_send(hub, t.clone(), s.clone()),
-                None => engine::submit_bolt(hub, t.clone()),
+                None => engine::submit_rivet(hub, t.clone()),
             });
         }
-        if t == "@bolt" || t.strip_prefix("@bolt").is_some_and(|r| r.starts_with(char::is_whitespace)) {
-            let ask = t["@bolt".len()..].trim().to_owned();
+        if t == "@app" || t.strip_prefix("@app").is_some_and(|r| r.starts_with(char::is_whitespace)) {
+            let ask = t["@app".len()..].trim().to_owned();
             if ask.is_empty() {
-                return Plan::says("say what @bolt should do");
+                return Plan::says("say what @app should do");
             }
             let handles = self.handles.get();
             let to = parse_post(&ask, &handles).to;
@@ -272,7 +272,31 @@ impl Env {
                 (None, Some(to)) => format!("asks a new {harness} in @{to} to do it"),
                 _ => format!("asks a new {harness} to do it"),
             };
-            return Plan::sends(say, move || engine::chat_bolt(hub, ask.clone())).echoed();
+            return Plan::sends(say, move || engine::chat_app(hub, ask.clone())).echoed();
+        }
+        if t == "@group" || t.strip_prefix("@group").is_some_and(|r| r.starts_with(char::is_whitespace)) {
+            let rest = &t["@group".len()..];
+            let cmd = self.shell.settings.with(|s| parse_group_command(s, rest));
+            return match cmd {
+                GroupCommand::NotInGroup => Plan::says("this tab is not in a group"),
+                GroupCommand::Usage(group) => Plan::says(format!("{group} · home o | all <message>")),
+                GroupCommand::NoHome(group) => Plan::says(format!("{group} has no home")),
+                GroupCommand::HomeUsage(group) => Plan::says(format!("{group}'s home · o to open, or a message")),
+                GroupCommand::OpenHome { group, path } => Plan::sends(format!("opens {group}'s home"), move || engine::open_workspace(hub, &path)),
+                GroupCommand::PostHome { group, path, body } => {
+                    let t = t.to_owned();
+                    Plan::sends(format!("to {group}'s home"), move || engine::submit_to_paths(hub, t.clone(), body.clone(), vec![path.clone()]))
+                }
+                GroupCommand::AllUsage(group) => Plan::says(format!("say what to send to all in {group}")),
+                GroupCommand::NoMembers(group) => Plan::says(format!("{group} has no member tabs")),
+                GroupCommand::PostAll { group, paths, body } => {
+                    let n = paths.len();
+                    let t = t.to_owned();
+                    Plan::sends(format!("to {n} {} in {group}", if n == 1 { "workspace" } else { "workspaces" }), move || {
+                        engine::submit_to_paths(hub, t.clone(), body.clone(), paths.clone());
+                    })
+                }
+            };
         }
         if t.starts_with('@') {
             let handles = self.handles.get();
@@ -282,7 +306,7 @@ impl Env {
             }
             let tos: Vec<String> = post.tos.iter().map(|h| format!("@{h}")).collect();
             let t = t.to_owned();
-            return Plan::sends(format!("to {}", tos.join(", ")), move || engine::submit_bolt(hub, t.clone()));
+            return Plan::sends(format!("to {}", tos.join(", ")), move || engine::submit_rivet(hub, t.clone()));
         }
         if let Some(rest) = t.strip_prefix('/') {
             let word = rest.split_whitespace().next().unwrap_or("");
@@ -652,6 +676,14 @@ fn frame(hub: Hub, open: PaletteOpen) -> AnyElement {
         Rc::new(move || env.send())
     };
     let tab_env = env.clone();
+    // The input's box lights up as the focus arrives, then fades.
+    let glow = animated_value(0.0);
+    effect(move || {
+        if hub.palette_focused.get() {
+            glow.set(1.0);
+            let _ = glow.timing(0.0, 900.0, Easing::EaseOut);
+        }
+    });
     view()
         .absolute()
         // The column's right edge meets the first terminal column's 12px
@@ -664,10 +696,10 @@ fn frame(hub: Hub, open: PaletteOpen) -> AnyElement {
         .flex_col()
         .p_3()
         .rounded(px(RADIUS))
-        .bg(rgb(BOLT_THEME.xterm.background))
+        .bg(rgb(THEME.xterm.background))
         // The terminal box's frame: `var(--theme-fg)` at 9%.
         .border_1()
-        .border_color(rgb(BOLT_THEME.vars.fg).opacity(0.09))
+        .border_color(rgb(THEME.vars.fg).opacity(0.09))
         // Nothing drawn past the frame, however narrow the strip is dragged.
         .overflow_hidden()
         .child(
@@ -717,7 +749,7 @@ fn frame(hub: Hub, open: PaletteOpen) -> AnyElement {
                         .pb(move || px(viewport.get()))
                         .gap_3()
                         .child(when(empty, || {
-                            text("/ runs a command or a Bolt command, @handle posts to a terminal, # runs a script, : types into a terminal.")
+                            text("/ runs a command, @handle posts to a terminal, # runs a script, : types into a terminal.")
                                 .text_size(px(12.0))
                                 .line_height(px(20.0))
                                 .text_color(rgba(0xffffffb3))
@@ -727,6 +759,7 @@ fn frame(hub: Hub, open: PaletteOpen) -> AnyElement {
         )
         .child(
             view()
+                .relative()
                 .mt_2()
                 .gap_2()
                 .rounded(px(RADIUS))
@@ -736,6 +769,15 @@ fn frame(hub: Hub, open: PaletteOpen) -> AnyElement {
                 .bg(move || if in_finder.get() { mix(FINDER_TONE, 0x000000, 0.25).opacity(0.6) } else { rgba(0x00000059) })
                 .border_1()
                 .border_color(move || if in_finder.get() { rgb(FINDER_TONE).opacity(0.7) } else { rgba(0x00000000) })
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(RADIUS))
+                        .bg(rgb(FINDER_TONE).opacity(0.3))
+                        .bind_opacity(&glow)
+                        .pointer_events(PointerEvents::None),
+                )
                 .child(finder)
                 .child(editor(Editor {
                     value: typed,
@@ -849,5 +891,155 @@ fn row(env: &Rc<Env>, handle_of: Memo<HashMap<String, String>>, now: Signal<f64>
             let handle = handle_of.with(|m| m.get(from).cloned());
             cards::post_card(e, handle)
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupCommand {
+    NotInGroup,
+    Usage(String),
+    NoHome(String),
+    HomeUsage(String),
+    OpenHome { group: String, path: String },
+    PostHome { group: String, path: String, body: String },
+    AllUsage(String),
+    NoMembers(String),
+    PostAll { group: String, paths: Vec<String>, body: String },
+}
+
+/// Parses `@group <rest>` against the active tab's group in `s`.
+fn parse_group_command(s: &crate::settings::Settings, rest: &str) -> GroupCommand {
+    let Some(group) = crate::notes::group_at(s, &s.directory) else {
+        return GroupCommand::NotInGroup;
+    };
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return GroupCommand::Usage(group);
+    }
+    let (sub, tail) = match trimmed.find(char::is_whitespace) {
+        Some(i) => (&trimmed[..i], trimmed[i..].trim()),
+        None => (trimmed, ""),
+    };
+    match sub.to_lowercase().as_str() {
+        "home" => {
+            let Some(home) = crate::workspace::group_home(s, &group) else {
+                return GroupCommand::NoHome(group);
+            };
+            let path = home.path.clone();
+            if tail.is_empty() {
+                GroupCommand::HomeUsage(group)
+            } else if tail.eq_ignore_ascii_case("o") {
+                GroupCommand::OpenHome { group, path }
+            } else {
+                GroupCommand::PostHome { group, path, body: tail.to_owned() }
+            }
+        }
+        "all" => {
+            if tail.is_empty() {
+                return GroupCommand::AllUsage(group);
+            }
+            let mut paths = Vec::new();
+            for t in s.pinned.iter().chain(&s.tabs) {
+                if !t.home && crate::workspace::group_key(t, &s.groups) == Some(group.as_str()) && !paths.contains(&t.path) {
+                    paths.push(t.path.clone());
+                }
+            }
+            if paths.is_empty() {
+                GroupCommand::NoMembers(group)
+            } else {
+                GroupCommand::PostAll { group, paths, body: tail.to_owned() }
+            }
+        }
+        _ => GroupCommand::Usage(group),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Settings, Tab};
+
+    fn tab(name: &str, path: &str, group: Option<&str>, home: bool) -> Tab {
+        Tab { hidden: home, home, group: group.map(str::to_owned), ..Tab::new(name, path) }
+    }
+
+    fn sample() -> Settings {
+        Settings {
+            directory: "/w/child-a".into(),
+            home: "/".into(),
+            groups: vec!["feat".into(), "solo".into()],
+            pinned: vec![tab("pinned-b", "/w/pinned-b", Some("feat"), false)],
+            tabs: vec![
+                tab("feat-home", "/w/feat-home", Some("feat"), true),
+                tab("child-a", "/w/child-a", Some("feat"), false),
+                tab("solo-home", "/w/solo-home", Some("solo"), true),
+                tab("loose", "/w/loose", None, false),
+            ],
+            group_ids: Default::default(),
+            bookmarks: Default::default(),
+            commands: Default::default(),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn group_home_o_opens_home_from_any_child_or_subdir() {
+        let mut s = sample();
+        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::OpenHome { group: "feat".into(), path: "/w/feat-home".into() });
+        s.directory = "/w/pinned-b".into();
+        assert_eq!(parse_group_command(&s, " HOME O"), GroupCommand::OpenHome { group: "feat".into(), path: "/w/feat-home".into() });
+        s.directory = "/w/child-a/nested/dir".into();
+        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::OpenHome { group: "feat".into(), path: "/w/feat-home".into() });
+    }
+
+    #[test]
+    fn group_home_message_targets_home() {
+        let s = sample();
+        assert_eq!(
+            parse_group_command(&s, " home sync branches"),
+            GroupCommand::PostHome { group: "feat".into(), path: "/w/feat-home".into(), body: "sync branches".into() }
+        );
+        assert_eq!(parse_group_command(&s, " home"), GroupCommand::HomeUsage("feat".into()));
+    }
+
+    #[test]
+    fn group_all_broadcasts_to_non_home_members_only() {
+        let mut s = sample();
+        assert_eq!(
+            parse_group_command(&s, " all git status"),
+            GroupCommand::PostAll {
+                group: "feat".into(),
+                paths: vec!["/w/pinned-b".into(), "/w/child-a".into()],
+                body: "git status".into(),
+            }
+        );
+        // Works from the home tab itself without targeting the home.
+        s.directory = "/w/feat-home".into();
+        assert_eq!(
+            parse_group_command(&s, " all run tests"),
+            GroupCommand::PostAll {
+                group: "feat".into(),
+                paths: vec!["/w/pinned-b".into(), "/w/child-a".into()],
+                body: "run tests".into(),
+            }
+        );
+        assert_eq!(parse_group_command(&s, " all"), GroupCommand::AllUsage("feat".into()));
+    }
+
+    #[test]
+    fn group_command_handles_missing_group_home_or_members() {
+        let mut s = sample();
+        assert_eq!(parse_group_command(&s, ""), GroupCommand::Usage("feat".into()));
+        assert_eq!(parse_group_command(&s, " bogus"), GroupCommand::Usage("feat".into()));
+
+        s.directory = "/w/loose".into();
+        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::NotInGroup);
+
+        s.directory = "/w/solo-home".into();
+        assert_eq!(parse_group_command(&s, " all hi"), GroupCommand::NoMembers("solo".into()));
+
+        s.tabs.retain(|t| !t.home);
+        s.directory = "/w/child-a".into();
+        assert_eq!(parse_group_command(&s, " home o"), GroupCommand::NoHome("feat".into()));
     }
 }

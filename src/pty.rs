@@ -1,5 +1,5 @@
 //! Pseudo-terminals for the shell's terminals, held by the pty daemon
-//! (`ptyd.rs`, Bolt's `src/ptyDaemonClient.js`) so they outlive the app.
+//! (`ptyd.rs`) so they outlive the app.
 //! One connection per process, started on first use (the daemon too, if
 //! none runs); a reader thread hands each session's output to the engine
 //! through a channel of its own. The daemon reporting that the shell exited

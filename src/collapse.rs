@@ -1,9 +1,8 @@
-//! The strip's collapse state (Bolt's `searchStore` collapse atoms and the
-//! ⌘0 cycle, `togglePinnedCollapsedAtom`): Pinned and each group walk the
+//! The strip's collapse state (and the ⌘0 cycle): Pinned and each group walk the
 //! same steps — 0 open, 1 collapsed (rows drawing terminal chips stay),
 //! 2 only the group's session card, 3 folded — the header click moving one,
 //! ⌘0 moving all but the locked. Pure, so the cycle is tested without a
-//! window; saved as Bolt's `workspace-collapse.json`.
+//! window; saved as `workspace-collapse.json`.
 
 use serde::{Deserialize, Serialize};
 
@@ -65,12 +64,9 @@ fn without(list: &[String], name: &str) -> Vec<String> {
 }
 
 impl Collapse {
-    /// This app's saved state, else the Electron Bolt's, else all open.
+    /// This app's saved state, else all open.
     pub fn load() -> Collapse {
-        [settings::data_dir(), settings::bolt_data_dir()]
-            .iter()
-            .find_map(|d| serde_json::from_str(&std::fs::read_to_string(d.join(FILE)).ok()?).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(settings::data_dir().join(FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -412,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_bolts_saved_file() {
+    fn reads_a_saved_file() {
         let saved = r#"{"pinnedCollapsed":true,"pinnedLocked":true,"collapsedGroups":["x"],"homeOnlyGroups":["x"],"lockedGroups":["x"],"groupsBeforeCycle":null}"#;
         let c: Collapse = serde_json::from_str(saved).expect("parses");
         assert!(c.pinned_collapsed && c.pinned_locked);

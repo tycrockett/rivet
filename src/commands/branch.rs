@@ -1,5 +1,5 @@
-//! Branch verbs, ported from Bolt's `commandHandlers/branchCommand.ts` and
-//! `listCommand.ts`.
+//! Branch verbs, ported from the branch command handler and
+//! the list command.
 
 use super::{
     Ctx,
@@ -35,7 +35,7 @@ pub async fn go(ctx: &Ctx) -> Result {
 /// `list`: the branches, the current one marked.
 pub async fn list(ctx: &Ctx) -> Result {
     if ctx.flag(&["--commit", "-c", "--stash", "-s"]) {
-        return Err("list --commit / --stash run only in the Electron Bolt for now".into());
+        return Err("list --commit / --stash are not available in Rivet".into());
     }
     show_branches(ctx, ctx.directory.clone()).await
 }

@@ -11,11 +11,11 @@ use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
-    rivet::adopt_legacy_data_dir();
+    rivet::import_legacy_data();
     env_logger::init();
     // No system title bar: the strip and the columns run to the window's
     // top, the traffic lights over the strip's top, centered in a bar as
-    // tall as the columns' tab rows (Bolt's `titleBarStyle: "hiddenInset"`).
+    // tall as the columns' tab rows (an inset title bar).
     let window = nsh_core::desktop::MainWindowOptions::from_json(&serde_json::json!({
         "titleBar": { "style": "hidden", "height": 36 }
     }))

@@ -1,5 +1,5 @@
-//! What runs in a terminal: Bolt's `pty:status` (`src/main.js`) and the
-//! agent adapters behind it (`src/agents/claude.js`, `omp.js`). Any program
+//! What runs in a terminal: the pty status and the
+//! agent adapters behind it. Any program
 //! on [`OTHER_AGENTS`] or a [`Harness`] counts as an agent for the status;
 //! a harness also has its session read: the chip's label, whether it waits
 //! for you, its transcript (`claude:session-brief`) and what a hop forks.
@@ -83,7 +83,7 @@ impl Harness {
 
 /// Agent CLIs known by name only: a terminal running one shows as an
 /// agent, and its output is read from the screen.
-const OTHER_AGENTS: &[&str] = &["gemini", "opencode", "aider", "amp", "cursor-agent", "crush", "qwen", "droid", "copilot"];
+const OTHER_AGENTS: &[&str] = &["agy", "gemini", "opencode", "aider", "amp", "cursor-agent", "crush", "qwen", "droid", "copilot"];
 
 /// What starts an agent CLI rather than being one: the runtimes it is a
 /// script of (`node /opt/homebrew/bin/codex`) and the wrappers it runs
@@ -349,6 +349,9 @@ mod tests {
     #[test]
     fn agents_are_known_by_their_program_past_launchers() {
         assert_eq!(agent_for("claude --resume abc"), Some("claude"));
+        assert_eq!(agent_for("agy"), Some("agy"));
+        assert_eq!(agent_for("/Users/me/.local/bin/agy --resume abc"), Some("agy"));
+        assert_eq!(agent_for("caffeinate -i agy"), Some("agy"));
         assert_eq!(agent_for("/Users/me/.local/bin/omp --resume /x/s.jsonl"), Some("omp"));
         assert_eq!(agent_for("node /opt/homebrew/bin/codex resume 01a2"), Some("codex"));
         assert_eq!(agent_for("node --no-warnings /usr/local/bin/gemini -p hi"), Some("gemini"));

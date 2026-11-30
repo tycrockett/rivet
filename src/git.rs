@@ -1,6 +1,6 @@
 //! Processes the commands run: git and the shell, blocking, so callers run
 //! them on `nsh_core`'s blocking threads (`git::*` from a task through
-//! [`off_thread`]). Failures carry Bolt's message: stderr, else
+//! [`off_thread`]). Failures carry the message: stderr, else
 //! `Exited with code N`.
 
 use std::{path::Path, process::Command, sync::Mutex};
@@ -38,8 +38,8 @@ pub fn git<S: AsRef<str>>(args: &[S], cwd: &str) -> Result<String> {
     output(cmd, cwd)
 }
 
-/// `cmd args…` through the shell, as Bolt's `cli:run` (`shell: true`) runs
-/// `ls`, `mkdir` and `/custom` commands.
+/// `cmd args…` through the shell, which runs `ls`, `mkdir` and `/custom`
+/// commands.
 pub fn shell(cmd: &str, args: &[String], cwd: &str) -> Result<String> {
     let line = std::iter::once(cmd.to_owned()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
     let mut c = Command::new("/bin/sh");
@@ -238,7 +238,7 @@ pub fn branches_without_remote(cwd: &str) -> Result<Vec<String>> {
 /// sees it (`commitWithMessage`).
 pub fn commit_with_message(cwd: &str, message: &str, extra: &[&str]) -> Result<String> {
     let git_dir = git(&["rev-parse", "--absolute-git-dir"], cwd)?.trim().to_owned();
-    let path = format!("{git_dir}/BOLT_COMMITMSG");
+    let path = format!("{git_dir}/RIVET_COMMITMSG");
     std::fs::write(&path, message).map_err(|e| e.to_string())?;
     let mut args = vec!["commit"];
     args.extend_from_slice(extra);
@@ -383,23 +383,19 @@ struct RepoConfig {
     post_setup: Vec<String>,
 }
 
-/// The repo's entry in `repo-config.json`: this app's data directory first,
-/// then Bolt's own (`readRepoConfig`).
+/// The repo's entry in `repo-config.json` in this app's data directory.
 fn repo_config(main_repo: &str) -> RepoConfig {
-    for dir in [crate::settings::data_dir(), crate::settings::bolt_data_dir()] {
-        let Ok(text) = std::fs::read_to_string(dir.join("repo-config.json")) else { continue };
-        let Ok(all) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-        let Some(entry) = all.get(main_repo).filter(|e| e.is_object()) else { continue };
-        return RepoConfig {
-            worktree_include: entry.get("worktreeInclude").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
-            post_setup: entry
-                .get("postSetup")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default(),
-        };
+    let Ok(text) = std::fs::read_to_string(crate::settings::data_dir().join("repo-config.json")) else { return RepoConfig::default() };
+    let Ok(all) = serde_json::from_str::<serde_json::Value>(&text) else { return RepoConfig::default() };
+    let Some(entry) = all.get(main_repo).filter(|e| e.is_object()) else { return RepoConfig::default() };
+    RepoConfig {
+        worktree_include: entry.get("worktreeInclude").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
+        post_setup: entry
+            .get("postSetup")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default(),
     }
-    RepoConfig::default()
 }
 
 /// What `ls-files --directory` output is worth a symlink: a directory only

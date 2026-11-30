@@ -1,7 +1,6 @@
-//! Rivet notes (Bolt's `notesStore`, `useNotesPoll`, `NotesStrip`): `.md`
-//! files in the Electron Bolt's `bolt-notes` folder, shared by every
-//! terminal and by both apps (so the folder keeps Bolt's name), and
-//! written by agents through the `saveNote` tool. A group also has notes of
+//! Rivet notes: `.md` files in the `notes` folder of Rivet's data
+//! directory, shared by every terminal and written by agents through the
+//! `saveNote` tool. A group also has notes of
 //! its own, in its folder beside its memories, which only the terminals in
 //! its tabs show; a note moves between the two from its menu. Under an
 //! agent's terminal a strip shows one tile per note, newest edit first, a
@@ -29,8 +28,8 @@ use crate::{
     hub::{self, TargetKind, engine},
     settings::{self, Settings},
     state::{self, Shell},
-    theme::{BOLT_THEME, mix},
-    workspace::{group_home, group_key},
+    theme::{THEME, mix},
+    workspace::group_key,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,33 +77,37 @@ pub fn refresh() {
 }
 
 pub fn notes_dir() -> PathBuf {
-    settings::bolt_data_dir().join("bolt-notes")
+    settings::data_dir().join("notes")
 }
 
-/// A group's memory folder (`groupMemoriesDir`):
-/// `group-sessions/group-<id>/memories`, from the group's id in settings,
+/// A group's memory folder: `groups/group-<id>/memories`, from the group's id in settings,
 /// so a rename keeps it and a home doesn't change it. None only for a
 /// group with no id, which settings that went through `load` or
 /// `set_settings` never have.
 pub fn memories_dir(s: &Settings, group: &str) -> Option<PathBuf> {
-    Some(id_dir(&sessions_root(), s.group_ids.get(group)?))
+    Some(id_dir(&groups_root(), s.group_ids.get(group)?))
 }
 
-/// A group's notes folder: `group-sessions/group-<id>/notes`, beside its
+/// A group's notes folder: `groups/group-<id>/notes`, beside its
 /// memories and keyed the same way.
 pub fn group_notes_dir(s: &Settings, group: &str) -> Option<PathBuf> {
-    Some(group_root(&sessions_root(), s.group_ids.get(group)?).join("notes"))
+    Some(group_root(&groups_root(), s.group_ids.get(group)?).join("notes"))
 }
 
 /// The group of the deepest tab holding `cwd`, so a home nested under a
 /// member still wins.
 pub fn group_at(s: &Settings, cwd: &str) -> Option<String> {
-    let owner = s.tabs.iter().filter(|t| cwd == t.path || cwd.starts_with(&format!("{}/", t.path))).max_by_key(|t| t.path.len())?;
+    let owner = s
+        .tabs
+        .iter()
+        .chain(&s.pinned)
+        .filter(|t| cwd == t.path || cwd.starts_with(&format!("{}/", t.path)))
+        .max_by_key(|t| t.path.len())?;
     group_key(owner, &s.groups).map(str::to_owned)
 }
 
-fn sessions_root() -> PathBuf {
-    settings::bolt_data_dir().join("group-sessions")
+pub(crate) fn groups_root() -> PathBuf {
+    settings::data_dir().join("groups")
 }
 
 fn group_root(root: &Path, id: &str) -> PathBuf {
@@ -115,40 +118,7 @@ fn id_dir(root: &Path, id: &str) -> PathBuf {
     group_root(root, id).join("memories")
 }
 
-/// Moves the memories of each group with a home out of Bolt's folder for
-/// them, `group-sessions/<home path, sanitized>/memories`, into the
-/// group's id folder, and deletes the old folder once it is empty. Runs on
-/// every launch, so memories an Electron Bolt session still writes there
-/// come over too. A file whose name the id folder already has stays behind.
-pub fn migrate_home_memories(s: &Settings) {
-    migrate_home_memories_in(&sessions_root(), s);
-}
-
-fn migrate_home_memories_in(root: &Path, s: &Settings) {
-    for g in &s.groups {
-        let (Some(home), Some(id)) = (group_home(s, g), s.group_ids.get(g)) else { continue };
-        let key: String = home.path.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect();
-        let from = root.join(&key).join("memories");
-        let Ok(entries) = std::fs::read_dir(&from) else { continue };
-        let to = id_dir(root, id);
-        if let Err(e) = std::fs::create_dir_all(&to) {
-            eprintln!("rivet: group {g}: memories not moved to {}: {e}", to.display());
-            continue;
-        }
-        for entry in entries.filter_map(Result::ok) {
-            let dest = to.join(entry.file_name());
-            if dest.exists() {
-                eprintln!("rivet: group {g}: {} kept: {} has a file by that name", entry.path().display(), to.display());
-            } else if let Err(e) = std::fs::rename(entry.path(), &dest) {
-                eprintln!("rivet: group {g}: {} not moved: {e}", entry.path().display());
-            }
-        }
-        let _ = std::fs::remove_dir(&from);
-        let _ = std::fs::remove_dir(root.join(&key));
-    }
-}
-
-/// The @handles in a note (`noteMentions`): `@backend` or `@backend/k3f9`,
+/// The @handles in a note: `@backend` or `@backend/k3f9`,
 /// lowercased, not an email's `a@b` nor a path's `…/@scope`.
 pub fn mentions(text: &str) -> Vec<String> {
     let segment = |s: &str| -> usize {
@@ -241,9 +211,8 @@ fn read_notes(dir: &Path, group: Option<&str>, prev: &[Note]) -> Vec<Note> {
         .collect()
 }
 
-/// Makes the notes state and keeps it current: terminal agents every 1.5s
-/// (Bolt's status poll), the notes, group notes and memories every 3s while
-/// an agent runs (`useNotesPoll`).
+/// Makes the notes state and keeps it current: terminal agents every 1.5s,
+/// the notes, group notes and memories every 3s while an agent runs.
 pub fn provide(shell: Shell) -> Notes {
     let tick = signal(0_u32);
     let notes = Notes { notes: signal(Vec::new()), memories: signal(HashMap::new()), group_notes: signal(HashMap::new()), agents: signal(Vec::new()), tick };
@@ -374,7 +343,7 @@ pub fn strip(shell: Shell, id: u64, session_id: String, cwd: String) -> impl Int
         let items = items.clone();
         move || is_agent() && !items().is_empty()
     };
-    let v = &BOLT_THEME.vars;
+    let v = &THEME.vars;
     let (surface, fg, accent, info) = (v.bg_surface, v.fg, v.accent, v.info);
     let tile_bg = move |on: bool| if on { mix(accent, 0.18, surface) } else { surface };
     let row_items = items.clone();
@@ -559,7 +528,9 @@ fn move_note(path: &str, dir: &Path) {
 fn remove(path: &str) {
     if let Err(e) = std::fs::remove_file(path) {
         eprintln!("rivet: could not remove note {path}: {e}");
+        return;
     }
+    refresh();
 }
 
 /// A fresh terminal here running the agent terminal `like` runs (its
@@ -623,28 +594,13 @@ mod tests {
     }
 
     #[test]
-    fn a_homes_memories_move_to_the_id_folder_but_never_over_one_there() {
-        let root = std::env::temp_dir().join(format!("rivet-migrate-{}", std::process::id()));
-        let old = root.join("-w-c-home").join("memories");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("Deploy order.md"), "api first").unwrap();
-        std::fs::write(old.join("Clash.md"), "from the home").unwrap();
-        let mut s: Settings = serde_json::from_str(r#"{"groups": ["c"]}"#).unwrap();
-        s.tabs.push(settings::Tab { hidden: true, home: true, group: Some("c".into()), ..settings::Tab::new("home", "/w/c home") });
-        s.assign_group_ids();
-        let new = id_dir(&root, &s.group_ids["c"]);
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(new.join("Clash.md"), "already here").unwrap();
-
-        migrate_home_memories_in(&root, &s);
-        assert_eq!(std::fs::read_to_string(new.join("Deploy order.md")).unwrap(), "api first");
-        assert_eq!(std::fs::read_to_string(new.join("Clash.md")).unwrap(), "already here");
-        assert_eq!(std::fs::read_to_string(old.join("Clash.md")).unwrap(), "from the home");
-
-        std::fs::remove_file(new.join("Clash.md")).unwrap();
-        migrate_home_memories_in(&root, &s);
-        assert_eq!(std::fs::read_to_string(new.join("Clash.md")).unwrap(), "from the home");
-        assert!(!root.join("-w-c-home").exists());
-        std::fs::remove_dir_all(&root).unwrap();
+    fn group_at_finds_pinned_tabs_and_deepest_match() {
+        let s: Settings = serde_json::from_str(
+            r#"{"groups":["g","h"],"tabs":[{"name":"root","path":"/w","group":"g"}],"pinned":[{"name":"sub","path":"/w/sub","group":"h"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(group_at(&s, "/w/other").as_deref(), Some("g"));
+        assert_eq!(group_at(&s, "/w/sub").as_deref(), Some("h"));
+        assert_eq!(group_at(&s, "/w/sub/deep").as_deref(), Some("h"));
     }
 }

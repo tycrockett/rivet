@@ -1,8 +1,7 @@
-//! Bolt's editor theme (`themeStore`, `services/monaco`): the Monaco theme
-//! the user picked in Bolt (`theme.json`), and what Bolt derives from it —
-//! the terminal's xterm colors (`monacoToXtermTheme`) and the `--theme-*`
-//! values the terminal frame and notes strip are drawn with
-//! (`applyThemeCssVars`). The theme files are Bolt's own, compiled in.
+//! Rivet's editor theme: the Monaco theme the user picked (`theme.json`),
+//! and what is derived from it — the terminal's xterm colors and the
+//! `--theme-*` values the terminal frame and notes strip are drawn with.
+//! The theme files are compiled in.
 
 use std::{collections::HashMap, sync::LazyLock};
 
@@ -24,8 +23,8 @@ const THEMES: &[(&str, &str)] = &[
     ("atom-one-dark", include_str!("../themes/Atom One Dark.json")),
 ];
 
-/// `bolt-dark` (`monacoTheme.ts`), the default, which has no JSON file.
-const BOLT_DARK: &str = r##"{
+/// `dark`, the default, which has no JSON file.
+const DARK: &str = r##"{
   "rules": [
     { "token": "comment", "foreground": "6b7280" },
     { "token": "keyword", "foreground": "67e8f9" },
@@ -70,7 +69,7 @@ pub struct Xterm {
     pub ansi: [u32; 16],
 }
 
-/// The `--theme-*` values Bolt's chrome is drawn with.
+/// The `--theme-*` values the chrome is drawn with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Vars {
     pub bg: u32,
@@ -88,13 +87,13 @@ pub struct Vars {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct BoltTheme {
+pub struct Theme {
     pub xterm: Xterm,
     pub vars: Vars,
 }
 
-impl BoltTheme {
-    /// The surface everything but the terminal box is drawn on: Bolt's
+impl Theme {
+    /// The surface everything but the terminal box is drawn on: the
     /// terminal canvas (`--tx-canvas`, the background 12% toward black), so
     /// the box, in the editor background, stands out in the same tint.
     pub fn chrome(&self) -> u32 {
@@ -103,7 +102,7 @@ impl BoltTheme {
 
     /// NSH's design tokens (shadcn's `cssVars`) in this theme's colors, so
     /// the strip, the tab bar and the palette's NSH parts follow the editor
-    /// theme as Bolt's `--theme-*` chrome does.
+    /// theme.
     pub fn tokens_json(&self) -> String {
         let v = &self.vars;
         let chrome = self.chrome();
@@ -164,9 +163,9 @@ pub fn mix(a: u32, p: f32, b: u32) -> u32 {
     join([0, 1, 2].map(|i| (a[i] as f32 * p + b[i] as f32 * (1.0 - p)).round() as u32))
 }
 
-fn build(theme: &MonacoTheme) -> BoltTheme {
+fn build(theme: &MonacoTheme) -> Theme {
     let color = |key: &str| theme.colors.get(key).and_then(|c| hex(c));
-    // The last rule naming a token wins, as Bolt's map is built.
+    // The last rule naming a token wins.
     let mut tokens: HashMap<&str, u32> = HashMap::new();
     for r in &theme.rules {
         if let (Some(t), Some(f)) = (r.token.as_deref(), r.foreground.as_deref().and_then(hex)) {
@@ -213,7 +212,7 @@ fn build(theme: &MonacoTheme) -> BoltTheme {
         success: added.unwrap_or_else(|| token(&["string"], 0x16a34a)),
         error: color("editorError.foreground").unwrap_or(deleted),
     };
-    BoltTheme { xterm, vars }
+    Theme { xterm, vars }
 }
 
 #[derive(Deserialize)]
@@ -221,22 +220,19 @@ struct Choice {
     theme: Option<String>,
 }
 
-/// The key Bolt's `theme.json` names: this app's own, else Bolt's, else
-/// `bolt-dark`.
+/// The key `theme.json` names, else `dark`.
 fn chosen() -> String {
-    [settings::data_dir(), settings::bolt_data_dir()]
-        .iter()
-        .find_map(|d| {
-            let text = std::fs::read_to_string(d.join("theme.json")).ok()?;
-            serde_json::from_str::<Choice>(&text).ok()?.theme
-        })
-        .unwrap_or_else(|| "bolt-dark".into())
+    (|| {
+        let text = std::fs::read_to_string(settings::data_dir().join("theme.json")).ok()?;
+        serde_json::from_str::<Choice>(&text).ok()?.theme
+    })()
+    .unwrap_or_else(|| "dark".into())
 }
 
 /// The theme, read once.
-pub static BOLT_THEME: LazyLock<BoltTheme> = LazyLock::new(|| {
+pub static THEME: LazyLock<Theme> = LazyLock::new(|| {
     let key = chosen();
-    let json = THEMES.iter().find(|(k, _)| *k == key).map_or(BOLT_DARK, |(_, j)| j);
+    let json = THEMES.iter().find(|(k, _)| *k == key).map_or(DARK, |(_, j)| j);
     build(&serde_json::from_str(json).unwrap_or_default())
 });
 
@@ -245,7 +241,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn atom_one_dark_maps_as_bolts_xterm_theme_does() {
+    fn atom_one_dark_maps_to_the_xterm_theme() {
         let (_, json) = THEMES.iter().find(|(k, _)| *k == "atom-one-dark").unwrap();
         let t = build(&serde_json::from_str(json).unwrap());
         assert_eq!(t.xterm.background, 0x1e2127);

@@ -1,10 +1,10 @@
-//! The open pull request of a workspace's branch (Bolt's `useTabPrs` +
-//! `getPrForBranch` + `prStatus.ts`): [`fetch`] for the PR chip under each
+//! The open pull request of a workspace's branch:
+//! [`fetch`] for the PR chip under each
 //! row, [`fetch_detail`] for the current workspace's PR bar (`pr_bar.rs`),
 //! which adds comments, reviews, review threads and the branch's last push.
 //! `gh` is a network round trip, so the strip asks only for a branch with
 //! an upstream, again when the branch moves, every 15 s while checks run,
-//! and every 5 minutes otherwise (Bolt asks again on window focus instead).
+//! and every 5 minutes otherwise.
 
 use std::process::{Command, Output};
 

@@ -1,5 +1,5 @@
-//! Bolt's MCP server (`mcpServer.js`, its streamable HTTP transport): the
-//! `bolt` server every agent reaches at `http://127.0.0.1:41777/mcp`
+//! Rivet's MCP server (streamable HTTP transport): the `rivet` server every
+//! agent reaches at `http://127.0.0.1:41779/mcp`
 //! (`~/.omp/agent/mcp.json`, `~/.claude.json`, `~/.codex/config.toml`). JSON-RPC over `POST /mcp`,
 //! batches allowed, notifications answered 202; `GET` 405, `DELETE` 204.
 //!
@@ -7,19 +7,16 @@
 //! `tools/list` are answered there; a `tools/call` crosses to the engine
 //! thread, which owns every signal and the PTY table, over a channel drained
 //! by a task of the app ([`spawn_root`]), and its answer comes back on a
-//! channel of its own, waited on as long as Bolt waits (10 s, 120 s a
-//! command for the palette's slow verbs).
+//! channel of its own, waited on for 10 s (120 s a command for the palette's
+//! slow verbs).
 //!
-//! The tool schemas are Bolt's (`tools.json`, dumped from
-//! `_handleToolsList`), with Rivet's names where they differ: `startAgents`
-//! starts whatever agent the user's `agentCommand` is, and `saveNote`
-//! saves a rivet note. The tools Rivet has nothing behind (selection,
-//! diagnostics, the model canvas, graphs, boards, terminal transcripts,
-//! group sessions) stay listed and answer that they are not supported
-//! here; those it backs in part (the web tab tools) say what is missing.
+//! The tool schemas live in `tools.json`; only tools Rivet backs are listed.
+//! `startAgents` starts whatever agent the user's `agentCommand` is, and
+//! `saveNote` saves a rivet note. The web tab tools (`browse`,
+//! `getInspectedElement`) cover what Rivet's web tabs can do.
 //!
-//! Unlike Bolt's, a request carrying an `Origin` that is not this machine is
-//! refused: a web page could otherwise post to it and type into terminals.
+//! A request carrying an `Origin` that is not this machine is refused: a web
+//! page could otherwise post to it and type into terminals.
 
 mod editor;
 mod notes;
@@ -41,41 +38,17 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::{hub::engine::spawn_root, state::Shell};
 
 /// Fixed, because `claude mcp add`, `codex mcp add` and omp's `mcp.json` store a literal URL.
-const PORT: u16 = 41777;
-/// Bolt's `HTTP_RETRY_MS`: while another app holds the port.
+const PORT: u16 = 41779;
+/// How long to wait before binding the port again when another process holds it.
 const RETRY: Duration = Duration::from_secs(5);
-/// Bolt's `REQUEST_TIMEOUT`.
+/// How long a tool call may take before its caller is told it timed out.
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// Bolt's `RUN_COMMAND_TIMEOUT`, per command of a batch, at most ten.
+/// The same, per command of a `runCommand` batch (or branch of a `createWorktrees` one), at most ten.
 const SLOW_TIMEOUT: Duration = Duration::from_secs(120);
 /// A request body past this is refused rather than read.
 const MAX_BODY: usize = 8 << 20;
 
 const TOOLS_JSON: &str = include_str!("tools.json");
-
-/// The tools listed but not backed by anything in Rivet.
-const UNSUPPORTED: &[&str] = &[
-    "getCurrentSelection",
-    "getLatestSelection",
-    "getDiagnostics",
-    "startGroupSession",
-    "readTerminals",
-    "readBoard",
-    "listBoards",
-    "postBoard",
-    "graphUpsert",
-    "graphRead",
-    "graphRemove",
-    "upsertContainers",
-    "upsertComponents",
-    "setRelationships",
-    "removeContainers",
-    "removeComponents",
-    "removeRelationships",
-    "getOntology",
-    "getSelection",
-    "showInBolt",
-];
 
 /// A tool's answer: its text, or an error the caller sees as `isError`.
 pub type ToolResult = Result<String, String>;
@@ -108,9 +81,6 @@ async fn serve_calls(shell: Shell, mut rx: UnboundedReceiver<Call>) {
 }
 
 async fn dispatch(shell: Shell, name: &str, args: &Value) -> ToolResult {
-    if UNSUPPORTED.contains(&name) {
-        return Err(format!("{name} is not supported in Rivet"));
-    }
     if let Some(r) = workspace::call(shell, name, args).await {
         return r;
     }
@@ -246,8 +216,7 @@ fn respond(out: &mut TcpStream, status: u16, reason: &str, body: Option<&Value>)
     out.flush()
 }
 
-/// One JSON-RPC message (`_dispatchJsonRpc`): its response, or `None` for a
-/// notification.
+/// One JSON-RPC message: its response, or `None` for a notification.
 fn handle(msg: &Value, tx: &UnboundedSender<Call>) -> Option<Value> {
     let id = msg.get("id").filter(|id| !id.is_null())?.clone();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -274,23 +243,12 @@ fn initialize(params: &Value) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": "Rivet", "version": env!("CARGO_PKG_VERSION") },
+        "serverInfo": { "name": "rivet", "version": env!("CARGO_PKG_VERSION") },
     })
 }
 
-/// Bolt's schemas, the unsupported ones saying so first, the partly
-/// supported ones what they lack.
 fn tools_list() -> Value {
-    let mut tools: Vec<Value> = serde_json::from_str(TOOLS_JSON).expect("tools.json is valid JSON");
-    for tool in &mut tools {
-        let name = tool["name"].as_str().unwrap_or_default();
-        let description = tool["description"].as_str().unwrap_or_default();
-        if UNSUPPORTED.contains(&name) {
-            tool["description"] = Value::String(format!("Not supported in Rivet: returns an error. {description}"));
-        } else if let Some((_, note)) = web::NOTES.iter().find(|(n, _)| *n == name) {
-            tool["description"] = Value::String(format!("{note} {description}"));
-        }
-    }
+    let tools: Vec<Value> = serde_json::from_str(TOOLS_JSON).expect("tools.json is valid JSON");
     json!({ "tools": tools })
 }
 
@@ -326,10 +284,14 @@ mod tests {
     }
 
     #[test]
-    fn every_unsupported_tool_is_listed() {
+    fn every_tool_is_listed_once_with_a_schema() {
         let tools: Vec<Value> = serde_json::from_str(TOOLS_JSON).unwrap();
-        for name in UNSUPPORTED {
-            assert!(tools.iter().any(|t| t["name"] == *name), "{name} is not in tools.json");
+        let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for tool in &tools {
+            assert!(tool["description"].is_string() && tool["inputSchema"].is_object(), "{} lacks a description or schema", tool["name"]);
         }
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), tools.len());
     }
 }

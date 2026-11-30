@@ -1,4 +1,4 @@
-//! The shell's state: Bolt's settings and the terminals of every
+//! The shell's state: the settings and the terminals of every
 //! workspace, laid out in columns, as signals every view reads through
 //! [`shell()`]. The PTYs themselves are not signals: they live in a
 //! per-thread table keyed by terminal id, on the engine thread that owns
@@ -28,12 +28,11 @@ use crate::{
     settings::{self, Settings},
 };
 
-/// A terminal of a workspace (Bolt's terminal tab: `mode: "terminal"`,
-/// `filePath` = its cwd).
+/// A terminal of a workspace (its cwd is its file path).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Term {
     pub id: u64,
-    /// Bolt's pty session id shape, `pty-<ms>-<n>`: what hub handles hash
+    /// The pty session id shape, `pty-<ms>-<n>`: what hub handles hash
     /// (`sessionTag`) and what the thread stores.
     pub session_id: String,
     pub cwd: String,
@@ -42,9 +41,8 @@ pub struct Term {
 }
 
 /// A file open for editing in a workspace's columns (notes,
-/// `keybindings.json`, what the MCP `openFile` shows; Bolt's file tab:
-/// `mode: "file"`), shown as its text or as its changes against `HEAD`; or,
-/// with a [`Proposal`], a diff tab (Bolt's `mode: "diff"`, `openDiffAtom`).
+/// `keybindings.json`, what the MCP `openFile` shows), shown as its text or as its changes against `HEAD`; or,
+/// with a [`Proposal`], a diff tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Doc {
     pub id: u64,
@@ -86,7 +84,7 @@ pub enum DocMode {
     Diff { unified: bool },
 }
 
-/// A workspace's Changes tab (Bolt's `ChangesTab`, opened by `diff`): the
+/// A workspace's Changes tab (opened by `diff`): the
 /// files a diff touches, one shown as a diff.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Changes {
@@ -99,22 +97,20 @@ pub struct Changes {
     pub n: u64,
 }
 
-/// A web tab of a workspace (Bolt's `WebTab`, `mode: "web"`): its page
+/// A web tab of a workspace: its page
 /// stays loaded while the tab is open, shown or not (`web.rs`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Web {
     pub id: u64,
     pub cwd: String,
-    /// The URL it opened on, empty for a blank tab (Bolt's tab id
-    /// `web:<url>`): `browser <url>` again shows this tab.
+    /// The URL it opened on, empty for a blank tab: `browser <url>` again shows this tab.
     pub opened: String,
     /// The page's URL now, empty while none loaded.
     pub url: String,
     pub loading: bool,
     pub back: bool,
     pub forward: bool,
-    /// The `browse` MCP tool may navigate, click and type in it (Bolt's
-    /// robot button).
+    /// The `browse` MCP tool may navigate, click and type in it.
     pub armed: bool,
     /// Bumped by each shift-click in the page, for the toolbar's flash.
     pub inspected: u64,
@@ -147,6 +143,9 @@ pub struct Shell {
     /// took the keys: the active column's terminal takes them, even from
     /// the open palette, and clears it.
     pub focus_pending: Signal<bool>,
+    /// The terminal whose view has the keyboard focus, if one does
+    /// (`terminal.sendText` writes to it).
+    pub key_terminal: Signal<Option<u64>>,
     /// Bumped by each submit: a command still running when a newer one
     /// starts must not move the directory (`useCommandExecution`'s
     /// `runIdRef`).
@@ -179,8 +178,8 @@ struct Live {
 /// Lines a terminal keeps above its screen.
 pub const SCROLLBACK: usize = 5000;
 
-/// The `settings.extra` key of the code text size, its default (Bolt's
-/// xterm and Monaco size) and the sizes ⌘+ / ⌘- step within.
+/// The `settings.extra` key of the code text size, its default
+/// (the terminal's and the editor's size) and the sizes ⌘+ / ⌘- step within.
 const FONT_SIZE_KEY: &str = "fontSize";
 pub const DEFAULT_FONT_SIZE: f32 = 12.0;
 const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
@@ -209,7 +208,6 @@ fn next_id() -> u64 {
 /// Makes the shell's state and provides it to everything below.
 pub fn provide() -> Shell {
     let loaded = settings::load();
-    crate::notes::migrate_home_memories(&loaded);
     let shell = Shell {
         settings: signal(loaded),
         terms: signal(Vec::new()),
@@ -224,10 +222,11 @@ pub fn provide() -> Shell {
         collapse_tick: signal(0),
         panes_overlay: signal(false),
         focus_pending: signal(false),
+        key_terminal: signal(None),
         run_id: signal(0),
     };
     provide_context(shell);
-    // Saved as it changes (Bolt debounces 500 ms; the file is small).
+    // Saved as it changes (the file is small).
     let first = std::cell::Cell::new(true);
     effect(move || {
         let c = shell.collapse.get();
@@ -240,11 +239,11 @@ pub fn provide() -> Shell {
     shell
 }
 
-/// Puts back the terminals of the last run (Bolt's `loadSession`): each
+/// Puts back the terminals of the last run: each
 /// saved session the daemon still holds is attached again, into the
 /// workspace and column it was in, its scrollback replayed. A live session
 /// nothing saved refers to is attached too, in a column of its own in its
-/// workspace: Bolt kills those, but here a lost or stale layout file must
+/// workspace: a lost or stale layout file must
 /// never end a shell (an agent in it with it). Only shells that already
 /// exited are forgotten.
 fn restore_terminals(shell: Shell) {
@@ -497,7 +496,7 @@ impl Shell {
         self.refresh_status(path);
     }
 
-    /// Reads `path`'s git state off the engine thread (Bolt refetches it on
+    /// Reads `path`'s git state off the engine thread (it refreshes on
     /// a directory change and after each command, without polling).
     pub fn refresh_status(&self, path: String) {
         let statuses = self.statuses;
@@ -619,9 +618,8 @@ impl Shell {
         self.columns.update(|c| c.entry(cwd).or_default().add(id, new_column));
     }
 
-    /// Opens a diff tab of `path` against proposed text and shows it
-    /// (`openDiffAtom`): the tab already open on `path` is shown again, with
-    /// the new text (Bolt's keeps the first).
+    /// Opens a diff tab of `path` against proposed text and shows it:
+    /// the tab already open on `path` is shown again, with the new text.
     pub fn open_proposal(&self, cwd: String, path: String, proposal: Proposal) {
         let open = self.docs.with_untracked(|d| d.iter().find(|d| d.cwd == cwd && d.path == path && d.proposal.is_some()).map(|d| d.id));
         if let Some(id) = open {

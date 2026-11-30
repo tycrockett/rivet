@@ -1,4 +1,4 @@
-//! The cards the thread shows (`components/BoltCompose/HubCards.tsx`): the
+//! The cards the thread shows: the
 //! posts, a job's steps, what a command printed, a choice and the finder,
 //! with the result rows' affordances of `SwitchResults.tsx`.
 
@@ -305,7 +305,7 @@ fn job_kind(run: &Option<String>, to: &str) -> (&'static str, String) {
 }
 
 /// A job: its steps with their times, Cancel while it runs, Continue on an
-/// approval, Open in terminal once it has a hop, a reply under a `@bolt`
+/// approval, Open in terminal once it has a hop, a reply under a `@app`
 /// job.
 pub fn job_card(hub: Hub, entry: &HubEntry, now: Signal<f64>) -> AnyElement {
     let HubEntry::Job { id, ask, to, run, started_at, ended_at, steps, status, hop, error: err, .. } = entry else {
@@ -355,7 +355,7 @@ pub fn job_card(hub: Hub, entry: &HubEntry, now: Signal<f64>) -> AnyElement {
     for (i, s) in steps.iter().enumerate() {
         c = c.child(step_row(hub, &jid, i, s, now));
     }
-    if run.as_deref() == Some("bolt") && hop.is_some() && !running {
+    if run.as_deref() == Some("rivet") && hop.is_some() && !running {
         let draft = signal(String::new());
         let jid = jid.clone();
         c = c.child(
@@ -367,7 +367,7 @@ pub fn job_card(hub: Hub, entry: &HubEntry, now: Signal<f64>) -> AnyElement {
                     if t.trim().is_empty() {
                         return;
                     }
-                    engine::reply_bolt(hub, &jid, t.to_owned());
+                    engine::reply_app(hub, &jid, t.to_owned());
                     draft.set(String::new());
                 })
                 .placeholder("Reply…")
@@ -506,7 +506,7 @@ fn git_icon(icon: &str) -> (&'static str, u32) {
         "terminal" => ("›", 0xa3a3a3),
         "stash" => ("▤", 0xfbbf24),
         "warning" => ("⚠", 0xfbbf24),
-        // `checkout`, and Bolt's fallback: a branch in cyan.
+        // `checkout`, and the fallback: a branch in cyan.
         _ => ("⑂", 0x06b6d4),
     }
 }
@@ -668,7 +668,7 @@ fn branch_list(b: &BranchList, run: Rc<dyn Fn(String)>) -> View {
             .child(text("⑂").text_size(px(14.0)).text_color(muted()))
             .child(text("Branches").text_size(px(14.0)).font_weight(FontWeight::BOLD).text_color(rgb(FG))),
     );
-    let surface = crate::theme::BOLT_THEME.vars.bg;
+    let surface = crate::theme::THEME.vars.bg;
     for item in &b.list {
         let current = item.name == b.current;
         let default = b.default_branch.as_deref() == Some(item.name.as_str());
@@ -686,10 +686,10 @@ fn branch_list(b: &BranchList, run: Rc<dyn Fn(String)>) -> View {
             names = names.child(badge("default", mix(FG, surface, 0.2), muted()));
         }
         if item.is_worktree {
-            let accent = crate::theme::BOLT_THEME.vars.accent;
+            let accent = crate::theme::THEME.vars.accent;
             names = names.child(badge("worktree", mix(accent, surface, 0.25), rgb(accent)));
         }
-        let (cloud, cloud_color) = if item.has_remote { ("☁", rgb(crate::theme::BOLT_THEME.vars.accent)) } else { ("⊘", rgb(0xec4899)) };
+        let (cloud, cloud_color) = if item.has_remote { ("☁", rgb(crate::theme::THEME.vars.accent)) } else { ("⊘", rgb(0xec4899)) };
         col = col.child(
             view()
                 .flex_row()
@@ -761,7 +761,7 @@ fn bookmarks(items: &[(String, String)]) -> View {
                 .justify_between()
                 .gap_2()
                 .child(text(tilde(path)).flex_1().min_w(px(0.0)).number_of_lines(1).text_size(px(14.0)).text_color(move || theme().foreground))
-                .child(text(key.clone()).text_size(px(14.0)).text_color(rgb(crate::theme::BOLT_THEME.vars.accent))),
+                .child(text(key.clone()).text_size(px(14.0)).text_color(rgb(crate::theme::THEME.vars.accent))),
         );
     }
     col
@@ -812,7 +812,7 @@ fn notes_list(shell: Shell, items: &[(String, String)]) -> View {
 /// `DiffView`: a diff's lines in its colors: headers faint and bold, adds,
 /// deletes, hunks, file starts.
 fn diff_text(body: &str) -> View {
-    let accent = crate::theme::BOLT_THEME.vars.accent;
+    let accent = crate::theme::THEME.vars.accent;
     let mut col = view();
     for l in body.lines() {
         let (color, bold) = if l.starts_with("+++") || l.starts_with("---") {

@@ -1,5 +1,5 @@
-//! A workspace's columns (Bolt's `EditorColumns`, the group actions of
-//! `editorStore` and `services/panes/paneActions.ts`): groups side by
+//! A workspace's columns (the group actions of
+//! the editor and pane state): groups side by
 //! side, each with its tabs (terminals and files, by id) and one of them
 //! shown; one group active. Pure, so the rules are tested without a window.
 

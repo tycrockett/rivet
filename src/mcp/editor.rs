@@ -1,11 +1,11 @@
-//! The editor tools of Bolt's MCP server (`useMcpBridge.ts`'s `openFile`,
+//! The editor tools of Rivet's MCP server (`openFile`,
 //! `getOpenEditors`, `saveDocument`, `checkDocumentDirty`, `openDiff`,
 //! `close_tab`, `closeAllDiffTabs`) over the current workspace's columns: a
 //! file opens as a file tab ([`Shell::open_editable_at`], `viewer.rs`), a
 //! diff as a tab over the text proposed ([`Shell::open_proposal`]).
 //!
-//! Bolt's tabs are named by their path (a diff's `diff:<path>`); Rivet's
-//! are numbered, so each tool finds a tab by the path or name it was given.
+//! Rivet's tabs are numbered, so each tool finds a tab by the path or name
+//! it was given.
 
 use std::path::Path;
 
@@ -34,7 +34,7 @@ pub async fn call(shell: Shell, name: &str, args: &Value) -> Option<ToolResult> 
     })
 }
 
-/// A string argument that is there and not empty (Bolt tests `!arg`).
+/// A string argument that is there and not empty.
 fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
@@ -49,12 +49,12 @@ fn resolve(shell: Shell, path: &str) -> String {
     }
 }
 
-/// `openFile` (`handleOpenFile`): opens the file and, given `startText`,
+/// `openFile`: opens the file and, given `startText`,
 /// selects from its first occurrence to the first `endText` after it (the
 /// end of `startText` without one), to the end of that line with
-/// `selectToEndOfLine`. Bolt only moves the caret to `startText`.
+/// `selectToEndOfLine`.
 /// `preview` and `makeFrontmost` (the window's front) have nothing to do
-/// here, as in Bolt.
+/// here.
 async fn open_file(shell: Shell, args: &Value) -> ToolResult {
     let Some(file_path) = text_arg(args, "filePath") else {
         return Err("filePath is required".into());
@@ -128,16 +128,16 @@ fn position(text: &str, offset: usize) -> (u32, u32) {
 
 /// What the tools know of a tab, by its id.
 struct Tab {
-    /// Bolt's `mode`.
+    /// The tab's `mode`.
     mode: &'static str,
-    /// Bolt's `filePath || id`.
+    /// The tab's `filePath`, or its id.
     file_path: String,
-    /// What `close_tab` answers to: Bolt's id, path and file name.
+    /// What `close_tab` answers to: the tab's id, path and file name.
     names: Vec<String>,
     dirty: bool,
 }
 
-/// Tab `id` of any workspace, as a Bolt tab: a terminal's `filePath` is its
+/// Tab `id` of any workspace, as the tools report it: a terminal's `filePath` is its
 /// directory, a web tab's its URL; a Changes or Settings tab has no path,
 /// so its id's name.
 fn describe(shell: Shell, id: u64) -> Option<Tab> {
@@ -173,7 +173,7 @@ fn describe(shell: Shell, id: u64) -> Option<Tab> {
         w.iter().find(|w| w.id == id).map(|w| Tab {
             mode: "web",
             file_path: w.url.clone(),
-            // Bolt's id is `web:<the URL it opened on>`.
+            // A web tab's id is `web:<the URL it opened on>`.
             names: [format!("web:{}", w.opened), w.opened.clone(), w.url.clone()].into_iter().filter(|n| !n.is_empty() && n != "web:").collect(),
             dirty: false,
         })
@@ -189,7 +189,7 @@ fn describe(shell: Shell, id: u64) -> Option<Tab> {
         .then(|| Tab { mode: "settings", file_path: "settings".into(), names: Vec::new(), dirty: false })
 }
 
-/// `getOpenEditors` (`handleGetOpenEditors`): every tab of the current
+/// `getOpenEditors`: every tab of the current
 /// workspace's columns, left to right, as `{ filePath, isActive, isDirty,
 /// mode }`; a tab is dirty here for the 400 ms between typing and its save.
 fn open_editors(shell: Shell) -> String {
@@ -210,8 +210,8 @@ fn open_editors(shell: Shell) -> String {
     Value::Array(editors).to_string()
 }
 
-/// The file tab open on `path`, in any workspace (Bolt matches the tab by
-/// its path). A diff tab has the path of its file too, so `any` lets it
+/// The file tab open on `path`, in any workspace. A diff tab has the path
+/// of its file too, so `any` lets it
 /// count.
 fn doc_at(shell: Shell, path: &str, any: bool) -> Option<u64> {
     shell.docs.with_untracked(|d| {
@@ -219,7 +219,7 @@ fn doc_at(shell: Shell, path: &str, any: bool) -> Option<u64> {
     })
 }
 
-/// `saveDocument` (`handleSaveDocument`): writes what was typed and not yet
+/// `saveDocument`: writes what was typed and not yet
 /// saved; `File not open` when no file tab shows the path.
 fn save_document(shell: Shell, args: &Value) -> ToolResult {
     let Some(file_path) = text_arg(args, "filePath") else {
@@ -234,7 +234,7 @@ fn save_document(shell: Shell, args: &Value) -> ToolResult {
     }
 }
 
-/// `checkDocumentDirty` (`handleCheckDocumentDirty`): `{ isDirty }`, or
+/// `checkDocumentDirty`: `{ isDirty }`, or
 /// `{ isDirty: false, notOpen: true }` for a path no tab shows.
 fn check_document_dirty(shell: Shell, args: &Value) -> ToolResult {
     let Some(file_path) = text_arg(args, "filePath") else {
@@ -247,9 +247,9 @@ fn check_document_dirty(shell: Shell, args: &Value) -> ToolResult {
     .to_string())
 }
 
-/// `openDiff` (`handleOpenDiff`): a diff tab of `old_file_path` as it is now
-/// (empty when it does not exist yet) against `new_file_contents`. Like
-/// Bolt's, it answers at once: nothing waits for the diff to be accepted
+/// `openDiff`: a diff tab of `old_file_path` as it is now
+/// (empty when it does not exist yet) against `new_file_contents`. It
+/// answers at once: nothing waits for the diff to be accepted
 /// or rejected, and `new_file_path` is not read. `tab_name` is not shown
 /// but `close_tab` answers to it. Opening the same file's diff again shows
 /// the tab with the new text.
@@ -266,9 +266,9 @@ async fn open_diff(shell: Shell, args: &Value) -> ToolResult {
     Ok(format!("Opened diff for {old_path}"))
 }
 
-/// `close_tab` (`handleCloseTab`): the first tab whose id, path or file
+/// `close_tab`: the first tab whose id, path or file
 /// name is `tab_name`, the current workspace's first, then the others'. A
-/// terminal answers to its session id only: Bolt's match on a directory's
+/// terminal answers to its session id only: a match on a directory's
 /// name would close a shell for it.
 fn close_tab(shell: Shell, args: &Value) -> ToolResult {
     let Some(tab_name) = text_arg(args, "tab_name") else {
@@ -288,7 +288,7 @@ fn close_tab(shell: Shell, args: &Value) -> ToolResult {
     Err(format!("Tab not found: {tab_name}"))
 }
 
-/// `closeAllDiffTabs` (`handleCloseAllDiffTabs`): every diff tab, in every
+/// `closeAllDiffTabs`: every diff tab, in every
 /// workspace (they are the ones `openDiff` made, and the workspace showing
 /// when it ran need not be the one showing now).
 fn close_all_diff_tabs(shell: Shell) -> String {
