@@ -17,7 +17,7 @@ use crate::{
     git,
     hints::{self, Opts},
     state::{Shell, shell},
-    theme::THEME,
+    theme,
 };
 
 /// How often the working tree is looked at while the tab shows: it is
@@ -77,7 +77,7 @@ impl ChangedFile {
             'R' => ('R', 0x61afef),
             '?' => ('U', 0x98c379),
             'U' => ('C', 0xe06c75),
-            other => (other, THEME.vars.fg_muted),
+            other => (other, theme::current().vars.fg_muted),
         }
     }
 }
@@ -315,12 +315,10 @@ pub fn ChangesView(props: ChangesViewProps) -> impl IntoElement {
     });
     cleanup(move || watcher.cancel());
 
-    let v = &THEME.vars;
-    let (bg, muted) = (v.bg, v.fg_muted);
     let list_width = signal(200.0_f32);
     h_resizable()
         .flex_1()
-        .bg(color(bg))
+        .bg(move || color(theme::current().vars.bg))
         .handle_accessibility_label("Resize the file list")
         .child(
             resizable_panel()
@@ -332,7 +330,12 @@ pub fn ChangesView(props: ChangesViewProps) -> impl IntoElement {
         )
         .child(resizable_panel().child(dynamic(move || {
             let empty = |s: &str| {
-                view().flex_1().items_center().justify_center().child(text(s.to_owned()).text_sm().text_color(color(muted))).into_element()
+                view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(text(s.to_owned()).text_sm().text_color(move || color(theme::current().vars.fg_muted)))
+                    .into_element()
             };
             match (sides_shown.get(), listing.get()) {
                 (_, Some(Err(e))) => empty(&e),
@@ -389,8 +392,6 @@ fn file_list(
     shown: Signal<Option<(String, String, String)>>,
     reload: Signal<u64>,
 ) -> impl IntoElement {
-    let v = &THEME.vars;
-    let (muted, faint) = (v.fg_muted, crate::theme::mix(v.fg_muted, 0.65, v.bg));
     let cwd = move || tab.with_untracked(|t| t.as_ref().map(|t| t.0.clone()).unwrap_or_default());
     let select = move |path: String| {
         selected.set(Some(path));
@@ -439,7 +440,7 @@ fn file_list(
                         .number_of_lines(1)
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_color(color(muted))
+                        .text_color(move || color(theme::current().vars.fg_muted))
                         .on_press(move || commit_menu(shell, id, cwd())),
                     "changes",
                     Opts::default(),
@@ -450,7 +451,10 @@ fn file_list(
                     text(move || if loading.get() { "..." } else { "↻" })
                         .text_xs()
                         .px_1()
-                        .text_color(color(faint))
+                        .text_color(move || {
+                            let v = theme::current().vars;
+                            color(theme::mix(v.fg_muted, 0.65, v.bg))
+                        })
                         .on_press(move || reload.set(0)),
                     "changes",
                     Opts::default(),
@@ -468,7 +472,10 @@ fn file_list(
                     .font_weight(FontWeight::SEMIBOLD)
                     .px_3()
                     .py_1()
-                    .text_color(color(faint))
+                    .text_color(move || {
+                        let v = theme::current().vars;
+                        color(theme::mix(v.fg_muted, 0.65, v.bg))
+                    })
                     .into_element(),
                 Row::File(file, _) => file_row(shell, cwd(), file, selected, select, list).into_element(),
             })))
@@ -505,8 +512,6 @@ fn file_row(
     select: impl Fn(String) + Copy + 'static,
     list: ElementRef,
 ) -> impl IntoElement {
-    let v = &THEME.vars;
-    let (fg, muted, accent) = (v.fg, v.fg_muted, v.accent);
     let (letter, letter_color) = file.status();
     let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_owned();
     let path = file.path.clone();
@@ -565,7 +570,10 @@ fn file_row(
         })
         .child(view().w(px(2.0)).h_full().bg({
             let is_selected = is_selected.clone();
-            move || if is_selected() { color(accent) } else { color(accent).opacity(0.0) }
+            move || {
+                let accent = color(theme::current().vars.accent);
+                if is_selected() { accent } else { accent.opacity(0.0) }
+            }
         }))
         .child(
             text(letter.to_string())
@@ -582,7 +590,10 @@ fn file_row(
                 .number_of_lines(1)
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
-                .text_color(move || color(if is_selected() { fg } else { muted })),
+                .text_color(move || {
+                    let v = theme::current().vars;
+                    color(if is_selected() { v.fg } else { v.fg_muted })
+                }),
         )
         .child(counts);
     hints::hint(row, "changes", Opts { primary: true, ..Opts::default() }, Some(list), move || select(hint_path.clone()))

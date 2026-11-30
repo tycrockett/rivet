@@ -37,7 +37,7 @@ use crate::{
     hints::{self, Opts},
     hub::engine::spawn_root,
     state::{Shell, Web},
-    theme::THEME,
+    theme,
 };
 
 /// Console entries a tab keeps.
@@ -459,8 +459,6 @@ pub fn tab_view(shell: Shell, layer: Layer, id: u64, column_active: bool) -> imp
         set_timeout(Duration::from_millis(1500), move || sent.set(false));
     });
 
-    let v = &THEME.vars;
-    let (bg, fg, muted, border, hover) = (v.bg, v.fg, v.fg_muted, v.border, v.bg_hover);
     let button = move |label: &'static str, on: fn(Shell, u64), enabled: Box<dyn Fn() -> bool>| {
         let enabled: std::rc::Rc<dyn Fn() -> bool> = enabled.into();
         let (e1, e2, e3) = (enabled.clone(), enabled.clone(), enabled);
@@ -470,8 +468,11 @@ pub fn tab_view(shell: Shell, layer: Layer, id: u64, column_active: bool) -> imp
                 .px(px(6.0))
                 .py(px(2.0))
                 .rounded(px(4.0))
-                .text_color(move || color(if e1() { fg } else { muted }).opacity(if e1() { 1.0 } else { 0.35 }))
-                .hover(move |s| s.bg(color(hover)))
+                .text_color(move || {
+                    let v = theme::current().vars;
+                    color(if e1() { v.fg } else { v.fg_muted }).opacity(if e1() { 1.0 } else { 0.35 })
+                })
+                .hover(|s| s.bg(move || color(theme::current().vars.bg_hover)))
                 .on_press(move || {
                     if e2() {
                         on(shell, id);
@@ -499,7 +500,7 @@ pub fn tab_view(shell: Shell, layer: Layer, id: u64, column_active: bool) -> imp
 
     view()
         .flex_1()
-        .bg(color(bg))
+        .bg(move || color(theme::current().vars.bg))
         .child(
             view()
                 .flex_row()
@@ -508,7 +509,7 @@ pub fn tab_view(shell: Shell, layer: Layer, id: u64, column_active: bool) -> imp
                 .h(px(32.0))
                 .px_2()
                 .border_b_1()
-                .border_color(color(border))
+                .border_color(move || color(theme::current().vars.border))
                 .child(button("←", |s, id| go(s, id, Go::Back), Box::new(back)))
                 .child(button("→", |s, id| go(s, id, Go::Forward), Box::new(forward)))
                 .child(dynamic(move || {
@@ -536,23 +537,29 @@ pub fn tab_view(shell: Shell, layer: Layer, id: u64, column_active: bool) -> imp
                         })
                         .auto_focus(blank && column_active)
                         .placeholder("Search or enter address")
-                        .placeholder_color(color(muted))
-                        .text_color(color(muted))
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg_muted))
                         .text_size(px(12.0))
                         .flex_1()
                         .min_w(px(0.0))
                         .ml_1(),
                 )
-                .child(when(move || sent.get(), move || text("⌖").text_sm().text_color(color(fg))))
+                .child(when(move || sent.get(), move || text("⌖").text_sm().text_color(move || color(theme::current().vars.fg))))
                 .child(hints::hint(
                     text("AI")
                         .text_xs()
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
-                        .text_color(move || color(if armed() { fg } else { muted }))
-                        .bg(move || if armed() { color(hover) } else { color(bg).opacity(0.0) })
-                        .hover(move |s| s.bg(color(hover)))
+                        .text_color(move || {
+                            let v = theme::current().vars;
+                            color(if armed() { v.fg } else { v.fg_muted })
+                        })
+                        .bg(move || {
+                            let v = theme::current().vars;
+                            if armed() { color(v.bg_hover) } else { color(v.bg).opacity(0.0) }
+                        })
+                        .hover(|s| s.bg(move || color(theme::current().vars.bg_hover)))
                         .on_press(move || toggle_armed(shell, id)),
                     "web",
                     Opts::default(),
@@ -565,8 +572,8 @@ pub fn tab_view(shell: Shell, layer: Layer, id: u64, column_active: bool) -> imp
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
-                        .text_color(color(muted))
-                        .hover(move |s| s.bg(color(hover)))
+                        .text_color(move || color(theme::current().vars.fg_muted))
+                        .hover(|s| s.bg(move || color(theme::current().vars.bg_hover)))
                         .on_press(move || copy_url(url.get_untracked(), copied)),
                     "web",
                     Opts::default(),

@@ -11,7 +11,7 @@ use super::{RADIUS, editor::prefix_color};
 use crate::{
     commands::{
         Output,
-        rich::{BranchList, Commit, GitStatus, Rich},
+        rich::{BranchList, Commit, GitStatus, HelpDetail, HelpOverview, Rich},
     },
     hub::{ChoiceOption, Hub, HubEntry, HubStep, JobStatus, ME, StepStatus, engine, finder_matches},
     paths::tilde,
@@ -478,6 +478,8 @@ fn output_card(shell: Shell, o: &Output, run: Rc<dyn Fn(String)>) -> View {
         (Some(Rich::CommitLogs { commits }), _) => commit_logs(commits),
         (Some(Rich::Bookmarks { items }), _) => bookmarks(items),
         (Some(Rich::Notes { items }), _) => notes_list(shell, items),
+        (Some(Rich::HelpOverview(overview)), _) => help_overview(overview),
+        (Some(Rich::HelpDetail(detail)), _) => help_detail(detail, None),
         (None, "branches") => branches(&o.text, run),
         (None, "directoryList") => directory_list(shell, &o.text, run),
         (None, "statusShow" | "stashShow") => diff_text(&o.text),
@@ -668,7 +670,7 @@ fn branch_list(b: &BranchList, run: Rc<dyn Fn(String)>) -> View {
             .child(text("⑂").text_size(px(14.0)).text_color(muted()))
             .child(text("Branches").text_size(px(14.0)).font_weight(FontWeight::BOLD).text_color(rgb(FG))),
     );
-    let surface = crate::theme::THEME.vars.bg;
+    let surface = crate::theme::current().vars.bg;
     for item in &b.list {
         let current = item.name == b.current;
         let default = b.default_branch.as_deref() == Some(item.name.as_str());
@@ -686,10 +688,11 @@ fn branch_list(b: &BranchList, run: Rc<dyn Fn(String)>) -> View {
             names = names.child(badge("default", mix(FG, surface, 0.2), muted()));
         }
         if item.is_worktree {
-            let accent = crate::theme::THEME.vars.accent;
+            let accent = crate::theme::current().vars.accent;
             names = names.child(badge("worktree", mix(accent, surface, 0.25), rgb(accent)));
         }
-        let (cloud, cloud_color) = if item.has_remote { ("☁", rgb(crate::theme::THEME.vars.accent)) } else { ("⊘", rgb(0xec4899)) };
+        let has_remote = item.has_remote;
+        let cloud = if has_remote { "☁" } else { "⊘" };
         col = col.child(
             view()
                 .flex_row()
@@ -715,7 +718,9 @@ fn branch_list(b: &BranchList, run: Rc<dyn Fn(String)>) -> View {
                             v.child(text(item.last_commit.clone()).number_of_lines(1).mt(px(2.0)).text_size(px(12.0)).text_color(faint()))
                         }),
                 )
-                .child(text(cloud).text_size(px(14.0)).text_color(cloud_color)),
+                .child(text(cloud).text_size(px(14.0)).text_color(move || {
+                    Hsla::from(rgb(if has_remote { crate::theme::current().vars.accent } else { 0xec4899 }))
+                })),
         );
     }
     col
@@ -761,7 +766,7 @@ fn bookmarks(items: &[(String, String)]) -> View {
                 .justify_between()
                 .gap_2()
                 .child(text(tilde(path)).flex_1().min_w(px(0.0)).number_of_lines(1).text_size(px(14.0)).text_color(move || theme().foreground))
-                .child(text(key.clone()).text_size(px(14.0)).text_color(rgb(crate::theme::THEME.vars.accent))),
+                .child(text(key.clone()).text_size(px(14.0)).text_color(move || Hsla::from(rgb(crate::theme::current().vars.accent)))),
         );
     }
     col
@@ -809,10 +814,216 @@ fn notes_list(shell: Shell, items: &[(String, String)]) -> View {
     col
 }
 
+/// Interactive categorized command help: category tabs at the top, clickable
+/// command rows that drill down inline to [`help_detail`] with a back button.
+fn help_overview(overview: &HelpOverview) -> View {
+    let overview = overview.clone();
+    let selected: Signal<Option<HelpDetail>> = signal(None);
+    let active_group: Signal<Option<String>> = signal(None);
+    view().child(dynamic(move || {
+        if let Some(detail) = selected.get() {
+            return untracked(move || help_detail(&detail, Some(Rc::new(move || selected.set(None)))).into_element());
+        }
+        let chosen = active_group.get();
+        let overview = overview.clone();
+        untracked(move || {
+            let mut col = view().gap_2();
+            // Header + optional category filter pills when multiple groups exist.
+            col = col.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(text(overview.title.clone()).text_size(px(13.0)).font_weight(FontWeight::BOLD).text_color(rgb(FG)))
+                    .child(text("/help <cmd>").font_family("ui-monospace").text_size(px(10.0)).text_color(faint())),
+            );
+            if overview.groups.len() > 1 {
+                let mut pills = view().flex_row().flex_wrap().gap_1();
+                let pill = |label: String, is_active: bool, on_click: Rc<dyn Fn()>| {
+                    view()
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(if is_active { rgba(0xffffff33) } else { rgba(0xffffff14) })
+                        .hover(|s| s.bg(rgba(0xffffff29)))
+                        .on_press(move || on_click())
+                        .child(
+                            text(label)
+                                .text_size(px(10.0))
+                                .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .text_color(if is_active { rgb(FG) } else { muted() }),
+                        )
+                };
+                pills = pills.child(pill("All".into(), chosen.is_none(), Rc::new(move || active_group.set(None))));
+                for g in &overview.groups {
+                    let title = g.title.clone();
+                    let short = title.strip_prefix("Git · ").unwrap_or(&title).to_owned();
+                    let is_active = chosen.as_deref() == Some(title.as_str());
+                    let next = title.clone();
+                    pills = pills.child(pill(short, is_active, Rc::new(move || active_group.set(Some(next.clone())))));
+                }
+                col = col.child(pills);
+            }
+            for g in &overview.groups {
+                if let Some(filter) = &chosen
+                    && &g.title != filter
+                {
+                    continue;
+                }
+                let mut sec = view().gap(px(2.0)).pt_1().border_t_1().border_color(line()).child(
+                    text(g.title.clone())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(faint())
+                        .mb(px(2.0)),
+                );
+                for item in &g.items {
+                    let detail = item.detail.clone();
+                    sec = sec.child(
+                        view()
+                            .flex_row()
+                            .items_baseline()
+                            .gap_2()
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded_md()
+                            .hover(|s| s.bg(rgba(0xffffff1a)))
+                            .on_press(move || selected.set(Some(detail.clone())))
+                            .child(
+                                text(item.name.clone())
+                                    .font_family("ui-monospace")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex_shrink(0.0)
+                                    .text_color(move || Hsla::from(rgb(crate::theme::current().vars.accent))),
+                            )
+                            .child(
+                                text(item.summary.clone())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .number_of_lines(1)
+                                    .text_size(px(11.0))
+                                    .text_color(muted()),
+                            ),
+                    );
+                }
+                col = col.child(sec);
+            }
+            if !overview.footer.is_empty() {
+                col = col.child(
+                    view()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(line())
+                        .child(text(overview.footer.clone()).text_size(px(10.0)).line_height(px(16.0)).text_color(faint())),
+                );
+            }
+            col.into_element()
+        })
+    }))
+}
+
+/// Detailed help for one command: name, category/status badges, summary,
+/// usage patterns, flags, examples, and notes.
+fn help_detail(d: &HelpDetail, back: Option<Rc<dyn Fn()>>) -> View {
+    let surface = crate::theme::current().vars.bg;
+    let mut header = view().flex_row().items_center().flex_wrap().gap_2();
+    if let Some(back) = back {
+        header = header.child(button("← All", move || back()));
+    }
+    header = header
+        .child(
+            text(d.name.clone())
+                .font_family("ui-monospace")
+                .text_size(px(14.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || Hsla::from(rgb(crate::theme::current().vars.accent))),
+        )
+        .child(badge_owned(d.category.clone(), mix(FG, surface, 0.16), muted()));
+    if let Some(status) = &d.status {
+        let tone = if status == "custom" {
+            rgb(crate::theme::current().vars.accent)
+        } else {
+            warning()
+        };
+        header = header.child(badge_owned(status.clone(), mix(rgb_of(tone), surface, 0.22), tone));
+    }
+    let mut col = view()
+        .gap_2()
+        .child(header)
+        .child(text(d.summary.clone()).text_size(px(12.0)).line_height(px(18.0)).text_color(rgb(FG)));
+
+    if !d.usage.is_empty() {
+        let mut block = view().gap(px(2.0)).pt_1().border_t_1().border_color(line()).child(
+            text("Usage").text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(faint()),
+        );
+        for u in &d.usage {
+            block = block.child(
+                view().px_2().py(px(3.0)).rounded(px(4.0)).bg(rgba(0x00000033)).child(
+                    text(u.clone()).font_family("ui-monospace").text_size(px(11.0)).line_height(px(18.0)).text_color(rgb(FG)),
+                ),
+            );
+        }
+        col = col.child(block);
+    }
+
+    if !d.flags.is_empty() {
+        let mut block = view().gap(px(4.0)).pt_1().border_t_1().border_color(line()).child(
+            text("Flags").text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(faint()),
+        );
+        for f in &d.flags {
+            block = block.child(
+                view()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        text(f.flag.clone())
+                            .font_family("ui-monospace")
+                            .text_size(px(11.0))
+                            .line_height(px(18.0))
+                            .flex_shrink(0.0)
+                            .text_color(move || Hsla::from(rgb(crate::theme::current().vars.accent))),
+                    )
+                    .child(text(f.description.clone()).flex_1().min_w(px(0.0)).text_size(px(11.0)).line_height(px(18.0)).text_color(muted())),
+            );
+        }
+        col = col.child(block);
+    }
+
+    if !d.examples.is_empty() {
+        let mut block = view().gap(px(2.0)).pt_1().border_t_1().border_color(line()).child(
+            text("Examples").text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(faint()),
+        );
+        for ex in &d.examples {
+            block = block.child(
+                text(ex.clone()).font_family("ui-monospace").text_size(px(11.0)).line_height(px(18.0)).text_color(muted()),
+            );
+        }
+        col = col.child(block);
+    }
+
+    if let Some(notes) = &d.notes {
+        col = col.child(
+            view()
+                .pt_1()
+                .border_t_1()
+                .border_color(line())
+                .child(text(notes.clone()).text_size(px(11.0)).line_height(px(18.0)).text_color(faint())),
+        );
+    }
+    col
+}
+
+fn badge_owned(label: String, bg: Rgba, fg: Rgba) -> View {
+    view().px(px(6.0)).py(px(2.0)).rounded(px(4.0)).bg(bg).child(text(label).text_size(px(10.0)).text_color(fg))
+}
+
 /// `DiffView`: a diff's lines in its colors: headers faint and bold, adds,
 /// deletes, hunks, file starts.
 fn diff_text(body: &str) -> View {
-    let accent = crate::theme::THEME.vars.accent;
+    let accent = crate::theme::current().vars.accent;
     let mut col = view();
     for l in body.lines() {
         let (color, bold) = if l.starts_with("+++") || l.starts_with("---") {

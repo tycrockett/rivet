@@ -149,7 +149,7 @@ fn status_color(status: &str, needs_input: bool) -> Hsla {
     } else {
         match status {
             "agent" => 0x98c379,
-            "working" => crate::theme::THEME.vars.accent,
+            "working" => crate::theme::current().vars.accent,
             _ => 0xe5c07b,
         }
     };
@@ -172,7 +172,7 @@ fn badge(color: impl Fn() -> Hsla + 'static, glyph: &'static str) -> View {
                 .text_size(px(9.0))
                 .line_height(px(12.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(crate::theme::THEME.xterm.background)),
+                .text_color(move || Hsla::from(rgb(crate::theme::current().xterm.background))),
         )
 }
 
@@ -286,7 +286,7 @@ pub fn sidebar() -> impl IntoElement {
     // The terminal's background (the editor theme's); rounded like the terminal box on the side it faces.
     view()
         .flex_1()
-        .bg(rgb(crate::theme::THEME.xterm.background))
+        .bg(move || Hsla::from(rgb(crate::theme::current().xterm.background)))
         .rounded_r(px(12.0))
         .overflow_hidden()
         // The hidden title bar's room: the traffic lights sit in it, and it
@@ -325,8 +325,6 @@ pub fn sidebar() -> impl IntoElement {
 fn cycle_dots(shell: Shell) -> impl IntoElement {
     const DOT: f32 = 10.0;
     const GAP: f32 = 3.0;
-    let v = &crate::theme::THEME.vars;
-    let (surface, accent, faint) = (v.bg_surface, v.accent, crate::theme::mix(v.fg_muted, 0.6, v.bg));
     let shown = signal(false);
     let x = animated_value(0.0);
     let fade = animated_value(1.0);
@@ -356,17 +354,45 @@ fn cycle_dots(shell: Shell) -> impl IntoElement {
         });
     });
     when(shown, move || {
-        let dots = (0..4).map(|_| view().w(px(DOT)).h(px(DOT)).rounded_full().bg(rgb(faint)).into_element()).collect::<Vec<_>>();
-        view().bind_opacity(&fade).rounded_full().px_1().py(px(2.0)).bg(rgb(surface)).child(
-            view()
-                .relative()
-                .flex_row()
-                .items_center()
-                .gap(px(GAP))
-                .h(px(DOT))
-                .children(dots)
-                .child(view().absolute().top_0().left_0().w(px(DOT)).h(px(DOT)).rounded_full().bg(rgb(accent)).bind_translate_x(&x)),
-        )
+        let dots = (0..4)
+            .map(|_| {
+                view()
+                    .w(px(DOT))
+                    .h(px(DOT))
+                    .rounded_full()
+                    .bg(move || {
+                        let v = crate::theme::current().vars;
+                        Hsla::from(rgb(crate::theme::mix(v.fg_muted, 0.6, v.bg)))
+                    })
+                    .into_element()
+            })
+            .collect::<Vec<_>>();
+        view()
+            .bind_opacity(&fade)
+            .rounded_full()
+            .px_1()
+            .py(px(2.0))
+            .bg(move || Hsla::from(rgb(crate::theme::current().vars.bg_surface)))
+            .child(
+                view()
+                    .relative()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(GAP))
+                    .h(px(DOT))
+                    .children(dots)
+                    .child(
+                        view()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(DOT))
+                            .h(px(DOT))
+                            .rounded_full()
+                            .bg(move || Hsla::from(rgb(crate::theme::current().vars.accent)))
+                            .bind_translate_x(&x),
+                    ),
+            )
     })
 }
 
@@ -636,7 +662,7 @@ const CARD_HOVER: f32 = 0.11;
 const CARD_ACTIVE: f32 = 0.16;
 
 fn card_tone(amount: f32) -> Hsla {
-    rgb(crate::theme::lighten(crate::theme::THEME.xterm.background, amount)).into()
+    rgb(crate::theme::lighten(crate::theme::current().xterm.background, amount)).into()
 }
 
 /// One tab: its dot, its name, its ports, its ⌘N (× while hovered or
@@ -974,7 +1000,7 @@ fn pr_chip(live: Live, path: String) -> impl IntoElement {
     dynamic(move || {
         let pr = live.prs.with(|m| m.get(&path).and_then(|(_, pr)| pr.clone()))?;
         let color = match pr.badge() {
-            Badge::Failed => crate::theme::THEME.vars.error,
+            Badge::Failed => crate::theme::current().vars.error,
             Badge::Running => 0xe5c07b,
             Badge::Approved => 0x3fb950,
             Badge::Idle => 0x238636,
@@ -1310,7 +1336,7 @@ fn watch(dir: &str, changed: Arc<AtomicBool>) -> Option<notify::RecommendedWatch
 /// else only the uncommitted; nothing when no line changed, a spinner
 /// (`None`) while counting.
 fn loc_badge(loc: Option<git::Loc>) -> Option<AnyElement> {
-    let v = &crate::theme::THEME.vars;
+    let v = crate::theme::current().vars;
     let Some(loc) = loc else {
         return Some(spinner(v.fg_faint, v.fg_muted).tooltip(crate::pr_bar::tip("Counting changed lines…")).into_element());
     };

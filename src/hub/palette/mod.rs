@@ -6,7 +6,6 @@
 mod cards;
 mod editor;
 mod finder;
-mod help;
 
 use std::{cell::RefCell, collections::HashMap, future::Future, rc::Rc};
 
@@ -18,13 +17,13 @@ use self::{
     editor::{Editor, Item, editor},
 };
 use crate::{
-    commands::{self, REGISTRY, is_nav},
+    commands::{self, REGISTRY, help, is_nav},
     hub::{
         ComposeSelf, Hub, HubEntry, HubTarget, JobStatus, ME, PaletteOpen, TargetKind, engine, finder_matches, hub, next_id,
         parse_post, targets as hub_targets,
     },
     state::Shell,
-    theme::THEME,
+    theme,
 };
 
 /// How many of the thread's last entries show (`SHOWN`).
@@ -336,6 +335,16 @@ impl Env {
                 return Plan::says(format!("/{word} runs in the finder · /finder opens it"));
             }
             let env = self.clone();
+            if word == "help" {
+                let target = rest["help".len()..].trim();
+                let say = if target.is_empty() {
+                    "shows commands by category".to_owned()
+                } else {
+                    format!("shows help for {target}")
+                };
+                let rest = rest.to_owned();
+                return Plan::sends(say, move || env.run_or_close(rest.clone())).echoed();
+            }
             if self.registry.iter().any(|r| r == word) {
                 let rest = rest.to_owned();
                 return Plan::sends(format!("runs {word}"), move || env.run_or_close(rest.clone())).echoed();
@@ -729,10 +738,10 @@ fn frame(hub: Hub, open: PaletteOpen) -> AnyElement {
         .flex_col()
         .p_3()
         .rounded(px(RADIUS))
-        .bg(rgb(THEME.xterm.background))
+        .bg(move || Hsla::from(rgb(theme::current().xterm.background)))
         // The terminal box's frame: `var(--theme-fg)` at 9%.
         .border_1()
-        .border_color(rgb(THEME.vars.fg).opacity(0.09))
+        .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.09))
         // Nothing drawn past the frame, however narrow the strip is dragged.
         .overflow_hidden()
         .child(

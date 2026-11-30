@@ -10,6 +10,7 @@
 mod branch;
 mod builtin;
 mod git_verbs;
+pub mod help;
 pub mod rich;
 
 use std::cell::RefCell;
@@ -39,6 +40,7 @@ pub enum Kind {
 
 pub struct Command {
     pub name: &'static str,
+    #[allow(dead_code)]
     pub kind: Kind,
     pub ported: bool,
 }

@@ -14,11 +14,7 @@ use std::{
     rc::Rc,
 };
 
-use nsh_base::{
-    Terminal, TerminalApi, TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
-    TerminalEmulatorFactory, TerminalEvent, TerminalLine, TerminalModes, TerminalSize, VtEmulator, h_resizable,
-    resizable_panel, tab, tabs, terminal,
-};
+use nsh_base::{h_resizable, resizable_panel, tab, tabs};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -28,7 +24,8 @@ use crate::{
     notes,
     panes::{Columns, ROWS},
     state::{self, Doc, Shell, Term, Web, shell},
-    theme::{THEME, Xterm},
+    term_view::{KittyTermEvent, KittyTerminal, TermViewApi, kitty_terminal},
+    theme,
     viewer,
     web::{self, Layer},
 };
@@ -227,8 +224,6 @@ fn column(
 ) -> impl IntoElement {
     let left = move || if joins().0 { 6.0 } else { 12.0 };
     let right = move || if joins().1 { 6.0 } else { 12.0 };
-    let v = &THEME.vars;
-    let (fg, fg_muted, accent) = (v.fg, v.fg_muted, v.accent);
     let items = move || {
         let cols = current(shell);
         let ids = cols.groups.iter().find(|g| g.id == group).map(|g| g.tabs.clone()).unwrap_or_default();
@@ -290,15 +285,18 @@ fn column(
                         .gap_1()
                         .flex_1()
                         .indicator_style(move |s| {
-                            s.bottom_0().h(px(2.0)).bg(move || color(if active.get() { accent } else { fg_muted }))
+                            s.bottom_0().h(px(2.0)).bg(move || {
+                                let v = theme::current().vars;
+                                color(if active.get() { v.accent } else { v.fg_muted })
+                            })
                         })
                         .child(each(items, TabItem::id, move |item, _| item_tab(shell, item, shown))),
                 )
                 .child(hints::hint(
                     text("+")
                         .px_2()
-                        .text_color(color(fg_muted))
-                        .hover(move |s| s.text_color(color(fg)))
+                        .text_color(move || color(theme::current().vars.fg_muted))
+                        .hover(move |s| s.text_color(move || color(theme::current().vars.fg)))
                         .on_press(move || {
                             shell.focus_column(group);
                             open_here(hub);
@@ -324,11 +322,11 @@ fn column(
                         .flex_1()
                         .rounded(px(12.0))
                         .overflow_hidden()
-                        .bg(color(THEME.xterm.background))
+                        .bg(move || color(theme::current().xterm.background))
                         // The frame: `1px solid color-mix(in srgb,
                         // var(--theme-fg) 9%, transparent)`.
                         .border_1()
-                        .border_color(color(fg).opacity(0.09))
+                        .border_color(move || color(theme::current().vars.fg).opacity(0.09))
                         .child(each(move || shown.get().into_iter().collect::<Vec<_>>(), |id| *id, move |id, _| {
                             let id = id.get_untracked();
                             if shell.terms.with_untracked(|t| t.iter().any(|t| t.id == id)) {
@@ -360,8 +358,6 @@ fn column(
 /// keys; a key runs its action and the panel stays up so actions chain;
 /// Escape closes it. Actions that cannot run are dimmed.
 fn panes_overlay(shell: Shell) -> impl IntoElement {
-    let v = &THEME.vars;
-    let (widget, fg, faint, lighter) = (v.bg_widget, v.fg, v.fg_muted, crate::theme::lighten(v.bg, 0.04));
     when(shell.panes_overlay, move || {
         on_key_with("escape", KeyOptions { when: nsh_core::keymap::When::Always, ..Default::default() }, move |_| {
             shell.panes_overlay.set(false)
@@ -379,9 +375,9 @@ fn panes_overlay(shell: Shell) -> impl IntoElement {
                 .min_w(px(380.0))
                 .p(px(16.0))
                 .rounded(px(10.0))
-                .bg(color(widget))
+                .bg(move || color(theme::current().vars.bg_widget))
                 .gap(px(6.0))
-                .child(text("PANES").text_size(px(10.0)).text_color(color(faint)).mb(px(6.0)))
+                .child(text("PANES").text_size(px(10.0)).text_color(move || color(theme::current().vars.fg_muted)).mb(px(6.0)))
                 .child(
                     ROWS.iter()
                         .map(|row| {
@@ -398,19 +394,27 @@ fn panes_overlay(shell: Shell) -> impl IntoElement {
                                             .px(px(6.0))
                                             .py_1()
                                             .rounded(px(4.0))
-                                            .bg(color(lighter))
+                                            .bg(move || color(theme::lighten(theme::current().vars.bg, 0.04)))
                                             .opacity(move || if enabled() { 1.0_f32 } else { 0.25 })
                                             .child(
                                                 text(*key)
                                                     .w(px(18.0))
                                                     .text_center()
                                                     .rounded(px(3.0))
-                                                    .bg(color(crate::theme::lighten(lighter, 0.08)))
+                                                    .bg(move || {
+                                                        let lighter = theme::lighten(theme::current().vars.bg, 0.04);
+                                                        color(theme::lighten(lighter, 0.08))
+                                                    })
                                                     .font_family("Menlo")
                                                     .text_size(px(11.0))
-                                                    .text_color(color(fg)),
+                                                    .text_color(move || color(theme::current().vars.fg)),
                                             )
-                                            .child(text(*label).font_family("Menlo").text_size(px(12.0)).text_color(color(fg)))
+                                            .child(
+                                                text(*label)
+                                                    .font_family("Menlo")
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || color(theme::current().vars.fg)),
+                                            )
                                     })
                                     .collect::<Vec<_>>(),
                             )
@@ -437,64 +441,6 @@ pub(crate) fn font_family() -> &'static str {
     if installed { "JetBrains Mono" } else { "Menlo" }
 }
 
-/// The terminal's emulator, shared with the shell state, with the xterm
-/// theme: the 16 ANSI colors and the default foreground from the editor
-/// theme, as xterm takes them; and mode 2004 reported to
-/// the shell state, for pastes.
-struct Themed {
-    id: u64,
-    inner: Rc<RefCell<VtEmulator>>,
-    xterm: &'static Xterm,
-}
-
-fn map_color(xterm: &Xterm, c: TerminalColor) -> TerminalColor {
-    match c {
-        TerminalColor::Indexed(n) if n < 16 => {
-            let v = xterm.ansi[n as usize];
-            TerminalColor::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
-        }
-        other => other,
-    }
-}
-
-impl TerminalEmulator for Themed {
-    fn feed(&mut self, bytes: &[u8]) {
-        let mut inner = self.inner.borrow_mut();
-        inner.feed(bytes);
-        state::set_bracketed(self.id, inner.modes().bracketed_paste);
-    }
-    fn resize(&mut self, size: TerminalSize) {
-        self.inner.borrow_mut().resize(size);
-    }
-    fn line_count(&self) -> usize {
-        self.inner.borrow().line_count()
-    }
-    fn line(&self, index: usize) -> TerminalLine {
-        let fg = self.xterm.foreground;
-        let mut line = self.inner.borrow().line(index);
-        for run in &mut line.runs {
-            let style = &mut run.style;
-            style.fg = Some(map_color(
-                self.xterm,
-                style.fg.unwrap_or(TerminalColor::Rgb((fg >> 16) as u8, (fg >> 8) as u8, fg as u8)),
-            ));
-            style.bg = style.bg.map(|c| map_color(self.xterm, c));
-        }
-        line
-    }
-    fn cursor(&self) -> Option<TerminalCursor> {
-        self.inner.borrow().cursor()
-    }
-    fn cursor_position(&self) -> TerminalCursor {
-        self.inner.borrow().cursor_position()
-    }
-    fn take_events(&mut self) -> Vec<TerminalEmulatorEvent> {
-        self.inner.borrow_mut().take_events()
-    }
-    fn modes(&self) -> TerminalModes {
-        self.inner.borrow().modes()
-    }
-}
 
 /// A new terminal in the current workspace's active column; a shell that
 /// cannot start says why in the palette.
@@ -510,8 +456,6 @@ pub fn open_here(hub: Hub) {
 fn item_tab(shell: Shell, item: ReadSignal<TabItem>, shown: Memo<Option<u64>>) -> impl IntoElement {
     let id = item.get_untracked().id();
     let selected = move || shown.get() == Some(id);
-    let v = &THEME.vars;
-    let (fg, fg_muted) = (v.fg, v.fg_muted);
     // The cap is the tab's, the label shrinking inside it: a cap on the
     // label alone clips its text, but the tab is still laid out as wide as
     // the whole label, and the underline spans that empty width.
@@ -530,10 +474,13 @@ fn item_tab(shell: Shell, item: ReadSignal<TabItem>, shown: Memo<Option<u64>>) -
                 .number_of_lines(1)
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
-                .text_color(move || color(if selected() { fg } else { fg_muted })),
+                .text_color(move || {
+                    let v = theme::current().vars;
+                    color(if selected() { v.fg } else { v.fg_muted })
+                }),
         )
         .child(hints::hint(
-            text("×").text_sm().text_color(color(fg_muted)).on_press(move || shell.close_tab(id)),
+            text("×").text_sm().text_color(move || color(theme::current().vars.fg_muted)).on_press(move || shell.close_tab(id)),
             "row-controls",
             Opts::default(),
             None,
@@ -561,18 +508,13 @@ pub fn TermView(props: TermViewProps) -> impl IntoElement {
     let id = u64::from(props.term.get_untracked());
     let group = u64::from(props.group.get_untracked());
     let column_active = computed(move || current(shell).active_group == group);
-    // The xterm colors over the terminal's shared emulator.
-    let xterm = &THEME.xterm;
-    provide_context(TerminalEmulatorFactory::new(move |size, scrollback| {
-        Box::new(Themed { id, inner: state::emulator(id, size, scrollback), xterm })
-    }));
-    let tref = component_ref::<Terminal>();
+    let tref = component_ref::<KittyTerminal>();
     let mounted = signal(false);
     // Not a signal: cleanup runs once the owner's signals are gone.
     let token = Rc::new(Cell::new(None::<u64>));
     let set = token.clone();
     spawn(async move {
-        while tref.api::<TerminalApi>().is_none() {
+        while tref.api::<TermViewApi>().is_none() {
             next_frame().await;
         }
         set.set(Some(state::set_view(id, tref)));
@@ -610,24 +552,24 @@ pub fn TermView(props: TermViewProps) -> impl IntoElement {
         }
         if ready
             && (!open || pending)
-            && let Some(api) = tref.api::<TerminalApi>()
+            && let Some(api) = tref.api::<TermViewApi>()
         {
             api.focus();
             untracked(|| shell.focus_pending.set(false));
         }
     });
     view().element_ref(&focus_ref).flex_1().child(
-        terminal()
+        kitty_terminal()
             .component_ref(&tref)
+            .term_id(id)
             .accessibility_label("Shell")
             .font_family(font_family())
             .font_size(move || Points(shell.font_size_tracked()))
             .line_height(move || Points((shell.font_size_tracked() * TERMINAL_LINE).round()))
-            .cursor_style(|s| s.bg(color(THEME.xterm.cursor)))
             .scrollback(state::SCROLLBACK as u32)
             .on_data(move |data: &SharedString| state::pty_write(id, data))
-            .on_resize(move |e: &TerminalEvent| {
-                if let &TerminalEvent::Resize(cols, rows) = e {
+            .on_resize(move |e: &KittyTermEvent| {
+                if let &KittyTermEvent::Resize(cols, rows) = e {
                     state::pty_resize(id, cols, rows);
                 }
             })

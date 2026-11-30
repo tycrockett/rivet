@@ -25,7 +25,7 @@ use crate::{
     prs::{self, CheckCounts, CheckState, Comment, CommentCounts, Detail, Pr},
     sidebar::{format_age, spinner},
     state::Shell,
-    theme::THEME,
+    theme,
 };
 
 // The strip's PR chip colors.
@@ -36,7 +36,7 @@ const MONO: &str = "ui-monospace";
 const ARM: Duration = Duration::from_secs(3);
 
 fn red() -> u32 {
-    THEME.vars.error
+    theme::current().vars.error
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +241,7 @@ pub fn bar(bar: PrBar) -> impl IntoElement {
     view()
         .flex_shrink(0.0)
         .child(dynamic(move || {
+            let _ = theme::current();
             let (detail, _) = bar.shown.get()?;
             Some(untracked(|| line(bar, &detail)))
         }))
@@ -248,7 +249,8 @@ pub fn bar(bar: PrBar) -> impl IntoElement {
 }
 
 fn line(bar: PrBar, d: &Detail) -> View {
-    let v = &THEME.vars;
+    let t = theme::current();
+    let v = &t.vars;
     let summary = view()
         .flex_row()
         .items_center()
@@ -274,7 +276,7 @@ fn line(bar: PrBar, d: &Detail) -> View {
         .py(px(6.0))
         .pr_2()
         .gap_3()
-        .bg(rgb(THEME.chrome()))
+        .bg(rgb(t.chrome()))
         .border_b_1()
         .border_color(rgb(v.border))
         .child(refresh_button(bar))
@@ -285,7 +287,7 @@ fn line(bar: PrBar, d: &Detail) -> View {
 
 /// `↻`, a spinner while the current workspace's PR is being asked for.
 fn refresh_button(bar: PrBar) -> View {
-    let v = &THEME.vars;
+    let v = theme::current().vars;
     let loading = move || {
         let dir = bar.shell.directory();
         bar.asking.with(|a| a.contains(&dir))
@@ -314,9 +316,10 @@ fn refresh_button(bar: PrBar) -> View {
 /// segments, and the dialog's.
 fn states(row: View, d: &Detail) -> View {
     let pr = &d.pr;
-    let muted = THEME.vars.fg_muted;
+    let v = theme::current().vars;
+    let muted = v.fg_muted;
     row.child(checks_seg(pr.check_counts()))
-        .child(seg("◉", review_color(pr), vec![(pr.review_label(), THEME.vars.fg)]))
+        .child(seg("◉", review_color(pr), vec![(pr.review_label(), v.fg)]))
         .child(comments_seg(d.counts()))
         .when(pr.mergeable == "CONFLICTING", |r| r.child(seg("⚠", red(), vec![("Conflicts".into(), red())])))
         .when(pr.is_draft, |r| r.child(seg("◇", muted, vec![("Draft".into(), muted)])))
@@ -337,9 +340,10 @@ fn icon_seg(icon: impl IntoElement, parts: Vec<(String, u32)>) -> View {
 }
 
 fn checks_seg(c: CheckCounts) -> View {
-    let (fg, muted) = (THEME.vars.fg, THEME.vars.fg_muted);
+    let v = theme::current().vars;
+    let (fg, muted) = (v.fg, v.fg_muted);
     if c.running > 0 {
-        icon_seg(spinner(THEME.vars.fg_faint, YELLOW), vec![(c.running.to_string(), fg), ("running".into(), muted)])
+        icon_seg(spinner(v.fg_faint, YELLOW), vec![(c.running.to_string(), fg), ("running".into(), muted)])
     } else if c.failed > 0 {
         seg("✗", red(), vec![(c.failed.to_string(), fg), ("failed".into(), muted)])
     } else if c.passed > 0 {
@@ -354,14 +358,14 @@ fn review_color(pr: &Pr) -> u32 {
         Some("APPROVED") => GREEN,
         Some("CHANGES_REQUESTED") => red(),
         Some("REVIEW_REQUIRED") => YELLOW,
-        _ => THEME.vars.fg_muted,
+        _ => theme::current().vars.fg_muted,
     }
 }
 
 /// `◌ 2 new  3 unresolved  12 total`; no `new` while the last push is
 /// unknown.
 fn comments_seg(c: CommentCounts) -> View {
-    let v = &THEME.vars;
+    let v = theme::current().vars;
     let pair = |n: usize, hot: u32, label: &str| {
         view()
             .flex_row()
@@ -385,7 +389,7 @@ fn merge_error(bar: PrBar) -> View {
 }
 
 fn button(label: &str, primary: bool, enabled: bool, on_press: impl Fn() + 'static) -> View {
-    let v = &THEME.vars;
+    let v = theme::current().vars;
     view()
         .flex_row()
         .items_center()
@@ -404,7 +408,7 @@ fn button(label: &str, primary: bool, enabled: bool, on_press: impl Fn() + 'stat
 
 /// A tooltip in the widget look.
 pub fn tip(s: &str) -> AnyElement {
-    let v = &THEME.vars;
+    let v = theme::current().vars;
     view()
         .px_2()
         .py_1()
@@ -557,6 +561,7 @@ fn dialog(bar: PrBar, motion: DialogMotion) -> impl IntoElement {
                 .bind_opacity(&motion.progress)
                 .bind_scale(&motion.scale)
                 .child(dynamic(move || {
+                    let _ = theme::current();
                     let (detail, _) = bar.shown.get()?;
                     Some(untracked(|| panel(bar, detail)))
                 })),
@@ -564,11 +569,11 @@ fn dialog(bar: PrBar, motion: DialogMotion) -> impl IntoElement {
 }
 
 fn heading(s: &str) -> Text {
-    text(s.to_owned()).uppercase().text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(THEME.vars.fg_muted))
+    text(s.to_owned()).uppercase().text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme::current().vars.fg_muted))
 }
 
 fn panel(bar: PrBar, d: Detail) -> View {
-    let v = &THEME.vars;
+    let v = theme::current().vars;
     let pr = d.pr.clone();
     let (copy_url, open_link) = (pr.url.clone(), pr.url.clone());
     let header = view()
@@ -682,7 +687,7 @@ fn pill(s: &str, c: u32) -> View {
 
 /// One comment, its body cut to two lines until pressed.
 fn comment_card(c: Comment) -> View {
-    let v = &THEME.vars;
+    let v = theme::current().vars;
     let expanded = signal(false);
     let flat = c.body.split_whitespace().collect::<Vec<_>>().join(" ");
     let full = c.body.clone();

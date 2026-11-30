@@ -3469,8 +3469,10 @@ dependencies = [
 name = "rivet"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs",
  "env_logger",
+ "flate2",
  "libc",
  "notify",
  "nsh-base",
@@ -3483,6 +3485,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml 1.2.2+spec-1.1.0",
+ "unicode-width",
 ]
 
 [[package]]

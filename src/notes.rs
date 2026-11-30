@@ -28,7 +28,7 @@ use crate::{
     hub::{self, TargetKind, engine},
     settings::{self, Settings},
     state::{self, Shell},
-    theme::{THEME, mix},
+    theme::{self, mix},
     workspace::group_key,
 };
 
@@ -343,9 +343,6 @@ pub fn strip(shell: Shell, id: u64, session_id: String, cwd: String) -> impl Int
         let items = items.clone();
         move || is_agent() && !items().is_empty()
     };
-    let v = &THEME.vars;
-    let (surface, fg, accent, info) = (v.bg_surface, v.fg, v.accent, v.info);
-    let tile_bg = move |on: bool| if on { mix(accent, 0.18, surface) } else { surface };
     let row_items = items.clone();
     view()
         .h(px(24.0))
@@ -355,6 +352,9 @@ pub fn strip(shell: Shell, id: u64, session_id: String, cwd: String) -> impl Int
         .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
         .app_class(move || Some(SharedString::from(if visible() { "flex" } else { "hidden" })))
         .child(dynamic(move || {
+            let v = theme::current().vars;
+            let (surface, fg, accent, info) = (v.bg_surface, v.fg, v.accent, v.info);
+            let tile_bg = move |on: bool| if on { mix(accent, 0.18, surface) } else { surface };
             let all = row_items();
             let n = shown();
             let cwd = cwd.clone();
@@ -384,6 +384,7 @@ pub fn strip(shell: Shell, id: u64, session_id: String, cwd: String) -> impl Int
                     }
                     Item::Memories => {
                         let gm = gm.clone();
+                        let cwd = cwd.clone();
                         let count = gm().len();
                         view()
                             .w(px(24.0))
@@ -393,7 +394,7 @@ pub fn strip(shell: Shell, id: u64, session_id: String, cwd: String) -> impl Int
                             .justify_center()
                             .bg(color(surface))
                             .hover(move |s| s.bg(color(tile_bg(true))))
-                            .on_press(move || memories_menu(gm()))
+                            .on_press(move || memories_menu(shell, &cwd, gm()))
                             .child(text("◈").text_size(px(13.0)).text_color(color(info)))
                             .child(
                                 text(count.to_string())
@@ -440,7 +441,7 @@ pub fn strip(shell: Shell, id: u64, session_id: String, cwd: String) -> impl Int
 fn note_actions(shell: Shell, id: u64, cwd: &str, note: &Note, group: Option<&str>) -> Vec<MenuItem> {
     let path = note.path.as_str();
     let (p1, p2, p3, p4, p5, p6) = (path.to_owned(), path.to_owned(), path.to_owned(), path.to_owned(), path.to_owned(), path.to_owned());
-    let cwd = cwd.to_owned();
+    let (cwd_new, cwd_open) = (cwd.to_owned(), cwd.to_owned());
     let mut items = vec![
         MenuItem::new("Inject and remove").on_select(move || {
             if inject(id, &p1) {
@@ -450,10 +451,8 @@ fn note_actions(shell: Shell, id: u64, cwd: &str, note: &Note, group: Option<&st
         MenuItem::new("Inject").on_select(move || {
             inject(id, &p2);
         }),
-        MenuItem::new("Inject into new agent").on_select(move || inject_into_new_agent(shell, id, &cwd, &p3)),
-        MenuItem::new("Open").on_select(move || {
-            let _ = open_path(p4.clone());
-        }),
+        MenuItem::new("Inject into new agent").on_select(move || inject_into_new_agent(shell, id, &cwd_new, &p3)),
+        MenuItem::new("Open").on_select(move || shell.open_editable(cwd_open.clone(), p4.clone())),
     ];
     let target = match (&note.group, group) {
         (Some(_), _) => Some(("Move to global".to_owned(), notes_dir())),
@@ -471,18 +470,17 @@ fn note_menu(shell: Shell, id: u64, cwd: &str, note: &Note, group: Option<&str>)
     let _ = popup_menu(note_actions(shell, id, cwd, note, group));
 }
 
-fn memories_menu(memories: Vec<Memory>) {
-    let _ = popup_menu(memory_items(memories));
+fn memories_menu(shell: Shell, cwd: &str, memories: Vec<Memory>) {
+    let _ = popup_menu(memory_items(shell, cwd, memories));
 }
 
-fn memory_items(memories: Vec<Memory>) -> Vec<MenuItem> {
+fn memory_items(shell: Shell, cwd: &str, memories: Vec<Memory>) -> Vec<MenuItem> {
     memories
         .into_iter()
         .map(|m| {
+            let cwd = cwd.to_owned();
             let path = m.path;
-            MenuItem::new(m.name).on_select(move || {
-                let _ = open_path(path.clone());
-            })
+            MenuItem::new(m.name).on_select(move || shell.open_editable(cwd.clone(), path.clone()))
         })
         .collect()
 }
@@ -494,7 +492,7 @@ fn more_menu(shell: Shell, id: u64, cwd: &str, hidden: &[Item], memories: Vec<Me
     for it in hidden {
         match it {
             Item::Note(n, _) => items.push(MenuItem::submenu(n.name.clone(), note_actions(shell, id, cwd, n, group))),
-            Item::Memories => items.extend(memory_items(memories.clone())),
+            Item::Memories => items.extend(memory_items(shell, cwd, memories.clone())),
         }
     }
     let _ = popup_menu(items);

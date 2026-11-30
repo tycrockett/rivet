@@ -14,6 +14,7 @@ mod hints;
 mod drag;
 mod import;
 mod keybindings;
+mod kitty;
 mod mcp;
 mod notes;
 mod panes;
@@ -28,6 +29,7 @@ pub use import::import_legacy_data;
 mod settings_tab;
 mod sidebar;
 mod state;
+mod term_view;
 mod terminals;
 mod theme;
 mod viewer;
@@ -56,11 +58,8 @@ fn native(registry: &mut Registry) {
 /// are saved on release.
 #[component]
 pub fn App() -> impl IntoElement {
-    // The editor theme for NSH's own tokens, before anything reads them.
-    match nsh_base::tokens_of(Some(&theme::THEME.tokens_json())) {
-        Ok(tokens) => set_tokens(tokens),
-        Err(e) => eprintln!("rivet: the editor theme's tokens: {e}"),
-    }
+    // The editor theme for NSH's own tokens and Rivet's reactive colors, before anything reads them.
+    theme::provide();
     let shell = state::provide();
     let hub = hub::provide(shell);
     notes::provide(shell);

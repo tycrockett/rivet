@@ -12,7 +12,7 @@ use nsh_core::prelude::*;
 use crate::{
     git,
     state::{Doc, DocMode, Shell, shell},
-    theme::THEME,
+    theme,
 };
 
 /// Files past this size are not opened: the viewer holds the whole text.
@@ -152,15 +152,13 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
             }
         });
     });
-    let v = &THEME.vars;
-    let (bg, muted) = (v.bg, v.fg_muted);
 
     let body = dynamic(move || {
         let mode = mode.get();
         let language = language.clone();
         loaded.with(|l| match l {
             None => view().into_element(),
-            Some(Err(e)) => text(e.clone()).p_4().text_sm().text_color(color(muted)).into_element(),
+            Some(Err(e)) => text(e.clone()).p_4().text_sm().text_color(move || color(theme::current().vars.fg_muted)).into_element(),
             Some(Ok(Loaded { text, head })) => match mode {
                 DocMode::Diff { unified } if head.is_some() => diff_view()
                     .old_value(head.clone().unwrap_or_default())
@@ -193,7 +191,7 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
 
     view()
         .flex_1()
-        .bg(color(bg))
+        .bg(move || color(theme::current().vars.bg))
         .child(
             view()
                 .flex_row()
@@ -201,7 +199,7 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
                 .gap_2()
                 .h(px(32.0))
                 .px_3()
-                .child(text(rel).text_xs().number_of_lines(1).flex_shrink(1.0).min_w(px(0.0)).text_color(color(muted)))
+                .child(text(rel).text_xs().number_of_lines(1).flex_shrink(1.0).min_w(px(0.0)).text_color(move || color(theme::current().vars.fg_muted)))
                 .child(view().flex_1())
                 .child(when(changed, move || mode_switch(shell, id, mode, false))),
         )
@@ -214,8 +212,6 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
 /// Unified. Nothing is read from or written to the file.
 fn proposal_view(shell: Shell, id: u64, doc: Memo<Option<Doc>>, rel: String, language: String) -> impl IntoElement {
     let mode = computed(move || doc.with(|d| d.as_ref().map_or(DocMode::Diff { unified: false }, |d| d.mode)));
-    let v = &THEME.vars;
-    let (bg, muted) = (v.bg, v.fg_muted);
     let body = dynamic(move || {
         let layout = if matches!(mode.get(), DocMode::Diff { unified: true }) { DiffLayout::Unified } else { DiffLayout::Split };
         let (old, new) = doc
@@ -234,7 +230,7 @@ fn proposal_view(shell: Shell, id: u64, doc: Memo<Option<Doc>>, rel: String, lan
     });
     view()
         .flex_1()
-        .bg(color(bg))
+        .bg(move || color(theme::current().vars.bg))
         .child(
             view()
                 .flex_row()
@@ -242,8 +238,8 @@ fn proposal_view(shell: Shell, id: u64, doc: Memo<Option<Doc>>, rel: String, lan
                 .gap_2()
                 .h(px(32.0))
                 .px_3()
-                .child(text(rel).text_xs().number_of_lines(1).flex_shrink(1.0).min_w(px(0.0)).text_color(color(muted)))
-                .child(text("Proposed changes").text_xs().text_color(color(muted)))
+                .child(text(rel).text_xs().number_of_lines(1).flex_shrink(1.0).min_w(px(0.0)).text_color(move || color(theme::current().vars.fg_muted)))
+                .child(text("Proposed changes").text_xs().text_color(move || color(theme::current().vars.fg_muted)))
                 .child(view().flex_1())
                 .child(mode_switch(shell, id, mode, true)),
         )
@@ -254,16 +250,20 @@ fn proposal_view(shell: Shell, id: u64, doc: Memo<Option<Doc>>, rel: String, lan
 /// File / Diff, and Split / Unified while the diff shows (always for a
 /// proposal, which has no file to switch to).
 fn mode_switch(shell: Shell, id: u64, mode: Memo<DocMode>, proposal: bool) -> impl IntoElement {
-    let v = &THEME.vars;
-    let (fg, muted, widget) = (v.fg, v.fg_muted, v.bg_widget);
     let pill = move |label: &'static str, on: fn(DocMode) -> bool, to: DocMode| {
         text(label)
             .text_xs()
             .px_2()
             .py(px(2.0))
             .rounded(px(6.0))
-            .bg(move || if on(mode.get()) { color(widget) } else { color(widget).opacity(0.0) })
-            .text_color(move || color(if on(mode.get()) { fg } else { muted }))
+            .bg(move || {
+                let widget = color(theme::current().vars.bg_widget);
+                if on(mode.get()) { widget } else { widget.opacity(0.0) }
+            })
+            .text_color(move || {
+                let v = theme::current().vars;
+                color(if on(mode.get()) { v.fg } else { v.fg_muted })
+            })
             .on_press(move || shell.set_doc_mode(id, to))
     };
     view()

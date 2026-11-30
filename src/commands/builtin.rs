@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 
 use nsh_core::prelude::*;
 
-use super::{Ctx, Kind, REGISTRY};
+use super::{Ctx, help};
 use crate::{
     git,
     settings::{Tab, tab_name_for},
@@ -159,24 +159,24 @@ pub fn bookmark(ctx: &Ctx) -> Result {
 }
 
 pub fn help(ctx: &Ctx) -> Result {
-    let section = |kind: Kind, title: &str| {
-        let names: Vec<String> = REGISTRY
-            .iter()
-            .filter(|c| c.kind == kind && !super::is_nav(c.name))
-            .map(|c| if c.ported { c.name.to_owned() } else { format!("({})", c.name) })
-            .collect();
-        format!("{title}: {}", names.join(" "))
-    };
-    let custom: Vec<&str> = ctx.settings.commands.keys().map(String::as_str).collect();
-    ctx.add("help",
-    [
-        section(Kind::Git, "git"),
-        section(Kind::BuiltIn, "built-in"),
-        section(Kind::Terminal, "terminal"),
-        format!("custom: {}", custom.join(" ")),
-        "git <args> passes through; :cmd [*N] runs cmd in N new terminals; (name) is not available in Rivet".into(),
-    ]
-    .join("\n"),);
+    match help::resolve(&ctx.args, &ctx.settings.commands) {
+        help::HelpQuery::Overview(overview) => {
+            let text = help::render_overview_text(&overview);
+            ctx.add_rich("help", text, super::rich::Rich::HelpOverview(overview));
+        }
+        help::HelpQuery::Detail(detail) => {
+            let text = help::render_detail_text(&detail);
+            ctx.add_rich("help", text, super::rich::Rich::HelpDetail(detail));
+        }
+        help::HelpQuery::NotFound { query, suggestions } => {
+            let msg = if suggestions.is_empty() {
+                format!("No help entry for '{query}' — run /help to list commands")
+            } else {
+                format!("No command '{query}' — try /help with: {}", suggestions.join(", "))
+            };
+            ctx.add_error("help", msg);
+        }
+    }
     Ok(())
 }
 

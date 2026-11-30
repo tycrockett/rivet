@@ -3,27 +3,32 @@
 //! `--theme-*` values the terminal frame and notes strip are drawn with.
 //! The theme files are compiled in.
 
-use std::{collections::HashMap, sync::LazyLock};
+use std::{cell::RefCell, collections::HashMap, fs, io, path::Path, sync::LazyLock};
 
-use serde::Deserialize;
-
+use nsh_core::prelude::*;
+use serde::{Deserialize, Serialize};
 use crate::settings;
 
-const THEMES: &[(&str, &str)] = &[
-    ("dracula", include_str!("../themes/Dracula.json")),
-    ("monokai", include_str!("../themes/Monokai.json")),
-    ("night-owl", include_str!("../themes/Night Owl.json")),
-    ("github-dark", include_str!("../themes/GitHub Dark.json")),
-    ("solarized-dark", include_str!("../themes/Solarized-dark.json")),
-    ("nord", include_str!("../themes/Nord.json")),
-    ("oceanic-next", include_str!("../themes/Oceanic Next.json")),
-    ("tomorrow-night", include_str!("../themes/Tomorrow-Night.json")),
-    ("cobalt2", include_str!("../themes/Cobalt2.json")),
-    ("monokai-bright", include_str!("../themes/Monokai Bright.json")),
-    ("atom-one-dark", include_str!("../themes/Atom One Dark.json")),
+pub const DEFAULT_ID: &str = "forge-pi";
+const FORGE_PI: &str = include_str!("../themes/Forge Pi.json");
+
+const THEMES: &[(&str, &str, &str)] = &[
+    ("forge-pi", "Forge Pi", FORGE_PI),
+    ("dark", "Dark", DARK),
+    ("dracula", "Dracula", include_str!("../themes/Dracula.json")),
+    ("monokai", "Monokai", include_str!("../themes/Monokai.json")),
+    ("night-owl", "Night Owl", include_str!("../themes/Night Owl.json")),
+    ("github-dark", "GitHub Dark", include_str!("../themes/GitHub Dark.json")),
+    ("solarized-dark", "Solarized Dark", include_str!("../themes/Solarized-dark.json")),
+    ("nord", "Nord", include_str!("../themes/Nord.json")),
+    ("oceanic-next", "Oceanic Next", include_str!("../themes/Oceanic Next.json")),
+    ("tomorrow-night", "Tomorrow Night", include_str!("../themes/Tomorrow-Night.json")),
+    ("cobalt2", "Cobalt2", include_str!("../themes/Cobalt2.json")),
+    ("monokai-bright", "Monokai Bright", include_str!("../themes/Monokai Bright.json")),
+    ("atom-one-dark", "Atom One Dark", include_str!("../themes/Atom One Dark.json")),
 ];
 
-/// `dark`, the default, which has no JSON file.
+/// Legacy `dark` theme, which has no JSON file.
 const DARK: &str = r##"{
   "rules": [
     { "token": "comment", "foreground": "6b7280" },
@@ -60,7 +65,7 @@ struct MonacoTheme {
 
 /// An xterm theme (`ITheme`): the 16 ANSI colors in xterm's order (black,
 /// red, green, yellow, blue, magenta, cyan, white, then the bright ones).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Xterm {
     pub background: u32,
     pub foreground: u32,
@@ -70,7 +75,7 @@ pub struct Xterm {
 }
 
 /// The `--theme-*` values the chrome is drawn with.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vars {
     pub bg: u32,
     pub bg_surface: u32,
@@ -86,7 +91,7 @@ pub struct Vars {
     pub error: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     pub xterm: Xterm,
     pub vars: Vars,
@@ -215,26 +220,118 @@ fn build(theme: &MonacoTheme) -> Theme {
     Theme { xterm, vars }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Choice {
     theme: Option<String>,
 }
 
-/// The key `theme.json` names, else `dark`.
-fn chosen() -> String {
-    (|| {
-        let text = std::fs::read_to_string(settings::data_dir().join("theme.json")).ok()?;
-        serde_json::from_str::<Choice>(&text).ok()?.theme
-    })()
-    .unwrap_or_else(|| "dark".into())
+/// One selectable theme for the Settings UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeSummary {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub bg: u32,
+    pub accent: u32,
+    pub fg: u32,
 }
 
-/// The theme, read once.
-pub static THEME: LazyLock<Theme> = LazyLock::new(|| {
-    let key = chosen();
-    let json = THEMES.iter().find(|(k, _)| *k == key).map_or(DARK, |(_, j)| j);
-    build(&serde_json::from_str(json).unwrap_or_default())
-});
+fn read_id_from(path: &Path) -> String {
+    let raw = (|| {
+        let text = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Choice>(&text).ok()?.theme
+    })()
+    .unwrap_or_else(|| DEFAULT_ID.into());
+    if THEMES.iter().any(|(id, _, _)| *id == raw) { raw } else { DEFAULT_ID.into() }
+}
+
+fn save_to(path: &Path, id: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let body = serde_json::to_vec_pretty(&Choice { theme: Some(id.to_owned()) }).map_err(io::Error::other)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, body)?;
+    fs::rename(tmp, path)
+}
+
+fn load(key: &str) -> Theme {
+    build(&serde_json::from_str(resolve(key)).unwrap_or_default())
+}
+
+fn apply_nsh_tokens(t: &Theme) {
+    match nsh_base::tokens_of(Some(&t.tokens_json())) {
+        Ok(tokens) => set_tokens(tokens),
+        Err(e) => eprintln!("rivet: the editor theme's tokens: {e}"),
+    }
+}
+
+struct LiveTheme {
+    id: Signal<String>,
+    theme: Signal<Theme>,
+}
+
+thread_local! {
+    static LIVE: RefCell<Option<LiveTheme>> = const { RefCell::new(None) };
+}
+
+/// Initializes the reactive theme signal and NSH tokens at app startup.
+pub fn provide() {
+    let id = saved_id();
+    let initial = load(&id);
+    apply_nsh_tokens(&initial);
+    LIVE.with(|l| {
+        *l.borrow_mut() = Some(LiveTheme { id: signal(id), theme: signal(initial) });
+    });
+}
+
+/// The active theme, tracked reactively inside UI closures/memos.
+pub fn current() -> Theme {
+    LIVE.with(|l| l.borrow().as_ref().map(|t| t.theme.get()))
+        .unwrap_or_else(|| load(&saved_id()))
+}
+
+/// The active theme id, tracked reactively inside UI closures/memos.
+pub fn current_id() -> String {
+    LIVE.with(|l| l.borrow().as_ref().map(|t| t.id.get())).unwrap_or_else(saved_id)
+}
+
+/// The theme id currently saved in `theme.json`, else `forge-pi`.
+pub fn saved_id() -> String {
+    read_id_from(&settings::data_dir().join("theme.json"))
+}
+
+/// Saves `id` to `theme.json` and switches the live theme immediately.
+pub fn apply(id: &str) -> io::Result<()> {
+    let canonical = if THEMES.iter().any(|(k, _, _)| *k == id) { id } else { DEFAULT_ID };
+    save_to(&settings::data_dir().join("theme.json"), canonical)?;
+    let next = load(canonical);
+    apply_nsh_tokens(&next);
+    LIVE.with(|l| {
+        if let Some(live) = l.borrow().as_ref() {
+            live.id.set(canonical.to_owned());
+            live.theme.set(next);
+        }
+    });
+    Ok(())
+}
+
+/// Every built-in theme with preview swatch colors derived from its JSON.
+pub fn available() -> &'static [ThemeSummary] {
+    static ALL: LazyLock<Vec<ThemeSummary>> = LazyLock::new(|| {
+        THEMES
+            .iter()
+            .map(|&(id, name, json)| {
+                let t = build(&serde_json::from_str(json).unwrap_or_default());
+                ThemeSummary { id, name, bg: t.vars.bg, accent: t.vars.accent, fg: t.vars.fg }
+            })
+            .collect()
+    });
+    &ALL
+}
+
+fn resolve(key: &str) -> &'static str {
+    THEMES.iter().find(|(k, _, _)| *k == key).map_or(FORGE_PI, |(_, _, j)| j)
+}
 
 #[cfg(test)]
 mod tests {
@@ -242,7 +339,7 @@ mod tests {
 
     #[test]
     fn atom_one_dark_maps_to_the_xterm_theme() {
-        let (_, json) = THEMES.iter().find(|(k, _)| *k == "atom-one-dark").unwrap();
+        let (_, _, json) = THEMES.iter().find(|(k, _, _)| *k == "atom-one-dark").unwrap();
         let t = build(&serde_json::from_str(json).unwrap());
         assert_eq!(t.xterm.background, 0x1e2127);
         assert_eq!(t.xterm.foreground, 0xabb2bf);
@@ -253,5 +350,44 @@ mod tests {
         assert_eq!(t.xterm.ansi[4], 0xc678dd);
         assert_eq!(t.xterm.ansi[8], 0x5c6370);
         assert_eq!(t.vars.bg_surface, lighten(0x1e2127, 0.06));
+    }
+
+    #[test]
+    fn forge_pi_maps_to_expected_palette() {
+        let (_, _, json) = THEMES.iter().find(|(k, _, _)| *k == "forge-pi").unwrap();
+        let t = build(&serde_json::from_str(json).unwrap());
+        assert_eq!(t.xterm.background, 0x14171d);
+        assert_eq!(t.xterm.foreground, 0xdce1ea);
+        assert_eq!(t.xterm.cursor, 0xe89149);
+        assert_eq!(t.vars.accent, 0xe89149);
+        assert_eq!(t.chrome(), 0x12141a);
+        assert_eq!(t.xterm.ansi[1], 0xf26d7d);
+        assert_eq!(t.xterm.ansi[2], 0x7ee0a3);
+        assert_eq!(t.xterm.ansi[3], 0xf2c166);
+        assert_eq!(t.xterm.ansi[4], 0x68b5ff);
+        assert_eq!(t.xterm.ansi[5], 0xc49bff);
+        assert_eq!(t.xterm.ansi[6], 0x5ce1e6);
+    }
+
+    #[test]
+    fn unknown_theme_falls_back_to_forge_pi_while_dark_stays_selectable() {
+        assert_eq!(resolve("nonexistent"), FORGE_PI);
+        assert_eq!(resolve("forge-pi"), FORGE_PI);
+        assert_eq!(resolve("dark"), DARK);
+    }
+
+    #[test]
+    fn save_and_read_theme_round_trips_and_catalog_includes_all() {
+        let path = std::env::temp_dir().join(format!("rivet-theme-test-{}.json", std::process::id()));
+        let _ = fs::remove_file(&path);
+        assert_eq!(read_id_from(&path), DEFAULT_ID);
+        save_to(&path, "nord").unwrap();
+        assert_eq!(read_id_from(&path), "nord");
+        let _ = fs::remove_file(&path);
+
+        let all = available();
+        assert_eq!(all.len(), THEMES.len());
+        assert_eq!(all[0].id, "forge-pi");
+        assert_eq!(all[0].accent, 0xe89149);
     }
 }

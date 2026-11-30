@@ -8,8 +8,10 @@ use std::rc::Rc;
 use nsh_base::{input, theme};
 use nsh_core::{element::measure_text, keymap::When, prelude::*};
 
-use super::help::HELP;
-use crate::hub::{HubTarget, engine};
+use crate::{
+    commands::help,
+    hub::{HubTarget, engine},
+};
 
 /// What `#` offers at a line's start (`NODE_WORDS`).
 const NODE_WORDS: &[(&str, &str)] = &[
@@ -125,6 +127,40 @@ pub fn suggestions(
             .collect();
         return Some(Menu { from: 0, items });
     }
+    // `/help <command>`: available commands and custom commands, exact/prefix first.
+    if let Some(query) = before.strip_prefix("/help ").map(str::trim_start).filter(|q| !q.contains(char::is_whitespace)) {
+        let lower = query.to_lowercase();
+        let needle = lower.strip_prefix('/').unwrap_or(&lower);
+        let mut pool: Vec<(String, String)> = help::ENTRIES
+            .iter()
+            .filter(|e| e.availability == help::Availability::Available)
+            .map(|e| (e.name.to_owned(), e.summary.to_owned()))
+            .collect();
+        for c in commands {
+            if !pool.iter().any(|(n, _)| n == &c.keyword)
+                && !help::ENTRIES.iter().any(|e| e.name == c.keyword)
+            {
+                pool.push((c.keyword.clone(), c.hint.clone()));
+            }
+        }
+        let mut matched: Vec<(String, String)> = pool
+            .into_iter()
+            .filter(|(n, _)| {
+                let nl = n.to_lowercase();
+                nl.starts_with(needle) || (!needle.is_empty() && nl.contains(needle))
+            })
+            .collect();
+        matched.sort_by_key(|(n, _)| {
+            let nl = n.to_lowercase();
+            (nl != needle, !nl.starts_with(needle))
+        });
+        let items = matched
+            .into_iter()
+            .take(12)
+            .map(|(name, hint)| sug(format!("{name} "), name, hint))
+            .collect();
+        return Some(Menu { from: caret - query.len(), items });
+    }
     // `/open <path>`: the workspace's files, fuzzily, the name with its
     // folder as the hint; a path with spaces goes in quotes.
     if let Some(query) = before.strip_prefix("/open ").map(str::trim_start).filter(|q| !q.contains(char::is_whitespace) && !q.starts_with('"')) {
@@ -197,22 +233,22 @@ pub fn suggestions(
     if let Some(rest) = after_word(line, "run") {
         let rest = strip_target(rest);
         if all(rest, |c| is_word(c) || c == '-') {
-            let items = HELP
-                .iter()
-                .filter(|(name, ..)| name.starts_with(rest))
-                .map(|(name, description, _)| sug(format!("{name} "), *name, *description))
+            let items = help::script_entries()
+                .filter(|e| e.name.starts_with(rest))
+                .map(|e| sug(format!("{} ", e.name), e.name, e.summary))
                 .collect();
             return Some(Menu { from: caret - rest.len(), items });
         }
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         if let Some(&flag) = tokens.last().filter(|t| t.starts_with('-') && all(&t[1..], |c| is_word(c) || c == '-')) {
             if tokens.len() >= 2 && line.ends_with(flag) && line[..line.len() - flag.len()].ends_with(char::is_whitespace) {
-                if let Some((name, _, flags)) = HELP.iter().find(|(n, ..)| *n == tokens[0]) {
+                if let Some(entry) = help::script_entries().find(|e| e.name == tokens[0]) {
                     let used: Vec<&str> = line.split_whitespace().collect();
-                    let items = flags
+                    let items = entry
+                        .completion_flags
                         .iter()
                         .filter(|f| f.starts_with(flag) && !used.contains(f))
-                        .map(|f| sug(format!("{f} "), *f, *name))
+                        .map(|f| sug(format!("{f} "), *f, entry.name))
                         .collect();
                     return Some(Menu { from: caret - flag.len(), items });
                 }
@@ -424,7 +460,7 @@ pub fn editor(e: Editor) -> impl IntoElement {
                 let s = m.items[sel.get_untracked().min(m.items.len() - 1)].clone();
                 let v = value.get_untracked();
                 let at = byte_of(&v, caret.get_untracked()).min(v.len());
-                if s.label == v[..at] {
+                if s.label == v[m.from.min(at)..at] {
                     on_enter();
                 } else {
                     accept(&s);
@@ -608,6 +644,23 @@ mod tests {
     fn at(value: &str) -> Option<Menu> {
         let files = ["src/main.rs".to_owned(), "my notes.md".to_owned()];
         suggestions(value, value.len(), &commands(), &[], &["this".into()], &[], &files)
+    }
+
+    #[test]
+    fn help_offers_commands_and_custom_commands() {
+        let mut cmds = commands();
+        cmds.push(Item { keyword: "deploy".into(), hint: "npm run deploy".into() });
+        let run = |v: &str| suggestions(v, v.len(), &cmds, &[], &["this".into()], &[], &[]);
+        let co = run("/help co").expect("a menu");
+        assert_eq!(co.from, 6);
+        assert_eq!(co.items[0].label, "commit");
+        assert_eq!(co.items[0].insert, "commit ");
+        // Leading slash in query is tolerated too.
+        assert_eq!(run("/help /sta").expect("a menu").items[0].label, "status");
+        // Custom commands appear in /help completion.
+        assert_eq!(labels(run("/help dep")), ["deploy"]);
+        // Once a command is chosen and followed by a space, the menu closes.
+        assert!(run("/help commit ").is_none());
     }
 
     #[test]

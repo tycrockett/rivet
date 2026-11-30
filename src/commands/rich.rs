@@ -39,6 +39,59 @@ pub enum Rich {
     /// `key: "notesList"` (`NotesList`): `(name, file)`; a click opens one,
     /// its × deletes it.
     Notes { items: Vec<(String, String)> },
+    /// `key: "help"`: categorized command overview, each row expandable to its detail.
+    HelpOverview(HelpOverview),
+    /// `key: "help"`: single command's usage, flags, examples and notes.
+    HelpDetail(HelpDetail),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelpOverview {
+    pub title: String,
+    pub groups: Vec<HelpGroup>,
+    #[serde(default)]
+    pub footer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelpGroup {
+    pub title: String,
+    pub items: Vec<HelpItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelpItem {
+    pub name: String,
+    pub summary: String,
+    pub detail: HelpDetail,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelpDetail {
+    pub name: String,
+    pub category: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub usage: Vec<String>,
+    #[serde(default)]
+    pub flags: Vec<HelpFlag>,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelpFlag {
+    pub flag: String,
+    pub description: String,
 }
 
 /// The working tree's changes, paths relative to the repo's directory.

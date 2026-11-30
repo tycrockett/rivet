@@ -15,17 +15,19 @@ use std::{
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use nsh_base::{Terminal, TerminalApi, TerminalEmulator, TerminalEmulatorEvent, TerminalSize, VtEmulator};
+use nsh_base::{TerminalEmulator, TerminalEmulatorEvent, TerminalSize};
 use nsh_core::{prelude::*, time::unix_ms};
 
 use crate::{
     collapse::{Collapse, Strip},
     git::{self, BranchStatus},
     hub::engine::spawn_root,
+    kitty::TermEmulator,
     panes::{Columns, MaximizeSnapshot, PaneAction},
     pty::{self, Output, Pty},
     ptyd::Modes,
     settings::{self, Settings},
+    term_view::{KittyTerminal, TermViewApi},
 };
 
 /// A terminal of a workspace (its cwd is its file path).
@@ -159,10 +161,10 @@ struct Live {
     last_output_at: f64,
     /// The mounted view, for its screen's text and the program's output,
     /// with the token its mount got: a view unmounting clears only its own.
-    view: Option<(u64, ComponentRef<Terminal>)>,
+    view: Option<(u64, ComponentRef<KittyTerminal>)>,
     /// The emulator, shared by whichever view shows the terminal and fed
     /// directly while none does. Made by the first view, at its size.
-    emulator: Option<Rc<RefCell<VtEmulator>>>,
+    emulator: Option<Rc<RefCell<TermEmulator>>>,
     /// Output from before any view showed the terminal (a shell's first
     /// prompt, a terminal opened in another workspace, the daemon's replay
     /// of a reattached one), fed to the emulator the first view makes.
@@ -946,8 +948,8 @@ impl Shell {
 }
 
 /// The mounted view's methods, if a view shows terminal `id`.
-fn view_api(id: u64) -> Option<Rc<TerminalApi>> {
-    PTYS.with(|p| p.borrow().get(&id).and_then(|l| l.view.map(|(_, v)| v)))?.api::<TerminalApi>()
+fn view_api(id: u64) -> Option<Rc<TermViewApi>> {
+    PTYS.with(|p| p.borrow().get(&id).and_then(|l| l.view.map(|(_, v)| v)))?.api::<TermViewApi>()
 }
 
 /// Clears the scrollback (`ED 3`): what a program sends before drawing
@@ -1045,16 +1047,16 @@ fn write_output(shell: Shell, id: u64, chunk: String) {
 /// Terminal `id`'s emulator, made by the first view to show it, which
 /// takes the output held until then, in order: every view of the terminal
 /// draws the same one.
-pub fn emulator(id: u64, size: TerminalSize, scrollback: usize) -> Rc<RefCell<VtEmulator>> {
+pub fn emulator(id: u64, size: TerminalSize, scrollback: usize) -> Rc<RefCell<TermEmulator>> {
     PTYS.with(|p| {
         let mut p = p.borrow_mut();
         let Some(l) = p.get_mut(&id) else {
-            return Rc::new(RefCell::new(VtEmulator::new(size, scrollback)));
+            return Rc::new(RefCell::new(TermEmulator::new(size, scrollback)));
         };
         if let Some(emu) = &l.emulator {
             return emu.clone();
         }
-        let mut emu = VtEmulator::new(size, scrollback);
+        let mut emu = TermEmulator::new(size, scrollback);
         emu.feed(l.pending_modes.replay().as_bytes());
         emu.feed(std::mem::take(&mut l.pending).as_bytes());
         l.bracketed = emu.modes().bracketed_paste;
@@ -1107,7 +1109,7 @@ pub fn last_output_at(id: u64) -> Option<f64> {
 /// back clears it again, and only it ([`clear_view`]). The view is drawn
 /// again: output from between its mount and now went into the emulator
 /// behind its back.
-pub fn set_view(id: u64, view: ComponentRef<Terminal>) -> u64 {
+pub fn set_view(id: u64, view: ComponentRef<KittyTerminal>) -> u64 {
     let token = NEXT_VIEW.with(|n| {
         let t = n.get();
         n.set(t + 1);
@@ -1118,7 +1120,7 @@ pub fn set_view(id: u64, view: ComponentRef<Terminal>) -> u64 {
             l.view = Some((token, view));
         }
     });
-    if let Some(api) = view.api::<TerminalApi>() {
+    if let Some(api) = view.api::<TermViewApi>() {
         api.write(String::new());
     }
     token
