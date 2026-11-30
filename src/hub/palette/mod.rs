@@ -20,8 +20,8 @@ use self::{
 use crate::{
     commands::{self, REGISTRY, is_nav},
     hub::{
-        ComposeSelf, Hub, HubEntry, HubTarget, JobStatus, ME, PaletteOpen, engine, finder_matches, hub, next_id, parse_post,
-        targets as hub_targets,
+        ComposeSelf, Hub, HubEntry, HubTarget, JobStatus, ME, PaletteOpen, TargetKind, engine, finder_matches, hub, next_id,
+        parse_post, targets as hub_targets,
     },
     state::Shell,
     theme::THEME,
@@ -274,29 +274,8 @@ impl Env {
             };
             return Plan::sends(say, move || engine::chat_app(hub, ask.clone())).echoed();
         }
-        if t == "@group" || t.strip_prefix("@group").is_some_and(|r| r.starts_with(char::is_whitespace)) {
-            let rest = &t["@group".len()..];
-            let cmd = self.shell.settings.with(|s| parse_group_command(s, rest));
-            return match cmd {
-                GroupCommand::NotInGroup => Plan::says("this tab is not in a group"),
-                GroupCommand::Usage(group) => Plan::says(format!("{group} · home o | all <message>")),
-                GroupCommand::NoHome(group) => Plan::says(format!("{group} has no home")),
-                GroupCommand::HomeUsage(group) => Plan::says(format!("{group}'s home · o to open, or a message")),
-                GroupCommand::OpenHome { group, path } => Plan::sends(format!("opens {group}'s home"), move || engine::open_workspace(hub, &path)),
-                GroupCommand::PostHome { group, path, body } => {
-                    let t = t.to_owned();
-                    Plan::sends(format!("to {group}'s home"), move || engine::submit_to_paths(hub, t.clone(), body.clone(), vec![path.clone()]))
-                }
-                GroupCommand::AllUsage(group) => Plan::says(format!("say what to send to all in {group}")),
-                GroupCommand::NoMembers(group) => Plan::says(format!("{group} has no member tabs")),
-                GroupCommand::PostAll { group, paths, body } => {
-                    let n = paths.len();
-                    let t = t.to_owned();
-                    Plan::sends(format!("to {n} {} in {group}", if n == 1 { "workspace" } else { "workspaces" }), move || {
-                        engine::submit_to_paths(hub, t.clone(), body.clone(), paths.clone());
-                    })
-                }
-            };
+        if let Some(plan) = self.group_plan(t) {
+            return plan;
         }
         if t.starts_with('@') {
             let handles = self.handles.get();
@@ -373,6 +352,58 @@ impl Env {
         let mut plan = Plan::sends("types into a terminal", move || env.run_or_close(line.clone())).echoed();
         plan.note = Some("sent to the terminal".into());
         plan
+    }
+
+    /// Handles `@group …` (active tab's group) and `@<group-handle> home|all …`
+    /// (any named `TargetKind::Group`).
+    fn group_plan(&self, t: &str) -> Option<Plan> {
+        let after = t.strip_prefix('@')?;
+        let (head, rest) = match after.find(char::is_whitespace) {
+            Some(i) => (&after[..i], &after[i..]),
+            None => (after, ""),
+        };
+        let head_lower = head.to_lowercase();
+        let cmd = if head_lower == "group" {
+            self.shell.settings.with(|s| parse_group_command(s, rest))
+        } else {
+            let group = self.targets.with(|ts| {
+                ts.iter()
+                    .find(|tgt| tgt.kind == TargetKind::Group && tgt.handle == head_lower)
+                    .map(|tgt| tgt.label.clone())
+            })?;
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                GroupCommand::Usage(group)
+            } else {
+                let sub = trimmed.split_whitespace().next().unwrap_or("");
+                if sub.eq_ignore_ascii_case("home") || sub.eq_ignore_ascii_case("all") {
+                    self.shell.settings.with(|s| parse_group_subcommand(s, group, rest))
+                } else {
+                    return None;
+                }
+            }
+        };
+        let hub = self.hub;
+        Some(match cmd {
+            GroupCommand::NotInGroup => Plan::says("this tab is not in a group"),
+            GroupCommand::Usage(group) => Plan::says(format!("{group} · home o | all <message>")),
+            GroupCommand::NoHome(group) => Plan::says(format!("{group} has no home")),
+            GroupCommand::HomeUsage(group) => Plan::says(format!("{group}'s home · o to open, or a message")),
+            GroupCommand::OpenHome { group, path } => Plan::sends(format!("opens {group}'s home"), move || engine::open_workspace(hub, &path)),
+            GroupCommand::PostHome { group, path, body } => {
+                let t = t.to_owned();
+                Plan::sends(format!("to {group}'s home"), move || engine::submit_to_paths(hub, t.clone(), body.clone(), vec![path.clone()]))
+            }
+            GroupCommand::AllUsage(group) => Plan::says(format!("say what to send to all in {group}")),
+            GroupCommand::NoMembers(group) => Plan::says(format!("{group} has no member tabs")),
+            GroupCommand::PostAll { group, paths, body } => {
+                let n = paths.len();
+                let t = t.to_owned();
+                Plan::sends(format!("to {n} {} in {group}", if n == 1 { "workspace" } else { "workspaces" }), move || {
+                    engine::submit_to_paths(hub, t.clone(), body.clone(), paths.clone());
+                })
+            }
+        })
     }
 
     /// `{this}=@handle path`.
@@ -912,6 +943,11 @@ fn parse_group_command(s: &crate::settings::Settings, rest: &str) -> GroupComman
     let Some(group) = crate::notes::group_at(s, &s.directory) else {
         return GroupCommand::NotInGroup;
     };
+    parse_group_subcommand(s, group, rest)
+}
+
+/// Parses `home …` / `all …` for an already-resolved `group` name.
+fn parse_group_subcommand(s: &crate::settings::Settings, group: String, rest: &str) -> GroupCommand {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
         return GroupCommand::Usage(group);
@@ -1041,5 +1077,23 @@ mod tests {
         s.tabs.retain(|t| !t.home);
         s.directory = "/w/child-a".into();
         assert_eq!(parse_group_command(&s, " home o"), GroupCommand::NoHome("feat".into()));
+    }
+
+    #[test]
+    fn named_group_subcommand_works_from_any_directory() {
+        let mut s = sample();
+        s.directory = "/w/loose".into();
+        assert_eq!(
+            parse_group_subcommand(&s, "feat".into(), " home o"),
+            GroupCommand::OpenHome { group: "feat".into(), path: "/w/feat-home".into() }
+        );
+        assert_eq!(
+            parse_group_subcommand(&s, "feat".into(), " all check"),
+            GroupCommand::PostAll {
+                group: "feat".into(),
+                paths: vec!["/w/pinned-b".into(), "/w/child-a".into()],
+                body: "check".into(),
+            }
+        );
     }
 }

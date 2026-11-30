@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::HashMap, time::Duration};
 use nsh_core::{prelude::*, time::unix_ms};
 
 use crate::{
-    commands, git,
+    git,
     hub::{Hop, Hub, HubEntry, HubMember, HubStep, HubTarget, JobStatus, ME, StepStatus, next_id, parse_post, targets},
     settings::Settings,
     state::{self, Shell},
@@ -322,9 +322,8 @@ pub fn reveal_member(hub: Hub, cwd: &str, session_id: Option<&str>) {
     if let Some(term) = session_id.and_then(|s| state::term_by_session(shell, s)) {
         shell.show(term.id);
     }
-    if shell.directory() != cwd {
-        let quoted = cwd.replace('\\', "\\\\").replace('"', "\\\"");
-        commands::submit(shell, format!("cd \"{quoted}\" --absolute"));
+    if shell.directory() != cwd && std::path::Path::new(cwd).is_dir() {
+        shell.set_directory(cwd.to_owned());
     }
     hub.palette.set(None);
 }

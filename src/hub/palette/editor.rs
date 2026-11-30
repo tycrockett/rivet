@@ -138,18 +138,25 @@ pub fn suggestions(
             .collect();
         return Some(Menu { from: 0, items });
     }
-    if let Some(typed) = before.strip_prefix("@group ").map(str::trim_start).filter(|t| all(t, is_word)) {
-        let lower = typed.to_lowercase();
-        let items: Vec<Suggestion> = [
-            ("home", "group home: o to open, or a message"),
-            ("all", "broadcast to every member tab"),
-        ]
-        .into_iter()
-        .filter(|(w, _)| w.starts_with(&lower))
-        .map(|(w, hint)| sug(format!("{w} "), w, hint))
-        .collect();
-        if !items.is_empty() {
-            return Some(Menu { from: caret - typed.len(), items });
+    if let Some(after) = before.strip_prefix('@')
+        && let Some((head, tail)) = after.split_once(char::is_whitespace)
+    {
+        let head_lower = head.to_lowercase();
+        let is_group = head_lower == "group" || handles.iter().any(|h| h.kind == crate::hub::TargetKind::Group && h.handle == head_lower);
+        let typed = tail.trim_start();
+        if is_group && all(typed, is_word) {
+            let lower = typed.to_lowercase();
+            let items: Vec<Suggestion> = [
+                ("home", "group home: o to open, or a message"),
+                ("all", "broadcast to every member tab"),
+            ]
+            .into_iter()
+            .filter(|(w, _)| w.starts_with(&lower))
+            .map(|(w, hint)| sug(format!("{w} "), w, hint))
+            .collect();
+            if !items.is_empty() {
+                return Some(Menu { from: caret - typed.len(), items });
+            }
         }
     }
     if let Some(typed) = before.strip_prefix(':').filter(|t| all(t, |c| is_word(c) || c == '-')) {
@@ -663,5 +670,19 @@ mod tests {
         assert!(at("@group home ").is_none());
         assert!(at("@group home o").is_none());
         assert!(at("@group all ").is_none());
+        // Named group handles offer the same `home` / `all` subcommands.
+        let group = HubTarget {
+            handle: "uat-agent".into(),
+            kind: crate::hub::TargetKind::Group,
+            label: "UAT Agent".into(),
+            detail: "1 workspace".into(),
+            members: Vec::new(),
+            path: None,
+        };
+        let named = |v: &str| suggestions(v, v.len(), &commands(), &[], &["this".into()], std::slice::from_ref(&group), &[]);
+        assert_eq!(labels(named("@uat-agent ")), ["home", "all"]);
+        assert_eq!(labels(named("@uat-agent h")), ["home"]);
+        assert!(named("@uat-agent home o").is_none());
+        assert!(named("@uat-agent run").is_none());
     }
 }

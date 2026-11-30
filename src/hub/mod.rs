@@ -553,18 +553,18 @@ pub fn targets(shell: Shell) -> Vec<HubTarget> {
     let terms: Vec<Term> = shell.terms.get_untracked();
     let tabs: Vec<_> = s.pinned.iter().chain(&s.tabs).collect();
     let mut seen: HashMap<String, u32> = HashMap::new();
-    let mut unique = |name: &str, fallback: &str| {
+    fn unique(seen: &mut HashMap<String, u32>, name: &str, fallback: &str) -> String {
         let base = [slug(name), slug(fallback)].into_iter().find(|b| !b.is_empty()).unwrap_or_else(|| "terminal".into());
         let n = seen.entry(base.clone()).or_insert(0);
         *n += 1;
         if *n == 1 { base } else { format!("{base}-{n}") }
-    };
+    }
     let mut out = Vec::new();
     let mut primary: HashMap<String, HubMember> = HashMap::new();
-    for tab in &tabs {
+    let add_tab = |tab: &crate::settings::Tab, seen: &mut HashMap<String, u32>, out: &mut Vec<HubTarget>, primary: &mut HashMap<String, HubMember>| {
         let mine: Vec<&Term> = terms.iter().filter(|t| t.cwd == tab.path).collect();
         let leaf = tab.path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("");
-        let handle = unique(&tab.name, leaf);
+        let handle = unique(seen, &tab.name, leaf);
         let member = HubMember { handle: handle.clone(), name: tab.name.clone(), cwd: tab.path.clone(), session_id: None };
         primary.insert(tab.path.clone(), member.clone());
         out.push(HubTarget {
@@ -596,24 +596,33 @@ pub fn targets(shell: Shell) -> Vec<HubTarget> {
                 path: None,
             });
         }
+    };
+    // Non-home tabs first, then groups (so a hidden home tab sharing its
+    // group's name doesn't steal the group's @handle), then home tabs.
+    for tab in tabs.iter().filter(|t| !t.home) {
+        add_tab(tab, &mut seen, &mut out, &mut primary);
     }
     for group in &s.groups {
         let members: Vec<HubMember> = tabs
             .iter()
-            .filter(|t| t.group.as_deref() == Some(group))
+            .filter(|t| !t.home && t.group.as_deref() == Some(group))
             .filter_map(|t| primary.get(&t.path).cloned())
             .collect();
-        if members.is_empty() {
+        let has_any = !members.is_empty() || tabs.iter().any(|t| t.group.as_deref() == Some(group));
+        if !has_any {
             continue;
         }
         out.push(HubTarget {
-            handle: unique(group, "group"),
+            handle: unique(&mut seen, group, "group"),
             kind: TargetKind::Group,
             label: group.clone(),
             detail: format!("{} workspaces", members.len()),
             members,
             path: None,
         });
+    }
+    for tab in tabs.iter().filter(|t| t.home) {
+        add_tab(tab, &mut seen, &mut out, &mut primary);
     }
     out
 }
