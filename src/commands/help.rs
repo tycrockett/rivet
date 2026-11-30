@@ -38,12 +38,12 @@ pub struct HelpEntry {
 
 /// Categories in display order for `/help`.
 pub const CATEGORIES: &[&str] = &[
-    "Git · Branches & Worktrees",
-    "Git · Commits & Remotes",
-    "Git · Stash",
     "Workspace & Views",
     "Shell & Palette",
     "Palette Prefixes",
+    "Git · Branches & Worktrees",
+    "Git · Commits & Remotes",
+    "Git · Stash",
 ];
 
 pub const ENTRIES: &[HelpEntry] = &[
@@ -993,9 +993,18 @@ mod tests {
             panic!("expected overview");
         };
         let titles: Vec<&str> = o.groups.iter().map(|g| g.title.as_str()).collect();
-        assert!(titles.contains(&"Git · Branches & Worktrees"));
-        assert!(titles.contains(&"Workspace & Views"));
-        assert!(titles.contains(&"Custom Commands"));
+        assert_eq!(
+            titles,
+            vec![
+                "Workspace & Views",
+                "Shell & Palette",
+                "Palette Prefixes",
+                "Git · Branches & Worktrees",
+                "Git · Commits & Remotes",
+                "Git · Stash",
+                "Custom Commands",
+            ]
+        );
         let all_names: Vec<&str> = o.groups.iter().flat_map(|g| g.items.iter().map(|i| i.name.as_str())).collect();
         assert!(all_names.contains(&"/commit"));
         assert!(all_names.contains(&"/finder"));
