@@ -151,6 +151,7 @@ pub struct AgentTab {
     pub command: String,
     pub status: AgentStatus,
     pub session_id: Option<String>,
+    pub daemon_session_id: Option<String>,
     pub model: Option<String>,
     /// Short preview of the latest user prompt sent in this session, for its
     /// workspace strip chip.
@@ -306,8 +307,18 @@ fn restore_terminals(shell: Shell) {
         }
     };
     let alive: HashSet<&str> = sessions.iter().filter(|s| s.alive).map(|s| s.session_id.as_str()).collect();
+    let acp_sessions = match crate::acpd::list_if_running() {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            eprintln!("rivet: no acp daemon, agents will resume via session/load: {e}");
+            Vec::new()
+        }
+    };
+    let alive_acp: HashSet<&str> = acp_sessions.iter().filter(|s| s.alive).map(|s| s.daemon_id.as_str()).collect();
     let mut kept_terms: HashSet<String> = HashSet::new();
-    let mut kept_agents: usize = 0;
+    let mut kept_acp: HashSet<String> = HashSet::new();
+    let mut reattached_agents: usize = 0;
+    let mut resumed_agents: usize = 0;
     let mut restored = HashMap::new();
     for ws in layout.workspaces {
         let mut cols = Columns::default();
@@ -345,15 +356,25 @@ fn restore_terminals(shell: Shell) {
                     if col.shown.as_deref() == Some(a.key.as_str()) {
                         shown = Some(ids.len());
                     }
-                    ids.push(shell.adopt_agent(
-                        a.cwd.clone(),
-                        a.program.clone(),
-                        a.args.clone(),
-                        a.label.clone(),
-                        a.command.clone(),
-                        a.session_id.clone(),
-                    ));
-                    kept_agents += 1;
+                    let live_attach = a
+                        .daemon_session_id
+                        .as_deref()
+                        .filter(|did| alive_acp.contains(*did) && kept_acp.insert((*did).to_owned()))
+                        .and_then(|did| shell.attach_agent(did, a.label.clone()).ok());
+                    if let Some(id) = live_attach {
+                        ids.push(id);
+                        reattached_agents += 1;
+                    } else {
+                        ids.push(shell.adopt_agent(
+                            a.cwd.clone(),
+                            a.program.clone(),
+                            a.args.clone(),
+                            a.label.clone(),
+                            a.command.clone(),
+                            a.session_id.clone(),
+                        ));
+                        resumed_agents += 1;
+                    }
                 }
             }
             let Some((&first, rest)) = ids.split_first() else { continue };
@@ -389,11 +410,35 @@ fn restore_terminals(shell: Shell) {
         restored.entry(s.cwd.clone()).or_insert_with(Columns::default).add(id, true);
         kept_terms.insert(s.session_id.clone());
     }
+    let unsaved_acp: Vec<&crate::acpd::SessionSummary> = acp_sessions
+        .iter()
+        .filter(|s| s.alive && !kept_acp.contains(&s.daemon_id) && Path::new(&s.cwd).is_dir())
+        .collect();
+    for s in unsaved_acp {
+        let fallback_label = s
+            .title
+            .clone()
+            .or_else(|| s.agent_name.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| s.program.clone());
+        let Ok(id) = shell.attach_agent(&s.daemon_id, fallback_label) else { continue };
+        restored.entry(s.cwd.clone()).or_insert_with(Columns::default).add(id, true);
+        kept_acp.insert(s.daemon_id.clone());
+        reattached_agents += 1;
+    }
     shell.columns.set(restored);
     for s in sessions.iter().filter(|s| !s.alive) {
         pty::forget_session(&s.session_id);
     }
-    eprintln!("rivet: {} terminal(s) reattached, {} ACP agent(s) restored", kept_terms.len(), kept_agents);
+    for s in acp_sessions.iter().filter(|s| !s.alive) {
+        crate::acpd::forget_session(&s.daemon_id);
+    }
+    eprintln!(
+        "rivet: {} terminal(s) reattached, {} ACP agent(s) reattached, {} ACP agent(s) resumed",
+        kept_terms.len(),
+        reattached_agents,
+        resumed_agents,
+    );
 }
 
 /// Saves the terminals' layout as it changes, to what [`restore_terminals`]
@@ -484,6 +529,8 @@ mod saved {
     pub struct SavedAgent {
         pub key: String,
         pub session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub daemon_session_id: Option<String>,
         pub cwd: String,
         pub program: String,
         pub args: Vec<String>,
@@ -533,9 +580,12 @@ mod saved {
     }
 
     fn agent_key(a: &super::AgentTab) -> String {
-        match &a.session_id {
-            Some(sid) if !sid.is_empty() => format!("acp:{sid}"),
-            _ => format!("acp-tab:{}", a.id),
+        if let Some(sid) = a.session_id.as_deref().filter(|s| !s.is_empty()) {
+            format!("acp:{sid}")
+        } else if let Some(did) = a.daemon_session_id.as_deref().filter(|s| !s.is_empty()) {
+            format!("acp-daemon:{did}")
+        } else {
+            format!("acp-tab:{}", a.id)
         }
     }
 
@@ -567,6 +617,7 @@ mod saved {
                                 agent_list.push(SavedAgent {
                                     key,
                                     session_id: a.session_id.clone(),
+                                    daemon_session_id: a.daemon_session_id.clone(),
                                     cwd: a.cwd.clone(),
                                     program: a.program.clone(),
                                     args: a.args.clone(),
@@ -641,6 +692,7 @@ mod saved {
                         agents: vec![SavedAgent {
                             key: "acp:s1".into(),
                             session_id: Some("s1".into()),
+                            daemon_session_id: Some("acp-1".into()),
                             cwd: "/tmp/demo".into(),
                             program: "omp".into(),
                             args: vec!["acp".into()],
@@ -657,6 +709,34 @@ mod saved {
 
             a.workspaces[0].columns[0].agents[0].session_id = Some("s2".into());
             assert_ne!(a.without_titles(), b.without_titles());
+        }
+
+        #[test]
+        fn legacy_saved_agent_without_daemon_session_id_still_loads() {
+            let raw = r#"{
+                "version": 1,
+                "workspaces": [{
+                    "cwd": "/tmp/demo",
+                    "active_column": 0,
+                    "columns": [{
+                        "width": 1.0,
+                        "shown": "acp:s1",
+                        "terminals": [],
+                        "agents": [{
+                            "key": "acp:s1",
+                            "session_id": "s1",
+                            "cwd": "/tmp/demo",
+                            "program": "omp",
+                            "args": ["acp"],
+                            "label": "omp",
+                            "command": "omp acp"
+                        }],
+                        "tab_order": ["acp:s1"]
+                    }]
+                }]
+            }"#;
+            let parsed: Layout = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed.workspaces[0].columns[0].agents[0].daemon_session_id, None);
         }
     }
 }
@@ -992,12 +1072,42 @@ impl Shell {
                 command: command.clone(),
                 status: AgentStatus::Starting,
                 session_id: resume_session.clone(),
+                daemon_session_id: None,
                 model: None,
                 prompt: None,
             })
         });
         crate::agent_tab::start(*self, id, cwd, program, args, command, resume_session);
         id
+    }
+
+    /// Reattaches a tab to a live ACP session still running inside `acpd`.
+    fn attach_agent(&self, daemon_id: &str, fallback_label: String) -> Result<u64, String> {
+        let id = next_id();
+        let (client, snapshot, rx) = crate::acp::AcpClient::attach_daemon(daemon_id)?;
+        let label = snapshot
+            .title
+            .clone()
+            .or_else(|| snapshot.agent_name.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or(fallback_label);
+        self.agents.update(|a| {
+            a.push(AgentTab {
+                id,
+                cwd: snapshot.cwd.clone(),
+                program: snapshot.program.clone(),
+                args: snapshot.args.clone(),
+                label,
+                command: snapshot.command.clone(),
+                status: AgentStatus::Starting,
+                session_id: snapshot.acp_session_id.clone(),
+                daemon_session_id: Some(snapshot.daemon_id.clone()),
+                model: snapshot.model.clone(),
+                prompt: None,
+            })
+        });
+        crate::agent_tab::attach(*self, id, client, snapshot, rx);
+        Ok(id)
     }
 
     /// Updates ACP agent tab `id`, if it is still open.
@@ -1013,6 +1123,21 @@ impl Shell {
         self.agents.with_untracked(|a| a.iter().find(|a| a.id == id).cloned())
     }
 
+    /// Finds the calling ACP agent tab from MCP request headers/query params,
+    /// matching the persistent `acpd` session id first so MCP tools keep
+    /// resolving the right tab after a Rivet restart.
+    pub fn agent_for_caller(&self, caller: &crate::mcp::Caller) -> Option<AgentTab> {
+        if let Some(did) = caller.acp_daemon_id.as_deref() {
+            if let Some(found) = self
+                .agents
+                .with_untracked(|a| a.iter().find(|t| t.daemon_session_id.as_deref() == Some(did)).cloned())
+            {
+                return Some(found);
+            }
+        }
+        caller.agent_tab_id.and_then(|id| self.agent(id))
+    }
+
     /// Finds an ACP agent tab by its ACP `sessionId` or `"agent:<tabId>"`.
     pub fn agent_by_session(&self, id: &str) -> Option<AgentTab> {
         let by_prefix = id.strip_prefix("agent:").and_then(|n| n.parse::<u64>().ok());
@@ -1026,26 +1151,25 @@ impl Shell {
     /// Closes a tab (`closeTabAtom`): a terminal's shell is killed, a
     /// file's, web page's, the Changes or the Settings tab dropped.
     pub fn close_tab(&self, id: u64) {
+        if let Some(cwd) = self.cwd_of(id) {
+            self.terms.update(|t| t.retain(|t| t.id != id));
+            self.docs.update(|d| d.retain(|d| d.id != id));
+            self.webs.update(|w| w.retain(|w| w.id != id));
+            self.agents.update(|a| a.retain(|a| a.id != id));
+            self.changes.update(|c| c.retain(|c| c.id != id));
+            if self.settings_tab.with_untracked(|s| s.as_ref().is_some_and(|(s, _)| *s == id)) {
+                self.settings_tab.set(None);
+            }
+            self.columns.update(|c| {
+                if let Some(cols) = c.get_mut(&cwd) {
+                    cols.remove(id);
+                }
+            });
+        }
         if let Some(live) = PTYS.with(|p| p.borrow_mut().remove(&id)) {
             live.pty.kill();
         }
         crate::agent_tab::close(id);
-        let Some(cwd) = self.cwd_of(id) else {
-            return;
-        };
-        self.terms.update(|t| t.retain(|t| t.id != id));
-        self.docs.update(|d| d.retain(|d| d.id != id));
-        self.webs.update(|w| w.retain(|w| w.id != id));
-        self.agents.update(|a| a.retain(|a| a.id != id));
-        self.changes.update(|c| c.retain(|c| c.id != id));
-        if self.settings_tab.with_untracked(|s| s.as_ref().is_some_and(|(s, _)| *s == id)) {
-            self.settings_tab.set(None);
-        }
-        self.columns.update(|c| {
-            if let Some(cols) = c.get_mut(&cwd) {
-                cols.remove(id);
-            }
-        });
     }
 
     /// The workspace holding tab `id`.

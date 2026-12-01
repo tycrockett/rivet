@@ -213,20 +213,19 @@ pub async fn call(shell: Shell, caller: Caller, name: &str, args: &Value) -> Opt
 
 /// Resolves the effective cwd for a tool call: explicit `cwd` arg, else the
 /// calling ACP agent tab's workspace directory (if any).
-fn caller_cwd(shell: Shell, caller: Caller, args: &Value) -> String {
+fn caller_cwd(shell: Shell, caller: &Caller, args: &Value) -> String {
     let given = trim_slash(args.get("cwd").and_then(Value::as_str).unwrap_or(""));
     if !given.is_empty() {
         return given.to_owned();
     }
-    caller
-        .agent_tab_id
-        .and_then(|id| shell.agent(id))
+    shell
+        .agent_for_caller(caller)
         .map(|a| trim_slash(&a.cwd).to_owned())
         .unwrap_or_default()
 }
 
 /// Resolves a group name from explicit `group` arg, else from caller cwd / ACP tab.
-fn resolve_group(shell: Shell, caller: Caller, args: &Value, fallback_cwd: &str) -> Option<String> {
+fn resolve_group(shell: Shell, caller: &Caller, args: &Value, fallback_cwd: &str) -> Option<String> {
     let explicit = args.get("group").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     if let Some(g) = explicit {
         return Some(g.to_owned());
@@ -250,9 +249,9 @@ async fn save_note(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
         Some(t) if !t.trim().is_empty() => t.to_owned(),
         _ => return Err("text is required.".into()),
     };
-    let agent_tab = caller.agent_tab_id.and_then(|id| shell.agent(id));
+    let agent_tab = shell.agent_for_caller(&caller);
     let term = if agent_tab.is_some() { None } else { caller_terminal(shell, args) };
-    let given = caller_cwd(shell, caller, args);
+    let given = caller_cwd(shell, &caller, args);
     let term_cwd = agent_tab
         .as_ref()
         .map(|a| a.cwd.clone())
@@ -295,7 +294,7 @@ async fn list_notes(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
             return Err(format!("Unknown scope {s:?}; expected \"all\", \"global\" or \"group\"."));
         }
     }
-    let group = resolve_group(shell, caller, args, "");
+    let group = resolve_group(shell, &caller, args, "");
     let group_dir = group.as_ref().and_then(|g| shell.settings.with_untracked(|s| notes::group_notes_dir(s, g)));
     if scope == Some("group") && group_dir.is_none() {
         return Err("scope \"group\" needs your workspace to be in a Rivet group (or pass group).".into());
@@ -352,7 +351,7 @@ async fn read_note(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
         return Err("name is required.".into());
     };
     let scope = validate_scope(args.get("scope").and_then(Value::as_str))?;
-    let group = resolve_group(shell, caller, args, "");
+    let group = resolve_group(shell, &caller, args, "");
     let group_dir = group.as_ref().and_then(|g| shell.settings.with_untracked(|s| notes::group_notes_dir(s, g)));
     let global_path = notes::notes_dir().join(&file_name);
     let group_path = group_dir.map(|d| d.join(&file_name));
@@ -390,7 +389,7 @@ async fn read_note(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
 }
 
 async fn list_group_memories(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
-    let Some(group) = resolve_group(shell, caller, args, "") else {
+    let Some(group) = resolve_group(shell, &caller, args, "") else {
         return Err("Workspace is not in a Rivet group; pass group or cwd of a grouped workspace.".into());
     };
     let Some(dir) = shell.settings.with_untracked(|s| notes::memories_dir(s, &group)) else {
@@ -427,7 +426,7 @@ async fn save_group_memory(shell: Shell, caller: Caller, args: &Value) -> ToolRe
         Some(t) if !t.trim().is_empty() => t.to_owned(),
         _ => return Err("text is required.".into()),
     };
-    let Some(group) = resolve_group(shell, caller, args, "") else {
+    let Some(group) = resolve_group(shell, &caller, args, "") else {
         return Err("Workspace is not in a Rivet group; pass group or cwd of a grouped workspace.".into());
     };
     let Some(dir) = shell.settings.with_untracked(|s| notes::memories_dir(s, &group)) else {
@@ -453,7 +452,7 @@ async fn save_group_memory(shell: Shell, caller: Caller, args: &Value) -> ToolRe
 /// `tack`: always creates both a workspace tab (branch + worktree + tab,
 /// leaving the user where they are) and a rivet note targeted at that tab.
 async fn tack(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
-    let cwd = caller_cwd(shell, caller, args);
+    let cwd = caller_cwd(shell, &caller, args);
     if cwd.is_empty() {
         return Err("cwd is required: it is the repo the branch is cut from.".into());
     }
@@ -472,7 +471,7 @@ async fn tack(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
     let scope = validate_scope(args.get("scope").and_then(Value::as_str))?;
     let parent = opt_str("parent");
     let group = opt_str("group");
-    let agent_tab = caller.agent_tab_id.and_then(|id| shell.agent(id));
+    let agent_tab = shell.agent_for_caller(&caller);
     let term = if agent_tab.is_some() { None } else { caller_terminal(shell, args) };
     let term_cwd = agent_tab
         .as_ref()

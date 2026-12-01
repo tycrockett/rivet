@@ -1,30 +1,33 @@
-//! Minimal ACP (Agent Client Protocol) v1 stdio JSON-RPC 2.0 client.
+//! Minimal ACP (Agent Client Protocol) v1 stdio JSON-RPC 2.0 client, plus
+//! native support for `rho --mode rpc` (JSON-lines RPC daemon).
 //!
-//! Spawns any ACP-speaking binary (`omp acp`, `rho acp`, `goose acp`, …) in a
-//! workspace directory, runs the `initialize` → `session/new` handshake, and
-//! streams `session/update` notifications and `session/request_permission`
-//! prompts back over an unbounded channel.
+//! Spawns any ACP-speaking binary (`omp acp`, `goose acp`, …) or `rho --mode rpc`
+//! in a workspace directory, completes the session handshake, and streams
+//! assistant/tool/permission events back over an unbounded channel.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     thread,
+    time::{Duration, Instant, SystemTime},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{settings::Settings, state::Shell};
 
 pub const ACP_COMMAND_KEY: &str = "acpCommand";
+pub const ACP_ARGS_KEY: &str = "acpArgs";
 pub const ACP_MODES_KEY: &str = "acpModes";
 pub const DEFAULT_ACP_COMMAND: &str = "omp acp";
 
@@ -32,20 +35,22 @@ const PROTOCOL_VERSION: u64 = 1;
 const STDERR_TAIL_LINES: usize = 20;
 
 /// What an ACP agent reports about a tool call's execution state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolStatus {
     Pending,
     InProgress,
     Completed,
     Failed,
+    Cancelled,
 }
 
 impl ToolStatus {
     fn from_str(s: &str) -> Self {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "in_progress" => Self::InProgress,
             "completed" => Self::Completed,
-            "failed" => Self::Failed,
+            "failed" | "error" => Self::Failed,
+            "cancelled" | "canceled" | "aborted" | "stopped" => Self::Cancelled,
             _ => Self::Pending,
         }
     }
@@ -56,12 +61,13 @@ impl ToolStatus {
             Self::InProgress => "running",
             Self::Completed => "done",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 }
 
 /// Initial metadata for a tool call announced via `session/update` (`tool_call`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallData {
     pub id: String,
     pub title: String,
@@ -73,7 +79,7 @@ pub struct ToolCallData {
 }
 
 /// Incremental patch for an existing tool call (`tool_call_update`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallPatch {
     pub id: String,
     pub title: Option<String>,
@@ -85,7 +91,7 @@ pub struct ToolCallPatch {
 }
 
 /// One selectable choice inside an ACP `elicitation/create` form field.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElicitationOption {
     pub value: String,
     pub label: String,
@@ -93,7 +99,7 @@ pub struct ElicitationOption {
 }
 
 /// Supported field kinds inside an ACP `elicitation/create` (`mode: "form"`) request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ElicitationFieldKind {
     SingleSelect(Vec<ElicitationOption>),
     MultiSelect(Vec<ElicitationOption>),
@@ -101,7 +107,7 @@ pub enum ElicitationFieldKind {
 }
 
 /// One question/field in an ACP `elicitation/create` form request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElicitationField {
     pub key: String,
     pub label: String,
@@ -111,7 +117,7 @@ pub struct ElicitationField {
 }
 
 /// An inbound `elicitation/create` (`mode: "form"`) waiting for the user's selections.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ElicitationRequest {
     pub request_id: Value,
     pub message: String,
@@ -119,7 +125,7 @@ pub struct ElicitationRequest {
 }
 
 /// One choice presented by `session/request_permission`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionOption {
     pub option_id: String,
     pub name: String,
@@ -127,7 +133,7 @@ pub struct PermissionOption {
 }
 
 /// One structured diff attached to a permission request (`toolCall.content`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionDiff {
     pub path: Option<String>,
     pub old_text: Option<String>,
@@ -135,7 +141,7 @@ pub struct PermissionDiff {
 }
 
 /// An inbound `session/request_permission` waiting for the user to pick an option.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub request_id: Value,
     pub tool_call_id: Option<String>,
@@ -150,7 +156,7 @@ pub struct PermissionRequest {
 }
 
 /// One slash command advertised by the ACP agent (`available_commands_update`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashCommand {
     pub name: String,
     pub description: String,
@@ -158,7 +164,7 @@ pub struct SlashCommand {
 }
 
 /// One mode advertised by the ACP agent (`modes.availableModes` or `configOptions[category="mode"]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMode {
     pub id: String,
     pub name: String,
@@ -166,7 +172,7 @@ pub struct SessionMode {
 }
 
 /// The session's active mode and the list of modes it can switch between.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionModes {
     pub current_id: String,
     pub available: Vec<SessionMode>,
@@ -185,7 +191,7 @@ impl SessionModes {
 /// Context window usage reported by an ACP agent (`usage_update` notifications
 /// or `usage` blocks on `session/new`, `session/load`, `session/prompt`, and
 /// `session/update`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
     /// Tokens currently occupying the session's context window.
     pub used: u64,
@@ -194,7 +200,7 @@ pub struct ContextUsage {
 }
 
 /// Events streamed from the ACP subprocess to the UI tab.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AcpEvent {
     Ready {
         session_id: String,
@@ -218,6 +224,14 @@ pub enum AcpEvent {
     TurnDone {
         stop_reason: Option<String>,
         error: Option<String>,
+    },
+    /// Emitted by `acpd` when it auto-dispatches a queued prompt between turns
+    /// so attached UI tabs stay in sync.
+    QueuedPromptDispatched {
+        queued_id: u64,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<Value>,
     },
     Error(String),
     Exited {
@@ -282,6 +296,51 @@ pub fn set_default_command(shell: Shell, command: &str) {
             s.extra.remove(ACP_COMMAND_KEY);
         } else {
             s.extra.insert(ACP_COMMAND_KEY.into(), command.into());
+        }
+    });
+}
+
+/// Configured per-harness launch arguments (`settings.acpArgs`), keyed by
+/// lowercase binary name (e.g. `"rho" => "--mode rpc"`, `"agy" => "acp --sandbox"`).
+pub fn default_args_of(s: &Settings) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(map) = s.extra.get(ACP_ARGS_KEY).and_then(Value::as_object) else {
+        return out;
+    };
+    for (k, v) in map {
+        let key = harness_key(k);
+        let Some(args) = v.as_str().map(str::trim).filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        if !key.is_empty() {
+            out.insert(key, args.to_owned());
+        }
+    }
+    out
+}
+
+/// Sets or clears (`None` / blank) the default launch arguments for `harness` in `settings.acpArgs`.
+pub fn set_default_args(shell: Shell, harness: &str, args: Option<&str>) {
+    let key = harness_key(harness);
+    if key.is_empty() {
+        return;
+    }
+    let cleaned = args.map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned);
+    shell.update_settings(|s| {
+        let mut all = default_args_of(s);
+        match &cleaned {
+            Some(a) => {
+                all.insert(key.clone(), a.clone());
+            }
+            None => {
+                all.remove(&key);
+            }
+        }
+        if all.is_empty() {
+            s.extra.remove(ACP_ARGS_KEY);
+        } else {
+            let obj = all.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+            s.extra.insert(ACP_ARGS_KEY.into(), Value::Object(obj));
         }
     });
 }
@@ -384,11 +443,177 @@ pub fn split_shell_words(input: &str) -> Vec<String> {
     out
 }
 
-/// Resolves `/rivet` / `/r` arguments into an ACP invocation:
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Acp,
+    RhoRpc,
+}
+
+fn has_mode_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--mode" || a.starts_with("--mode="))
+}
+
+fn is_rpc_mode_invocation(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--mode=rpc" {
+            return true;
+        }
+        if arg == "--mode" && iter.next().map(String::as_str) == Some("rpc") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_word_ci(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn help_has_acp_support(help: &str) -> bool {
+    let lines: Vec<&str> = help.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(first) = trimmed.split_whitespace().next() {
+            if first.trim_end_matches([',', ':']) == "acp" {
+                return true;
+            }
+        }
+        if trimmed.contains("--mode") {
+            let window = lines[i..lines.len().min(i + 3)].join(" ");
+            if has_word_ci(&window, "acp") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn help_has_rpc_mode(help: &str) -> bool {
+    let lines: Vec<&str> = help.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.contains("--mode") {
+            let window = lines[i..lines.len().min(i + 3)].join(" ");
+            if has_word_ci(&window, "rpc") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Infers default agent launch args from `<bin> --help`: prefers `acp` when the
+/// binary advertises an `acp` subcommand or `--mode acp`, otherwise uses
+/// `--mode rpc` if `--mode` lists `rpc`, falling back to `acp`.
+fn detect_default_args_from_help(help: &str) -> Vec<String> {
+    if help_has_acp_support(help) {
+        vec!["acp".to_owned()]
+    } else if help_has_rpc_mode(help) {
+        vec!["--mode".to_owned(), "rpc".to_owned()]
+    } else {
+        vec!["acp".to_owned()]
+    }
+}
+
+fn probe_help_output(bin: &Path) -> Option<String> {
+    let mut child = Command::new(bin)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = out_thread.join().unwrap_or_default();
+    let err = err_thread.join().unwrap_or_default();
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if !err.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&err));
+    }
+    Some(text)
+}
+
+fn probe_binary_default_args(bin: &Path) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<SystemTime>), Vec<String>>>> = OnceLock::new();
+    let mtime = std::fs::metadata(bin).and_then(|m| m.modified()).ok();
+    let key = (bin.to_path_buf(), mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
+    }
+    let detected = probe_help_output(bin)
+        .map(|help| detect_default_args_from_help(&help))
+        .unwrap_or_else(|| vec!["acp".to_owned()]);
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, detected.clone());
+    detected
+}
+
+fn detect_default_args_for_program(program: &str) -> Vec<String> {
+    match find_binary(program, None) {
+        Some(bin) => probe_binary_default_args(&bin),
+        None => vec!["acp".to_owned()],
+    }
+}
+
+/// Resolves `/rivet` / `/r` arguments using both `settings.acpCommand` and
+/// per-harness `settings.acpArgs`, falling back to `--help` auto-detection
+/// (`acp` vs `--mode rpc`) when a harness has no explicit override.
+pub fn parse_command_with_settings(args: &[String], settings: &Settings) -> CommandSpec {
+    let default_cmd = default_command_of(settings);
+    let harness_args = default_args_of(settings);
+    parse_command_inner(args, default_cmd.as_deref(), &harness_args, detect_default_args_for_program)
+}
+
+/// Resolves `/rivet` / `/r` arguments into an agent invocation:
 /// - empty → `default_cmd` (or `omp acp` when unset)
-/// - single word `<bin>` → `<bin> acp`
+/// - single word `<bin>` → configured `acpArgs` or auto-detected (`acp` / `--mode rpc`)
+/// - `<bin> --flags...` when default args use `--mode` → `<default_args...> --flags...`
 /// - multiple words `<bin> <args...>` → verbatim
 pub fn parse_command_with_default(args: &[String], default_cmd: Option<&str>) -> CommandSpec {
+    parse_command_inner(args, default_cmd, &BTreeMap::new(), detect_default_args_for_program)
+}
+
+fn parse_command_inner(
+    args: &[String],
+    default_cmd: Option<&str>,
+    harness_args: &BTreeMap<String, String>,
+    probe: impl Fn(&str) -> Vec<String>,
+) -> CommandSpec {
     let fallback_words: Vec<String>;
     let effective: &[String] = if args.is_empty() {
         fallback_words = default_cmd.map(split_shell_words).unwrap_or_default();
@@ -396,9 +621,29 @@ pub fn parse_command_with_default(args: &[String], default_cmd: Option<&str>) ->
     } else {
         args
     };
+    let resolve_default_args = |bin: &str| -> Vec<String> {
+        let key = harness_key(bin);
+        if let Some(configured) = harness_args.get(&key) {
+            let words = split_shell_words(configured);
+            if !words.is_empty() {
+                return words;
+            }
+        }
+        probe(bin)
+    };
     let (program, cmd_args) = match effective {
         [] => ("omp".to_owned(), vec!["acp".to_owned()]),
-        [bin] => (bin.clone(), vec!["acp".to_owned()]),
+        [bin] => (bin.clone(), resolve_default_args(bin)),
+        [bin, rest @ ..] if rest.first().is_some_and(|a| a.starts_with('-')) && !has_mode_flag(rest) => {
+            let defaults = resolve_default_args(bin);
+            if is_rpc_mode_invocation(&defaults) {
+                let mut full = defaults;
+                full.extend_from_slice(rest);
+                (bin.clone(), full)
+            } else {
+                (bin.clone(), rest.to_vec())
+            }
+        }
         [bin, rest @ ..] => (bin.clone(), rest.to_vec()),
     };
     let label = Path::new(&program)
@@ -414,15 +659,9 @@ pub fn parse_command_with_default(args: &[String], default_cmd: Option<&str>) ->
     CommandSpec { program, args: cmd_args, label, display }
 }
 
-/// Resolves `/rivet` / `/r` arguments using the built-in default (`omp acp`).
-#[cfg(test)]
-fn parse_command(args: &[String]) -> CommandSpec {
-    parse_command_with_default(args, None)
-}
-
 /// HTTP MCP server handed to ACP agents via `session/new` when the agent
 /// advertises `agentCapabilities.mcpCapabilities.http`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
     pub url: String,
@@ -446,21 +685,37 @@ impl McpServerConfig {
 }
 
 /// One content block sent inside ACP `session/prompt`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptBlock {
     Text(String),
     Image { mime_type: String, data: String },
 }
 
-/// Live handle to an ACP subprocess. Dropping or calling [`close`] terminates
-/// the child process so closed tabs never leak orphan agents.
+/// Live handle to an ACP or `rho --mode rpc` session, either running directly
+/// as an in-process child (`Local`) or hosted inside `acpd` (`Daemon`) so it
+/// outlives Rivet restarts.
+///
+/// Calling [`close`] always terminates the underlying child process. Dropping a
+/// `Local` handle also terminates its child, whereas dropping a `Daemon` handle
+/// only disconnects from `acpd` so the agent keeps running in the background.
 pub struct AcpClient {
+    inner: ClientInner,
+}
+
+enum ClientInner {
+    Local(Arc<LocalClient>),
+    Daemon(crate::acpd::DaemonHandle),
+}
+
+struct LocalClient {
     writer: Mutex<Option<std_mpsc::Sender<String>>>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, PendingMethod>>>,
     session_id: Arc<Mutex<Option<String>>>,
     supports_images: AtomicBool,
     resolved_harness: String,
+    protocol: Protocol,
+    cancel_requested: AtomicBool,
     child: Arc<Mutex<Option<Child>>>,
     closed: AtomicBool,
 }
@@ -469,12 +724,158 @@ impl AcpClient {
     /// Canonical lowercase binary name of the resolved ACP executable
     /// (e.g. `"agy"` even when launched via a shell alias like `/r a`).
     pub fn resolved_harness(&self) -> &str {
-        &self.resolved_harness
+        match &self.inner {
+            ClientInner::Local(c) => &c.resolved_harness,
+            ClientInner::Daemon(d) => d.resolved_harness(),
+        }
     }
 
-    /// Spawns `program` with `args` in `cwd`, starts background stdio threads,
-    /// and kicks off the ACP `initialize` handshake.
+    /// Daemon session id when hosted inside `acpd`, or `None` for a direct local child.
+    pub fn daemon_session_id(&self) -> Option<&str> {
+        match &self.inner {
+            ClientInner::Local(_) => None,
+            ClientInner::Daemon(d) => Some(d.daemon_id()),
+        }
+    }
+
+    pub fn is_daemon(&self) -> bool {
+        matches!(self.inner, ClientInner::Daemon(_))
+    }
+
+    /// Spawns `program` with `args` in `cwd` directly as a child of the current
+    /// process (used by `acpd` itself and unit tests).
     pub fn spawn(
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        mcp_server: Option<McpServerConfig>,
+        resume_session: Option<String>,
+    ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
+        let (local, rx) = LocalClient::spawn(cwd, program, args, mcp_server, resume_session)?;
+        Ok((Arc::new(Self { inner: ClientInner::Local(local) }), rx))
+    }
+
+    /// Spawns `program` with `args` inside `acpd` so the session survives Rivet restarts.
+    pub fn spawn_daemon(
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        mcp_server: Option<McpServerConfig>,
+        resume_session: Option<String>,
+    ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
+        let (handle, rx) = crate::acpd::DaemonHandle::spawn(cwd, program, args, command, mcp_server, resume_session)?;
+        Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), rx))
+    }
+
+    /// Reattaches to a live session already hosted inside `acpd`.
+    pub fn attach_daemon(
+        daemon_id: &str,
+    ) -> Result<(Arc<Self>, crate::acpd::AttachedSession, UnboundedReceiver<AcpEvent>), String> {
+        let (handle, snapshot, rx) = crate::acpd::DaemonHandle::attach(daemon_id)?;
+        Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), snapshot, rx))
+    }
+
+    /// Sends one or more ACP content blocks along with the user's display text
+    /// (recorded by `acpd` for instant replay on reattach).
+    pub fn send_prompt(
+        &self,
+        display_text: &str,
+        attachments: Option<Value>,
+        blocks: &[PromptBlock],
+    ) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.send_prompt_blocks(blocks),
+            ClientInner::Daemon(d) => d.send_prompt(display_text, attachments, blocks),
+        }
+    }
+
+    /// Sends one or more ACP content blocks (text and optional images) to the active session.
+    pub fn send_prompt_blocks(&self, blocks: &[PromptBlock]) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.send_prompt_blocks(blocks),
+            ClientInner::Daemon(d) => {
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        PromptBlock::Text(t) if !t.is_empty() => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                d.send_prompt(&text, None, blocks)
+            }
+        }
+    }
+
+    /// Enqueues a follow-up prompt in `acpd` so it auto-dispatches even while
+    /// Rivet is closed. No-op for local clients (which manage their queue in UI).
+    pub fn enqueue_prompt(&self, item: &crate::acpd::DaemonQueuedPrompt) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(_) => Ok(()),
+            ClientInner::Daemon(d) => d.enqueue_prompt(item),
+        }
+    }
+
+    /// Removes a previously queued follow-up prompt from `acpd`.
+    pub fn remove_queued_prompt(&self, queued_id: u64) {
+        if let ClientInner::Daemon(d) = &self.inner {
+            d.remove_queued(queued_id);
+        }
+    }
+
+    /// Sends a `session/cancel` notification (or `abort` for `rho --mode rpc`) to interrupt an active turn.
+    pub fn cancel(&self) {
+        match &self.inner {
+            ClientInner::Local(c) => c.cancel(),
+            ClientInner::Daemon(d) => d.cancel(),
+        }
+    }
+
+    /// Switches the active ACP session mode (`session/set_mode`, with automatic
+    /// fallback to `session/set_config_option` if the server only implements config options).
+    pub fn set_mode(&self, mode_id: &str) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.set_mode(mode_id),
+            ClientInner::Daemon(d) => d.set_mode(mode_id),
+        }
+    }
+
+    /// Responds to an inbound `session/request_permission` (or `rho` approval) request from the agent.
+    pub fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
+        match &self.inner {
+            ClientInner::Local(c) => c.respond_permission(request_id, option_id),
+            ClientInner::Daemon(d) => d.respond_permission(request_id, option_id),
+        }
+    }
+
+    /// Responds to an inbound `elicitation/create` request from the agent.
+    pub fn respond_elicitation(&self, request_id: Value, action: &str, content: Option<Value>) {
+        match &self.inner {
+            ClientInner::Local(c) => c.respond_elicitation(request_id, action, content),
+            ClientInner::Daemon(d) => d.respond_elicitation(request_id, action, content),
+        }
+    }
+
+    /// Explicitly terminates the ACP subprocess (called when closing a tab).
+    pub fn close(&self) {
+        match &self.inner {
+            ClientInner::Local(c) => c.close(),
+            ClientInner::Daemon(d) => d.kill(),
+        }
+    }
+}
+
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        if let ClientInner::Local(c) = &self.inner {
+            c.close();
+        }
+    }
+}
+
+impl LocalClient {
+    fn spawn(
         cwd: &str,
         program: &str,
         args: &[String],
@@ -483,6 +884,11 @@ impl AcpClient {
     ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
         let resolved = resolve_invocation(program, args);
         let resolved_harness = harness_key(&resolved.bin.to_string_lossy());
+        let protocol = if is_rpc_mode_invocation(&resolved.args) {
+            Protocol::RhoRpc
+        } else {
+            Protocol::Acp
+        };
         let mut cmd = Command::new(&resolved.bin);
         cmd.args(&resolved.args)
             .current_dir(cwd)
@@ -492,6 +898,21 @@ impl AcpClient {
             .stderr(Stdio::piped());
         for (k, v) in &resolved.env {
             cmd.env(k, v);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Put the child in its own process group so explicit tab close can
+            // terminate it along with any tool subshells it spawned.
+            // SAFETY: `setpgid` is async-signal-safe and touches no memory.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         let mut child = cmd.spawn().map_err(|e| format!("Could not start `{program}`: {e}"))?;
 
@@ -509,6 +930,8 @@ impl AcpClient {
             session_id: Arc::new(Mutex::new(None)),
             supports_images: AtomicBool::new(false),
             resolved_harness,
+            protocol,
+            cancel_requested: AtomicBool::new(false),
             child: Arc::new(Mutex::new(Some(child))),
             closed: AtomicBool::new(false),
         });
@@ -537,14 +960,16 @@ impl AcpClient {
             }
         });
 
-        // Stdout JSON-RPC reader thread.
+        // Stdout JSON-RPC / JSON-lines reader thread.
         let reader_client = client.clone();
         let reader_cwd = cwd.to_owned();
         thread::spawn(move || {
             read_loop(reader_client, reader_cwd, mcp_server, resume_session, stdout, event_tx, stderr_tail);
         });
-        // Kick off ACP handshake immediately.
-        client.send_initialize()?;
+        // Kick off ACP handshake immediately (`rho --mode rpc` sends `session_start` on its own).
+        if protocol == Protocol::Acp {
+            client.send_initialize()?;
+        }
 
         Ok((client, event_rx))
     }
@@ -601,6 +1026,26 @@ impl AcpClient {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| "Session is not ready yet".to_owned())?;
+        if self.protocol == Protocol::RhoRpc {
+            let text = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    PromptBlock::Text(t) if !t.is_empty() => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if text.is_empty() {
+                return Err("Prompt has no sendable content".into());
+            }
+            self.cancel_requested.store(false, Ordering::Relaxed);
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            return self.send_json(&json!({
+                "id": id.to_string(),
+                "type": "prompt",
+                "message": text,
+            }));
+        }
         let allow_images = self.supports_images.load(Ordering::Relaxed);
         let prompt: Vec<Value> = blocks
             .iter()
@@ -617,6 +1062,7 @@ impl AcpClient {
         if prompt.is_empty() {
             return Err("Prompt has no sendable content".into());
         }
+        self.cancel_requested.store(false, Ordering::Relaxed);
         self.send_request(
             PendingMethod::SessionPrompt,
             "session/prompt",
@@ -627,8 +1073,13 @@ impl AcpClient {
         )
     }
 
-    /// Sends a `session/cancel` notification to interrupt an active turn.
+    /// Sends a `session/cancel` notification (or `abort` for `rho --mode rpc`) to interrupt an active turn.
     pub fn cancel(&self) {
+        self.cancel_requested.store(true, Ordering::Relaxed);
+        if self.protocol == Protocol::RhoRpc {
+            let _ = self.send_json(&json!({ "type": "abort" }));
+            return;
+        }
         let Some(session_id) = self.session_id.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return;
         };
@@ -642,6 +1093,9 @@ impl AcpClient {
     /// Switches the active ACP session mode (`session/set_mode`, with automatic
     /// fallback to `session/set_config_option` if the server only implements config options).
     pub fn set_mode(&self, mode_id: &str) -> Result<(), String> {
+        if self.protocol == Protocol::RhoRpc {
+            return Err("Session modes are not supported in rho RPC mode".into());
+        }
         let session_id = self
             .session_id
             .lock()
@@ -676,8 +1130,19 @@ impl AcpClient {
         )
     }
 
-    /// Responds to an inbound `session/request_permission` request from the agent.
+    /// Responds to an inbound `session/request_permission` (or `rho` approval) request from the agent.
     pub fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
+        if self.protocol == Protocol::RhoRpc {
+            if let Some(approval_id) = request_id.as_str() {
+                let decision = option_id.unwrap_or("deny");
+                let _ = self.send_json(&json!({
+                    "type": "tool_response",
+                    "approval_id": approval_id,
+                    "decision": decision,
+                }));
+            }
+            return;
+        }
         let outcome = match option_id {
             Some(id) => json!({ "outcome": "selected", "optionId": id }),
             None => json!({ "outcome": "cancelled" }),
@@ -747,23 +1212,37 @@ impl AcpClient {
         tx.send(line).map_err(|_| "ACP process stdin closed".to_owned())
     }
 
-    /// Closes stdin and kills the child process. Safe to call multiple times.
-    pub fn close(&self) {
+    /// Closes stdin and kills the child process (and its process group). Safe to call multiple times.
+    fn close(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
         // Dropping the sender closes stdin on the writer thread.
         self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            #[cfg(unix)]
+            {
+                let pid = child.id() as libc::pid_t;
+                if pid > 0 {
+                    // SAFETY: child was spawned with `setpgid(0, 0)`, so `pid` is its process group.
+                    unsafe {
+                        libc::killpg(pid, libc::SIGTERM);
+                    }
+                }
+            }
             let _ = child.kill();
+            #[cfg(unix)]
+            {
+                let pid = child.id() as libc::pid_t;
+                if pid > 0 {
+                    // SAFETY: child has not been waited yet, so its pid/pgid cannot have been reused.
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL);
+                    }
+                }
+            }
             let _ = child.wait();
         }
-    }
-}
-
-impl Drop for AcpClient {
-    fn drop(&mut self) {
-        self.close();
     }
 }
 
@@ -772,8 +1251,53 @@ struct ReadState {
     supports_http_mcp: bool,
 }
 
+#[derive(Default)]
+struct RhoReadState {
+    ready_sent: bool,
+    pending_resume_id: Option<String>,
+    fallback_session: Option<(String, Option<String>)>,
+    turn_active: bool,
+    pending_stop_reason: Option<String>,
+    in_flight_tools: HashMap<String, VecDeque<String>>,
+    in_flight_ids: HashSet<String>,
+    synthetic_tool_seq: u64,
+}
+
+impl RhoReadState {
+    fn next_tool_id(&mut self) -> String {
+        self.synthetic_tool_seq += 1;
+        format!("rho-tool-{}", self.synthetic_tool_seq)
+    }
+
+    fn record_tool_start(&mut self, tool: &str, call_id: String) {
+        self.in_flight_ids.insert(call_id.clone());
+        self.in_flight_tools.entry(tool.to_owned()).or_default().push_back(call_id);
+    }
+
+    fn take_tool_id(&mut self, raw_call_id: &str, tool: &str) -> Option<String> {
+        if !raw_call_id.is_empty() && self.in_flight_ids.remove(raw_call_id) {
+            if let Some(q) = self.in_flight_tools.get_mut(tool) {
+                if let Some(pos) = q.iter().position(|id| id == raw_call_id) {
+                    q.remove(pos);
+                }
+            } else {
+                for q in self.in_flight_tools.values_mut() {
+                    if let Some(pos) = q.iter().position(|id| id == raw_call_id) {
+                        q.remove(pos);
+                        break;
+                    }
+                }
+            }
+            return Some(raw_call_id.to_owned());
+        }
+        let id = self.in_flight_tools.get_mut(tool).and_then(VecDeque::pop_front)?;
+        self.in_flight_ids.remove(&id);
+        Some(id)
+    }
+}
+
 fn read_loop(
-    client: Arc<AcpClient>,
+    client: Arc<LocalClient>,
     cwd: String,
     mcp_server: Option<McpServerConfig>,
     mut resume_session: Option<String>,
@@ -782,6 +1306,7 @@ fn read_loop(
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 ) {
     let mut state = ReadState { agent_name: None, supports_http_mcp: false };
+    let mut rho_state = RhoReadState::default();
     let reader = BufReader::new(stdout);
     for line in reader.lines() {
         let Ok(line) = line else {
@@ -794,14 +1319,21 @@ fn read_loop(
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        handle_message(&client, &cwd, mcp_server.as_ref(), &mut resume_session, &msg, &mut state, &tx);
+        match client.protocol {
+            Protocol::Acp => {
+                handle_message(&client, &cwd, mcp_server.as_ref(), &mut resume_session, &msg, &mut state, &tx);
+            }
+            Protocol::RhoRpc => {
+                handle_rho_rpc_message(&client, &mut resume_session, &msg, &mut rho_state, &tx);
+            }
+        }
     }
     let code = client
         .child
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|c| c.wait().ok())
+        .take()
+        .and_then(|mut c| c.wait().ok())
         .and_then(|s| s.code());
     // Give stderr reader a brief moment to flush remaining lines on fast exit.
     thread::sleep(std::time::Duration::from_millis(20));
@@ -815,8 +1347,320 @@ fn read_loop(
     let _ = tx.send(AcpEvent::Exited { code, stderr });
 }
 
+fn extract_rho_usage(value: &Value) -> Option<ContextUsage> {
+    let obj = value.as_object()?;
+    let size = json_u64(obj, &["context_window", "contextWindow", "size"]).filter(|&s| s > 0);
+    if let (Some(size), Some(pct)) = (
+        size,
+        obj.get("context_percent").or_else(|| obj.get("contextPercent")).and_then(Value::as_f64),
+    ) {
+        if pct.is_finite() && pct >= 0.0 {
+            let used = ((pct / 100.0) * size as f64).round() as u64;
+            return Some(ContextUsage { used, size: Some(size) });
+        }
+    }
+    extract_context_usage_from_obj(obj)
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn handle_rho_rpc_message(
+    client: &LocalClient,
+    resume_session: &mut Option<String>,
+    msg: &Value,
+    state: &mut RhoReadState,
+    tx: &UnboundedSender<AcpEvent>,
+) {
+    let Some(kind) = msg.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "session_start" => {
+            let session_id = msg.get("session_id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+            let model = msg
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if !state.ready_sent {
+                let effective_sid = if session_id.is_empty() { "rho".to_owned() } else { session_id };
+                *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(effective_sid.clone());
+                if let Some(target_sid) = resume_session.take().filter(|s| !s.is_empty() && s != &effective_sid) {
+                    let req_id = format!("resume-{}", client.next_id.fetch_add(1, Ordering::Relaxed));
+                    if client
+                        .send_json(&json!({
+                            "id": req_id,
+                            "type": "resume_session",
+                            "session_id": target_sid,
+                        }))
+                        .is_ok()
+                    {
+                        state.fallback_session = Some((effective_sid, model));
+                        state.pending_resume_id = Some(req_id);
+                        return;
+                    }
+                }
+                state.ready_sent = true;
+                let _ = tx.send(AcpEvent::Ready {
+                    session_id: effective_sid,
+                    agent_name: None,
+                    model,
+                    modes: None,
+                });
+            } else if let Some(m) = model {
+                let _ = tx.send(AcpEvent::Model(m));
+            }
+        }
+        "response" => {
+            let command = msg.get("command").and_then(Value::as_str).unwrap_or("");
+            let success = msg.get("success").and_then(Value::as_bool).unwrap_or(false);
+            let req_id = msg.get("id").and_then(Value::as_str);
+            if command == "resume_session" && state.pending_resume_id.is_some() && state.pending_resume_id.as_deref() == req_id {
+                state.pending_resume_id = None;
+                state.ready_sent = true;
+                let (fallback_sid, fallback_model) = state.fallback_session.take().unwrap_or_else(|| ("rho".into(), None));
+                if success {
+                    let data = msg.get("data");
+                    if let Some(messages) = data.and_then(|d| d.get("messages")).and_then(Value::as_array) {
+                        for entry in messages {
+                            let role = entry.get("role").and_then(Value::as_str).unwrap_or("");
+                            match role {
+                                "user" => {
+                                    if let Some(c) = entry.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                        let _ = tx.send(AcpEvent::UserChunk(c.to_owned()));
+                                    }
+                                }
+                                "assistant" => {
+                                    if let Some(c) = entry.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                        let _ = tx.send(AcpEvent::TextChunk(c.to_owned()));
+                                    }
+                                }
+                                "tool" => {
+                                    let tool = entry.get("tool").and_then(Value::as_str).unwrap_or("tool").to_owned();
+                                    let output = entry.get("output").and_then(Value::as_str).unwrap_or("").to_owned();
+                                    let is_error = entry.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                    let raw_input = entry.get("arguments").filter(|v| !v.is_null()).cloned();
+                                    let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
+                                        id: state.next_tool_id(),
+                                        title: tool.clone(),
+                                        name: Some(tool),
+                                        kind: None,
+                                        status: if is_error { ToolStatus::Failed } else { ToolStatus::Completed },
+                                        output,
+                                        raw_input,
+                                    }));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let sid = data
+                        .and_then(|d| d.get("session_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or(fallback_sid);
+                    let model = data
+                        .and_then(|d| d.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or(fallback_model);
+                    *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
+                    if let Some(usage) = data.and_then(extract_rho_usage) {
+                        let _ = tx.send(AcpEvent::Usage(usage));
+                    }
+                    let _ = tx.send(AcpEvent::Ready {
+                        session_id: sid,
+                        agent_name: None,
+                        model,
+                        modes: None,
+                    });
+                } else {
+                    let _ = tx.send(AcpEvent::Ready {
+                        session_id: fallback_sid,
+                        agent_name: None,
+                        model: fallback_model,
+                        modes: None,
+                    });
+                }
+                return;
+            }
+            if !success {
+                let message = msg
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Rho RPC request failed")
+                    .to_owned();
+                if command == "prompt" {
+                    state.turn_active = false;
+                    state.pending_stop_reason = None;
+                    let _ = tx.send(AcpEvent::TurnDone { stop_reason: None, error: Some(message) });
+                } else {
+                    let _ = tx.send(AcpEvent::Error(message));
+                }
+            }
+        }
+        "text_chunk" => {
+            if let Some(content) = msg.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let _ = tx.send(AcpEvent::TextChunk(content.to_owned()));
+            }
+        }
+        "reasoning_chunk" => {
+            if let Some(content) = msg.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let _ = tx.send(AcpEvent::ThoughtChunk(content.to_owned()));
+            }
+        }
+        "tool_call_start" => {
+            let tool = msg.get("tool").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("tool").to_owned();
+            let call_id = msg
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| state.next_tool_id());
+            let raw_input = msg.get("arguments").filter(|v| !v.is_null()).cloned();
+            state.record_tool_start(&tool, call_id.clone());
+            let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
+                id: call_id,
+                title: tool.clone(),
+                name: Some(tool),
+                kind: None,
+                status: ToolStatus::InProgress,
+                output: String::new(),
+                raw_input,
+            }));
+        }
+        "tool_call_result" => {
+            let raw_call_id = msg.get("call_id").and_then(Value::as_str).unwrap_or("");
+            let tool = msg.get("tool").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("tool").to_owned();
+            let output = msg.get("output").and_then(Value::as_str).unwrap_or("").to_owned();
+            let is_error = msg.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let status = if is_error { ToolStatus::Failed } else { ToolStatus::Completed };
+            if let Some(id) = state.take_tool_id(raw_call_id, &tool) {
+                let _ = tx.send(AcpEvent::ToolCallUpdate(ToolCallPatch {
+                    id,
+                    title: None,
+                    name: Some(tool),
+                    kind: None,
+                    status: Some(status),
+                    output: Some(output),
+                    raw_input: None,
+                }));
+            } else {
+                let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
+                    id: state.next_tool_id(),
+                    title: tool.clone(),
+                    name: Some(tool),
+                    kind: None,
+                    status,
+                    output,
+                    raw_input: None,
+                }));
+            }
+        }
+        "tool_approval_request" | "approval_required" => {
+            let Some(approval_id) = msg.get("approval_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                return;
+            };
+            let title = msg
+                .get("tool")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Permission requested")
+                .to_owned();
+            let arguments = msg.get("arguments").filter(|v| !v.is_null()).cloned();
+            let detail = msg
+                .get("description")
+                .and_then(Value::as_str)
+                .or_else(|| arguments.as_ref().and_then(|a| a.get("body")).and_then(Value::as_str))
+                .map(strip_ansi)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let options = vec![
+                PermissionOption { option_id: "allow".into(), name: "Allow once".into(), kind: "allow_once".into() },
+                PermissionOption { option_id: "always".into(), name: "Always allow".into(), kind: "allow_always".into() },
+                PermissionOption { option_id: "deny".into(), name: "Deny".into(), kind: "reject_once".into() },
+            ];
+            let _ = tx.send(AcpEvent::PermissionRequest(PermissionRequest {
+                request_id: Value::String(approval_id.to_owned()),
+                tool_call_id: None,
+                title,
+                name: None,
+                kind: None,
+                locations: Vec::new(),
+                diffs: Vec::new(),
+                raw_input: None,
+                detail,
+                options,
+            }));
+        }
+        "turn_start" => {
+            state.turn_active = true;
+            state.pending_stop_reason = None;
+        }
+        "turn_end" => {
+            state.pending_stop_reason = msg.get("stop_reason").and_then(Value::as_str).map(str::to_owned);
+        }
+        "status_changed" => match msg.get("status").and_then(Value::as_str).unwrap_or("") {
+            "busy" => {
+                state.turn_active = true;
+            }
+            "idle" if state.turn_active => {
+                state.turn_active = false;
+                state.in_flight_tools.clear();
+                state.in_flight_ids.clear();
+                let cancelled = client.cancel_requested.swap(false, Ordering::Relaxed);
+                let stop_reason = if cancelled {
+                    Some("cancelled".into())
+                } else {
+                    state.pending_stop_reason.take().or_else(|| Some("end_turn".into()))
+                };
+                let _ = tx.send(AcpEvent::TurnDone { stop_reason, error: None });
+            }
+            _ => {}
+        },
+        "usage_update" => {
+            if let Some(usage) = extract_rho_usage(msg) {
+                let _ = tx.send(AcpEvent::Usage(usage));
+            }
+        }
+        "error" => {
+            let message = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Rho RPC error")
+                .to_owned();
+            let _ = tx.send(AcpEvent::Error(message));
+        }
+        _ => {}
+    }
+}
+
 fn handle_message(
-    client: &AcpClient,
+    client: &LocalClient,
     cwd: &str,
     mcp_server: Option<&McpServerConfig>,
     resume_session: &mut Option<String>,
@@ -873,7 +1717,9 @@ fn handle_message(
         let message = err.get("message").and_then(Value::as_str).unwrap_or("ACP request failed").to_owned();
         match kind {
             PendingMethod::SessionPrompt => {
-                let _ = tx.send(AcpEvent::TurnDone { stop_reason: None, error: Some(message) });
+                let cancelled = client.cancel_requested.swap(false, Ordering::Relaxed);
+                let stop_reason = cancelled.then(|| "cancelled".to_owned());
+                let _ = tx.send(AcpEvent::TurnDone { stop_reason, error: Some(message) });
             }
             PendingMethod::SessionLoad(_) => {
                 // Stored session may no longer exist on disk; fall back to a fresh session.
@@ -968,7 +1814,12 @@ fn handle_message(
             if let Some(usage) = extract_context_usage(result) {
                 let _ = tx.send(AcpEvent::Usage(usage));
             }
-            let stop_reason = result.get("stopReason").and_then(Value::as_str).map(str::to_owned);
+            let cancelled = client.cancel_requested.swap(false, Ordering::Relaxed);
+            let stop_reason = if cancelled {
+                Some("cancelled".to_owned())
+            } else {
+                result.get("stopReason").and_then(Value::as_str).map(str::to_owned)
+            };
             let _ = tx.send(AcpEvent::TurnDone { stop_reason, error: None });
         }
         PendingMethod::SessionSetMode(mode_id) => {
@@ -1527,7 +2378,15 @@ fn resolve_invocation(program: &str, args: &[String]) -> ResolvedInvocation {
     if let Some(alias) = lookup.alias {
         if let Some((env, expanded_prog, expanded_args)) = parse_alias_expansion(&alias) {
             let bin = find_binary(&expanded_prog, lookup.env_path.as_deref()).unwrap_or_else(|| PathBuf::from(&expanded_prog));
-            let merged = merge_alias_args(&expanded_args, args);
+            let default_args = if args.first().map(String::as_str) == Some("acp")
+                && !expanded_args.iter().any(|a| a == "acp")
+                && !has_mode_flag(&expanded_args)
+            {
+                probe_binary_default_args(&bin)
+            } else {
+                vec!["acp".to_owned()]
+            };
+            let merged = merge_alias_args_with_default(&default_args, &expanded_args, args);
             return ResolvedInvocation { bin, args: merged, env, shell_path: lookup.env_path };
         }
     }
@@ -1576,6 +2435,24 @@ fn merge_alias_args(expanded: &[String], original: &[String]) -> Vec<String> {
     let mut out = expanded.to_vec();
     out.extend_from_slice(original);
     out
+}
+
+/// Like [`merge_alias_args`], but translates the synthesized `acp` arg into
+/// `default_args` (e.g. `["--mode", "rpc"]`) when the resolved binary defaults
+/// to RPC mode and the alias does not already select a mode or `acp`.
+fn merge_alias_args_with_default(default_args: &[String], expanded: &[String], original: &[String]) -> Vec<String> {
+    if is_rpc_mode_invocation(default_args) && original.first().map(String::as_str) == Some("acp") {
+        if expanded.iter().any(|a| a == "acp") || has_mode_flag(expanded) {
+            let mut out = expanded.to_vec();
+            out.extend_from_slice(&original[1..]);
+            return out;
+        }
+        let mut out = default_args.to_vec();
+        out.extend_from_slice(expanded);
+        out.extend_from_slice(&original[1..]);
+        return out;
+    }
+    merge_alias_args(expanded, original)
 }
 
 #[derive(Debug, Default)]
@@ -1695,29 +2572,112 @@ mod tests {
 
     #[test]
     fn parses_rivet_command_variants() {
-        let def = parse_command(&[]);
+        let acp_only = |_: &str| vec!["acp".to_owned()];
+        let def = parse_command_inner(&[], None, &BTreeMap::new(), acp_only);
         assert_eq!(def.program, "omp");
         assert_eq!(def.args, vec!["acp"]);
         assert_eq!(def.label, "omp");
         assert_eq!(def.display, "omp acp");
 
-        let omp = parse_command(&["omp".into()]);
+        let omp = parse_command_inner(&["omp".into()], None, &BTreeMap::new(), acp_only);
         assert_eq!(omp.program, "omp");
         assert_eq!(omp.args, vec!["acp"]);
         assert_eq!(omp.label, "omp");
         assert_eq!(omp.display, "omp acp");
 
-        let single = parse_command(&["rho".into()]);
-        assert_eq!(single.program, "rho");
-        assert_eq!(single.args, vec!["acp"]);
-        assert_eq!(single.label, "rho");
-        assert_eq!(single.display, "rho acp");
+        let goose = parse_command_inner(&["goose".into()], None, &BTreeMap::new(), acp_only);
+        assert_eq!(goose.program, "goose");
+        assert_eq!(goose.args, vec!["acp"]);
+        assert_eq!(goose.label, "goose");
+        assert_eq!(goose.display, "goose acp");
 
-        let explicit = parse_command(&["/usr/local/bin/rho".into(), "acp".into(), "--t3code".into()]);
+        let rpc_probe = |bin: &str| {
+            if harness_key(bin) == "custom-rpc" {
+                vec!["--mode".to_owned(), "rpc".to_owned()]
+            } else {
+                vec!["acp".to_owned()]
+            }
+        };
+        let single = parse_command_inner(&["custom-rpc".into()], None, &BTreeMap::new(), rpc_probe);
+        assert_eq!(single.program, "custom-rpc");
+        assert_eq!(single.args, vec!["--mode", "rpc"]);
+        assert_eq!(single.label, "custom-rpc");
+        assert_eq!(single.display, "custom-rpc --mode rpc");
+
+        let rpc_flags = parse_command_inner(&["custom-rpc".into(), "--no-permission".into()], None, &BTreeMap::new(), rpc_probe);
+        assert_eq!(rpc_flags.program, "custom-rpc");
+        assert_eq!(rpc_flags.args, vec!["--mode", "rpc", "--no-permission"]);
+        assert_eq!(rpc_flags.display, "custom-rpc --mode rpc --no-permission");
+
+        let explicit = parse_command_inner(&["/usr/local/bin/rho".into(), "acp".into(), "--t3code".into()], None, &BTreeMap::new(), rpc_probe);
         assert_eq!(explicit.program, "/usr/local/bin/rho");
         assert_eq!(explicit.args, vec!["acp", "--t3code"]);
         assert_eq!(explicit.label, "rho");
         assert_eq!(explicit.display, "rho acp --t3code");
+    }
+
+    #[test]
+    fn detects_default_args_from_help_and_settings_acp_args() {
+        // omp-style help lists both rpc and acp under --mode → prefers acp.
+        let omp_help = "FLAGS\n  --mode=<value>   Output mode: text (default), json, rpc, acp, or rpc-ui\n";
+        assert_eq!(detect_default_args_from_help(omp_help), vec!["acp"]);
+
+        // rho-style multi-line clap help lists --mode with interactive/rpc/json and no acp → --mode rpc.
+        let rho_help = "Options:\n      --mode <MODE>\n          Execution mode: interactive, rpc, or json [default: interactive]\n";
+        assert_eq!(detect_default_args_from_help(rho_help), vec!["--mode", "rpc"]);
+
+        // Subcommand-based ACP CLI → acp.
+        let goose_help = "Commands:\n  acp    Start ACP server\n";
+        assert_eq!(detect_default_args_from_help(goose_help), vec!["acp"]);
+
+        // Unknown / empty help → fallback acp.
+        assert_eq!(detect_default_args_from_help(""), vec!["acp"]);
+
+        // settings.acpArgs overrides auto-detection for any harness name.
+        let mut settings: Settings = serde_json::from_value(json!({})).unwrap();
+        settings.extra.insert(
+            ACP_ARGS_KEY.into(),
+            json!({
+                "AGY": "acp --sandbox",
+                "/usr/local/bin/mycli": " --mode rpc --no-permission ",
+                "blank": "   ",
+            }),
+        );
+        let parsed = default_args_of(&settings);
+        assert_eq!(parsed.get("agy").map(String::as_str), Some("acp --sandbox"));
+        assert_eq!(parsed.get("mycli").map(String::as_str), Some("--mode rpc --no-permission"));
+        assert!(!parsed.contains_key("blank"));
+
+        let spec = parse_command_with_settings(&["agy".into()], &settings);
+        assert_eq!(spec.args, vec!["acp", "--sandbox"]);
+        assert_eq!(spec.display, "agy acp --sandbox");
+
+        let rpc_spec = parse_command_with_settings(&["mycli".into()], &settings);
+        assert_eq!(rpc_spec.args, vec!["--mode", "rpc", "--no-permission"]);
+
+        let rpc_extra = parse_command_with_settings(&["mycli".into(), "--smol".into()], &settings);
+        assert_eq!(rpc_extra.args, vec!["--mode", "rpc", "--no-permission", "--smol"]);
+
+        // End-to-end --help probe on a real executable script (not named rho).
+        let dir = std::env::temp_dir().join(format!("rivet-help-probe-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("custom-agent");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'Options:'\necho '  --mode <MODE>'\necho '      Execution mode: interactive, rpc, or json'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        let empty: Settings = serde_json::from_value(json!({})).unwrap();
+        let probed = parse_command_with_settings(&[script.to_str().unwrap().into()], &empty);
+        assert_eq!(probed.args, vec!["--mode", "rpc"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2369,6 +3329,271 @@ done
         assert_eq!(next(&mut rx), AcpEvent::TextChunk("Using top bar.".into()));
         assert!(matches!(next(&mut rx), AcpEvent::TurnDone { stop_reason: Some(r), error: None } if r == "end_turn"));
 
+        client.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_rpc_alias_args_with_detected_default() {
+        let rpc_default = vec!["--mode".to_owned(), "rpc".to_owned()];
+        assert_eq!(
+            merge_alias_args_with_default(&rpc_default, &["--smol".into()], &["acp".into()]),
+            vec!["--mode", "rpc", "--smol"]
+        );
+        assert_eq!(
+            merge_alias_args_with_default(&rpc_default, &["--mode".into(), "rpc".into(), "--smol".into()], &["acp".into()]),
+            vec!["--mode", "rpc", "--smol"]
+        );
+        assert_eq!(
+            merge_alias_args_with_default(&rpc_default, &["acp".into(), "--sandbox".into()], &["acp".into()]),
+            vec!["acp", "--sandbox"]
+        );
+    }
+
+    #[test]
+    fn roundtrips_rho_rpc_session_prompt_tools_permission_and_resume_over_stdio() {
+        let dir = std::env::temp_dir().join(format!("rivet-rho-rpc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("mock-rpc-agent");
+        let body = r#"#!/bin/sh
+# Must be invoked with --mode rpc
+if [ "$1" != "--mode" ] || [ "$2" != "rpc" ]; then
+  echo "expected --mode rpc, got: $*" >&2
+  exit 2
+fi
+printf '%s\n' '{"type":"session_start","session_id":"rho_s1","model":"claude-sonnet-4","provider":"anthropic"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"resume_session"'*'"session_id":"rho_saved"'*)
+      printf '%s\n' '{"id":"resume-1","type":"response","command":"resume_session","success":true,"data":{"session_id":"rho_saved","model":"claude-opus-4","context_percent":12.5,"context_window":200000,"messages":[{"role":"user","content":"old q"},{"role":"assistant","content":"old a"}]}}'
+      ;;
+    *'"type":"prompt"'*'"message":"list files"'*)
+      printf '%s\n' '{"id":"1","type":"response","command":"prompt","success":true}'
+      printf '%s\n' '{"type":"status_changed","status":"busy"}'
+      printf '%s\n' '{"type":"reasoning_chunk","content":"checking files"}'
+      printf '%s\n' '{"type":"tool_call_start","call_id":"uuid-123","tool":"bash","arguments":{"command":"ls"}}'
+      printf '%s\n' '{"type":"tool_approval_request","approval_id":"appr-1","tool":"bash","arguments":{"body":"Tool: bash\n\n\u001b[2mls\u001b[0m"},"description":"Tool: bash\n\n\u001b[2mls\u001b[0m"}'
+      ;;
+    *'"type":"tool_response"'*'"approval_id":"appr-1"'*'"decision":"allow"'*)
+      printf '%s\n' '{"type":"response","command":"tool_response","success":true}'
+      printf '%s\n' '{"type":"tool_call_result","call_id":"bash","tool":"bash","output":"Cargo.toml","is_error":false,"duration_ms":12}'
+      printf '%s\n' '{"type":"text_chunk","content":"Found Cargo.toml."}'
+      printf '%s\n' '{"type":"status_changed","status":"idle"}'
+      printf '%s\n' '{"type":"usage_update","context_percent":25.0,"context_window":200000}'
+      ;;
+    *'"type":"prompt"'*'"message":"slow task"'*)
+      printf '%s\n' '{"id":"2","type":"response","command":"prompt","success":true}'
+      printf '%s\n' '{"type":"status_changed","status":"busy"}'
+      printf '%s\n' '{"type":"text_chunk","content":"working..."}'
+      ;;
+    *'"type":"abort"'*)
+      printf '%s\n' '{"type":"status_changed","status":"idle"}'
+      printf '%s\n' '{"type":"response","command":"abort","success":true}'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+            let start = std::time::Instant::now();
+            loop {
+                if let Ok(ev) = rx.try_recv() {
+                    return ev;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(3), "timed out waiting for rho RPC event");
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // 1. Fresh session: Ready -> prompt -> thought -> tool start -> approval -> tool result (matched by tool name) -> text -> TurnDone -> Usage -> cancel.
+        let (client, mut rx) = AcpClient::spawn(
+            dir.to_str().unwrap(),
+            script.to_str().unwrap(),
+            &["--mode".into(), "rpc".into()],
+            None,
+            None,
+        )
+        .expect("spawn mock rho RPC");
+
+        assert_eq!(
+            next(&mut rx),
+            AcpEvent::Ready {
+                session_id: "rho_s1".into(),
+                agent_name: None,
+                model: Some("claude-sonnet-4".into()),
+                modes: None,
+            }
+        );
+
+        client
+            .send_prompt_blocks(&[PromptBlock::Text("list files".into())])
+            .expect("send rho prompt");
+
+        assert_eq!(next(&mut rx), AcpEvent::ThoughtChunk("checking files".into()));
+        let AcpEvent::ToolCall(tc) = next(&mut rx) else {
+            panic!("expected tool call start");
+        };
+        assert_eq!(tc.id, "uuid-123");
+        assert_eq!(tc.name.as_deref(), Some("bash"));
+        assert_eq!(tc.status, ToolStatus::InProgress);
+
+        let AcpEvent::PermissionRequest(perm) = next(&mut rx) else {
+            panic!("expected permission request");
+        };
+        assert_eq!(perm.request_id, json!("appr-1"));
+        assert_eq!(perm.detail.as_deref(), Some("Tool: bash\n\nls"));
+        client.respond_permission(perm.request_id, Some("allow"));
+
+        let AcpEvent::ToolCallUpdate(patch) = next(&mut rx) else {
+            panic!("expected tool call update matched to uuid-123");
+        };
+        assert_eq!(patch.id, "uuid-123");
+        assert_eq!(patch.status, Some(ToolStatus::Completed));
+        assert_eq!(patch.output.as_deref(), Some("Cargo.toml"));
+
+        assert_eq!(next(&mut rx), AcpEvent::TextChunk("Found Cargo.toml.".into()));
+        assert_eq!(
+            next(&mut rx),
+            AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None }
+        );
+        assert_eq!(
+            next(&mut rx),
+            AcpEvent::Usage(ContextUsage { used: 50_000, size: Some(200_000) })
+        );
+
+        // Cancel flow.
+        client
+            .send_prompt_blocks(&[PromptBlock::Text("slow task".into())])
+            .expect("send second prompt");
+        assert_eq!(next(&mut rx), AcpEvent::TextChunk("working...".into()));
+        client.cancel();
+        assert_eq!(
+            next(&mut rx),
+            AcpEvent::TurnDone { stop_reason: Some("cancelled".into()), error: None }
+        );
+        client.close();
+
+        // 2. Resume session replays messages and usage before emitting Ready.
+        let (client2, mut rx2) = AcpClient::spawn(
+            dir.to_str().unwrap(),
+            script.to_str().unwrap(),
+            &["--mode".into(), "rpc".into()],
+            None,
+            Some("rho_saved".into()),
+        )
+        .expect("spawn resumed mock rho RPC");
+
+        assert_eq!(next(&mut rx2), AcpEvent::UserChunk("old q".into()));
+        assert_eq!(next(&mut rx2), AcpEvent::TextChunk("old a".into()));
+        assert_eq!(
+            next(&mut rx2),
+            AcpEvent::Usage(ContextUsage { used: 25_000, size: Some(200_000) })
+        );
+        assert_eq!(
+            next(&mut rx2),
+            AcpEvent::Ready {
+                session_id: "rho_saved".into(),
+                agent_name: None,
+                model: Some("claude-opus-4".into()),
+                modes: None,
+            }
+        );
+        client2.close();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_cancelled_and_error_tool_statuses_and_marks_acp_cancel_stop_reason() {
+        assert_eq!(ToolStatus::from_str("cancelled"), ToolStatus::Cancelled);
+        assert_eq!(ToolStatus::from_str("canceled"), ToolStatus::Cancelled);
+        assert_eq!(ToolStatus::from_str("aborted"), ToolStatus::Cancelled);
+        assert_eq!(ToolStatus::from_str("stopped"), ToolStatus::Cancelled);
+        assert_eq!(ToolStatus::from_str("error"), ToolStatus::Failed);
+        assert_eq!(ToolStatus::Cancelled.label(), "cancelled");
+
+        assert_eq!(
+            parse_session_update(Some(&json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_abort",
+                    "status": "cancelled"
+                }
+            }))),
+            Some(AcpEvent::ToolCallUpdate(ToolCallPatch {
+                id: "tc_abort".into(),
+                title: None,
+                name: None,
+                kind: None,
+                status: Some(ToolStatus::Cancelled),
+                output: None,
+                raw_input: None,
+            }))
+        );
+
+        let dir = std::env::temp_dir().join(format!("rivet-acp-cancel-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("mock-acp-cancel.sh");
+        let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp"}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_cancel"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_cancel","update":{"sessionUpdate":"tool_call","toolCallId":"tc_slow","title":"sleep 60","kind":"execute","status":"in_progress"}}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).expect("write mock cancel script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let (client, mut rx) = AcpClient::spawn(dir.to_str().unwrap(), script.to_str().unwrap(), &[], None, None)
+            .expect("spawn mock acp cancel");
+
+        let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(ev) = rx.try_recv() {
+                    return ev;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for AcpEvent");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        assert!(matches!(next(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_cancel"));
+        client
+            .send_prompt_blocks(&[PromptBlock::Text("run slow".into())])
+            .expect("send prompt");
+        assert!(matches!(next(&mut rx), AcpEvent::ToolCall(tc) if tc.id == "tc_slow" && tc.status == ToolStatus::InProgress));
+        client.cancel();
+        assert_eq!(
+            next(&mut rx),
+            AcpEvent::TurnDone { stop_reason: Some("cancelled".into()), error: None }
+        );
         client.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -65,6 +65,7 @@ pub fn settings_view(shell: Shell) -> AnyElement {
                         acp::set_default_command(shell, command)
                     }),
                 ))
+                .child(acp_args_editor(shell))
                 .child(acp_modes_editor(shell))
                 .child(view().h(px(24.0)))
                 .child(category("Keybindings"))
@@ -218,17 +219,55 @@ fn text_field(value: String, placeholder: String, save: impl Fn(&str) + 'static)
         .bg(move || color(theme::current().vars.bg_widget))
 }
 
+/// Per-harness launch arguments editor (`settings.acpArgs`).
+fn acp_args_editor(shell: Shell) -> impl IntoElement {
+    harness_map_editor(
+        shell,
+        "ACP launch args",
+        "Arguments passed when opening a harness with /r <name> (e.g. rho → --mode rpc). Unset harnesses auto-detect acp vs --mode rpc",
+        "harness (e.g. rho)",
+        "args (e.g. --mode rpc)",
+        "args",
+        acp::default_args_of,
+        acp::set_default_args,
+    )
+}
+
 /// Per-harness default ACP modes editor (`settings.acpModes`).
 fn acp_modes_editor(shell: Shell) -> impl IntoElement {
+    harness_map_editor(
+        shell,
+        "ACP default modes",
+        "Mode applied automatically when each ACP harness opens (e.g. agy → auto). Also configurable from the mode picker in any ACP tab",
+        "harness (e.g. agy)",
+        "mode (e.g. auto)",
+        "mode",
+        acp::default_modes_of,
+        acp::set_default_mode,
+    )
+}
+
+/// Shared key→value editor for per-harness Settings maps (`acpArgs`, `acpModes`).
+#[allow(clippy::too_many_arguments)]
+fn harness_map_editor(
+    shell: Shell,
+    title: &'static str,
+    description: &'static str,
+    harness_placeholder: &'static str,
+    value_placeholder: &'static str,
+    field_placeholder: &'static str,
+    read: fn(&crate::settings::Settings) -> std::collections::BTreeMap<String, String>,
+    write: fn(Shell, &str, Option<&str>),
+) -> impl IntoElement {
     let new_harness = signal(String::new());
-    let new_mode = signal(String::new());
+    let new_value = signal(String::new());
     let add_entry = std::rc::Rc::new(move || {
         let h = new_harness.get_untracked();
-        let m = new_mode.get_untracked();
-        if !h.trim().is_empty() && !m.trim().is_empty() {
-            acp::set_default_mode(shell, &h, Some(&m));
+        let v = new_value.get_untracked();
+        if !h.trim().is_empty() && !v.trim().is_empty() {
+            write(shell, &h, Some(&v));
             new_harness.set(String::new());
-            new_mode.set(String::new());
+            new_value.set(String::new());
         }
     });
     let add_on_submit = add_entry.clone();
@@ -240,21 +279,21 @@ fn acp_modes_editor(shell: Shell) -> impl IntoElement {
         .gap_2()
         .child(
             view()
-                .child(text("ACP default modes").text_xs().font_weight(FontWeight::MEDIUM).text_color(move || color(theme::current().vars.fg)))
+                .child(text(title).text_xs().font_weight(FontWeight::MEDIUM).text_color(move || color(theme::current().vars.fg)))
                 .child(
-                    text("Mode applied automatically when each ACP harness opens (e.g. agy → auto). Also configurable from the mode picker in any ACP tab")
+                    text(description)
                         .text_xs()
                         .mt(px(2.0))
                         .text_color(move || color(theme::current().vars.fg_muted).opacity(0.7)),
                 ),
         )
         .child(dynamic(move || {
-            let entries = shell.settings.with(acp::default_modes_of);
+            let entries = shell.settings.with(read);
             if entries.is_empty() {
                 return None;
             }
             let mut list = view().gap_1();
-            for (harness, mode) in entries {
+            for (harness, value) in entries {
                 let h_save = harness.clone();
                 let h_del = harness.clone();
                 list = list.child(
@@ -270,11 +309,11 @@ fn acp_modes_editor(shell: Shell) -> impl IntoElement {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || color(theme::current().vars.fg)),
                         )
-                        .child(text_field(mode, "mode".into(), move |next| {
-                            acp::set_default_mode(shell, &h_save, Some(next));
+                        .child(text_field(value, field_placeholder.into(), move |next| {
+                            write(shell, &h_save, Some(next));
                         }))
                         .child(button("×", move || {
-                            acp::set_default_mode(shell, &h_del, None);
+                            write(shell, &h_del, None);
                         })),
                 );
             }
@@ -296,7 +335,7 @@ fn acp_modes_editor(shell: Shell) -> impl IntoElement {
                         })
                         .auto_correct(false)
                         .auto_capitalize(AutoCapitalize::None)
-                        .placeholder("harness (e.g. agy)")
+                        .placeholder(harness_placeholder)
                         .placeholder_color(move || color(theme::current().vars.fg_muted))
                         .text_color(move || color(theme::current().vars.fg))
                         .text_size(px(12.0))
@@ -311,13 +350,13 @@ fn acp_modes_editor(shell: Shell) -> impl IntoElement {
                 )
                 .child(
                     input()
-                        .value(move || new_mode.get())
-                        .on_change(move |t: &str| new_mode.set(t.to_owned()))
+                        .value(move || new_value.get())
+                        .on_change(move |t: &str| new_value.set(t.to_owned()))
                         .submit_behavior(SubmitBehavior::Submit)
                         .on_submit(move |_: &str| add_on_submit())
                         .auto_correct(false)
                         .auto_capitalize(AutoCapitalize::None)
-                        .placeholder("mode (e.g. auto)")
+                        .placeholder(value_placeholder)
                         .placeholder_color(move || color(theme::current().vars.fg_muted))
                         .text_color(move || color(theme::current().vars.fg))
                         .text_size(px(12.0))

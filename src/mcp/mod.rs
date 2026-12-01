@@ -55,9 +55,10 @@ const TOOLS_JSON: &str = include_str!("tools.json");
 pub type ToolResult = Result<String, String>;
 
 /// Identity attached by Rivet when an ACP agent tab connects to Rivet's MCP server.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Caller {
     pub agent_tab_id: Option<u64>,
+    pub acp_daemon_id: Option<String>,
 }
 
 /// HTTP MCP server config Rivet hands to an ACP agent tab in `session/new`.
@@ -141,6 +142,7 @@ struct Request {
     path: String,
     origin: Option<String>,
     tab_id: Option<u64>,
+    acp_daemon_id: Option<String>,
     body: Vec<u8>,
 }
 
@@ -166,10 +168,13 @@ fn connection(stream: TcpStream, tx: &UnboundedSender<Call>) -> std::io::Result<
         let err = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } });
         return respond(&mut out, 400, "Bad Request", Some(&err));
     };
-    let caller = Caller { agent_tab_id: req.tab_id.or_else(|| query_tab_id(&req.path)) };
+    let caller = Caller {
+        agent_tab_id: req.tab_id.or_else(|| query_tab_id(&req.path)),
+        acp_daemon_id: req.acp_daemon_id.or_else(|| query_param(&req.path, "acp")),
+    };
     let reply = match msg {
         Value::Array(batch) => {
-            let replies: Vec<Value> = batch.iter().filter_map(|m| handle(m, caller, tx)).collect();
+            let replies: Vec<Value> = batch.iter().filter_map(|m| handle(m, caller.clone(), tx)).collect();
             (!replies.is_empty()).then_some(Value::Array(replies))
         }
         m => handle(&m, caller, tx),
@@ -188,7 +193,7 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
     let mut parts = line.split_whitespace();
     let (Some(method), Some(path)) = (parts.next(), parts.next()) else { return Ok(None) };
     let (method, path) = (method.to_owned(), path.to_owned());
-    let (mut length, mut origin, mut tab_id) = (0usize, None, None);
+    let (mut length, mut origin, mut tab_id, mut acp_daemon_id) = (0usize, None, None, None);
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -206,6 +211,8 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
             origin = Some(value.to_owned());
         } else if key.eq_ignore_ascii_case("x-rivet-tab") {
             tab_id = value.parse::<u64>().ok();
+        } else if key.eq_ignore_ascii_case("x-rivet-acp-session") && !value.is_empty() {
+            acp_daemon_id = Some(value.to_owned());
         }
     }
     if length > MAX_BODY {
@@ -213,14 +220,18 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, origin, tab_id, body }))
+    Ok(Some(Request { method, path, origin, tab_id, acp_daemon_id, body }))
 }
 
-fn query_tab_id(path: &str) -> Option<u64> {
+fn query_param(path: &str, name: &str) -> Option<String> {
     let query = path.split_once('?')?.1;
     query
         .split('&')
-        .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "tab").and_then(|(_, v)| v.parse::<u64>().ok()))
+        .find_map(|pair| pair.split_once('=').filter(|(k, v)| *k == name && !v.is_empty()).map(|(_, v)| v.to_owned()))
+}
+
+fn query_tab_id(path: &str) -> Option<u64> {
+    query_param(path, "tab").and_then(|v| v.parse::<u64>().ok())
 }
 
 /// `http://localhost:…`, `http://127.0.0.1:…`, `http://[::1]:…`; a page

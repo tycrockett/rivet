@@ -30,7 +30,7 @@ use nsh_base::{
 use nsh_base::text_view::PartStyle;
 use nsh_core::{
     FontFamily, PropertyValue, StyleKey, TextDecoration,
-    element::{ImageSrc, Style as ElementStyle},
+    element::{ImageSrc, Style as ElementStyle, create_root},
     keymap::When,
     platform::clipboard as nsh_clip,
     prelude::*,
@@ -42,6 +42,7 @@ use crate::{
         AcpClient, AcpEvent, ContextUsage, ElicitationFieldKind, ElicitationRequest, PermissionDiff,
         PermissionOption, PermissionRequest, PromptBlock, SessionModes, SlashCommand, ToolCallData, ToolStatus,
     },
+    acpd::{AttachedSession, DaemonQueuedPrompt, DaemonStatus, ReplayItem},
     icons::{self, ToolIcon},
     state::{AgentStatus, Select, Shell},
     terminals,
@@ -147,14 +148,14 @@ struct ToolGroupSignals {
     selected: Signal<Option<u64>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Attachment {
     id: u64,
     tag: String,
     kind: AttachmentKind,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum AttachmentKind {
     Image {
         preview_url: String,
@@ -165,6 +166,19 @@ enum AttachmentKind {
         name: String,
         content: String,
     },
+}
+
+fn serialize_attachments(attachments: &[Attachment]) -> Option<serde_json::Value> {
+    if attachments.is_empty() {
+        return None;
+    }
+    serde_json::to_value(attachments).ok()
+}
+
+fn deserialize_attachments(value: Option<serde_json::Value>) -> Vec<Attachment> {
+    value
+        .and_then(|v| serde_json::from_value::<Vec<Attachment>>(v).ok())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -482,6 +496,10 @@ impl QuestionPrompt {
 
 #[derive(Clone)]
 struct LiveAgent {
+    /// Dedicated reactive root for this session's lifetime so signals and
+    /// background tasks survive view unmounts (workspace/tab switches, column
+    /// moves) and dispose cleanly when the tab is closed.
+    owner: Owner,
     agent_name: Signal<String>,
     harness: String,
     cwd: String,
@@ -717,7 +735,7 @@ impl StreamBatcher {
             if tc.kind.is_some() {
                 tool.kind.set(tc.kind);
             }
-            tool.status.set(tc.status);
+            update_tool_status(tool, tc.status);
             if !tc.output.is_empty() {
                 tool.output.set(tc.output);
             }
@@ -729,7 +747,7 @@ impl StreamBatcher {
 
         // Register immediately in `tool_calls` so `ToolCallUpdate` and
         // `PermissionRequest` stay live even while this tile waits its turn.
-        let tool = ToolSignals {
+        let tool = self.live.owner.run(|| ToolSignals {
             key: next_key(),
             title: signal(tc.title),
             name: signal(tc.name),
@@ -738,7 +756,7 @@ impl StreamBatcher {
             output: signal(tc.output),
             raw_input: signal(tc.raw_input),
             animate_in: signal(None),
-        };
+        });
         self.live.tool_calls.borrow_mut().insert(tc.id, tool);
 
         if self.is_replaying() && self.queue.borrow().is_empty() {
@@ -749,7 +767,7 @@ impl StreamBatcher {
     }
 
     fn push_turn_done(&self, stop_reason: Option<String>, error: Option<String>) {
-        if error.is_some() || stop_reason.as_deref() == Some("cancelled") || self.queue.borrow().is_empty() {
+        if error.is_some() || is_cancelled_stop_reason(stop_reason.as_deref()) || self.queue.borrow().is_empty() {
             self.flush_all();
             apply_turn_done(self.shell, self.id, &self.live, stop_reason, error);
         } else {
@@ -904,12 +922,14 @@ impl StreamBatcher {
             return;
         }
         let this = self.clone();
-        spawn(async move {
-            timer(Duration::from_millis(wait_ms)).await;
-            this.tick_scheduled.set(false);
-            if SESSIONS.with(|s| s.borrow().contains_key(&this.id)) {
-                this.flush_or_schedule();
-            }
+        self.live.owner.run(|| {
+            spawn(async move {
+                timer(Duration::from_millis(wait_ms)).await;
+                this.tick_scheduled.set(false);
+                if SESSIONS.with(|s| s.borrow().contains_key(&this.id)) {
+                    this.flush_or_schedule();
+                }
+            });
         });
     }
 }
@@ -927,45 +947,88 @@ fn next_key() -> u64 {
     })
 }
 
-/// Starts an ACP subprocess for tab `id` and wires its event stream into the
-/// tab's reactive state.
+/// Starts an ACP subprocess for tab `id` (hosted in `acpd` so it persists
+/// across Rivet restarts, falling back to a direct subprocess if the daemon is
+/// unavailable) and wires its event stream into the tab's reactive state.
 pub fn start(
     shell: Shell,
     id: u64,
     cwd: String,
     program: String,
     args: Vec<String>,
-    _display: String,
+    display: String,
     resume_session: Option<String>,
 ) {
-    let entries = signal(Vec::new());
+    let (
+        owner,
+        (
+            entries,
+            permission,
+            question,
+            error,
+            draft,
+            attachments,
+            queued_prompts,
+            submit_pulse,
+            focus_composer,
+            status,
+            model,
+            modes,
+            usage,
+            commands,
+        ),
+    ) = Owner::detached().run(|| {
+        create_root(|| {
+            (
+                signal(Vec::new()),
+                signal(None),
+                signal(None),
+                signal(None),
+                signal(String::new()),
+                signal(Vec::new()),
+                signal(Vec::new()),
+                signal((0_u64, false)),
+                signal(0_u64),
+                signal(AgentStatus::Starting),
+                signal(None),
+                signal(None),
+                signal(None),
+                signal(Vec::new()),
+            )
+        })
+    });
     let tool_calls = Rc::new(RefCell::new(HashMap::new()));
-    let permission = signal(None);
-    let question = signal(None);
     let pending_ask_input = Rc::new(RefCell::new(None));
     let turn_had_ask_tool = Rc::new(Cell::new(false));
     let last_question_dismiss_ms = Rc::new(Cell::new(0.0_f64));
-    let error = signal(None);
-    let draft = signal(String::new());
-    let attachments = signal(Vec::new());
-    let queued_prompts = signal(Vec::new());
-    let submit_pulse = signal((0_u64, false));
-    let focus_composer = signal(0_u64);
     let next_image_num = Rc::new(Cell::new(1_u32));
-    let status = signal(AgentStatus::Starting);
-    let model = signal(None);
-    let modes = signal(None);
-    let usage = signal(None);
     let applied_default_mode = Rc::new(Cell::new(false));
-    let commands = signal(Vec::new());
     let follow_tail = Rc::new(Cell::new(true));
     let started_at_ms = nsh_core::time::unix_ms();
 
-    match AcpClient::spawn(&cwd, &program, &args, Some(crate::mcp::acp_server_for_tab(id)), resume_session) {
-        Ok((client, mut rx)) => {
+    let mcp = Some(crate::mcp::acp_server_for_tab(id));
+    let spawned = if cfg!(test) {
+        AcpClient::spawn(&cwd, &program, &args, mcp, resume_session)
+    } else {
+        match AcpClient::spawn_daemon(&cwd, &program, &args, &display, mcp.clone(), resume_session.clone()) {
+            Ok(pair) => Ok(pair),
+            Err(e) => {
+                eprintln!("rivet: acpd spawn failed ({e}); falling back to direct ACP subprocess");
+                AcpClient::spawn(&cwd, &program, &args, mcp, resume_session)
+            }
+        }
+    };
+
+    match spawned {
+        Ok((client, rx)) => {
+            if let Some(did) = client.daemon_session_id() {
+                let did = did.to_owned();
+                shell.update_agent(id, |a| a.daemon_session_id = Some(did));
+            }
             let harness = client.resolved_harness().to_owned();
-            let agent_name = signal(friendly_agent_name(None, &harness));
+            let agent_name = owner.run(|| signal(friendly_agent_name(None, &harness)));
             let live = LiveAgent {
+                owner,
                 agent_name,
                 harness,
                 cwd,
@@ -995,23 +1058,7 @@ pub fn start(
                 wave_played: Rc::new(Cell::new(false)),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
-            let batcher = StreamBatcher::new(shell, id, live.clone());
-            spawn(async move {
-                while let Some(first) = rx.recv().await {
-                    if !SESSIONS.with(|s| s.borrow().contains_key(&id)) {
-                        break;
-                    }
-                    ingest_event(shell, id, &live, &batcher, first);
-                    while let Ok(next) = rx.try_recv() {
-                        if !SESSIONS.with(|s| s.borrow().contains_key(&id)) {
-                            return;
-                        }
-                        ingest_event(shell, id, &live, &batcher, next);
-                    }
-                    batcher.flush_or_schedule();
-                }
-                batcher.flush_all();
-            });
+            spawn_event_loop(shell, id, live, rx);
         }
         Err(msg) => {
             status.set(AgentStatus::Exited);
@@ -1019,10 +1066,11 @@ pub fn start(
             shell.update_agent(id, |a| a.status = AgentStatus::Exited);
             SESSIONS.with(|s| {
                 let harness = crate::acp::harness_key(&program);
-                let agent_name = signal(friendly_agent_name(None, &harness));
+                let agent_name = owner.run(|| signal(friendly_agent_name(None, &harness)));
                 s.borrow_mut().insert(
                     id,
                     LiveAgent {
+                        owner,
                         agent_name,
                         harness,
                         cwd,
@@ -1055,6 +1103,238 @@ pub fn start(
             });
         }
     }
+}
+
+/// Reattaches tab `id` to a live session still running inside `acpd`, replaying
+/// its buffered transcript and live status before resuming event streaming.
+pub fn attach(
+    shell: Shell,
+    id: u64,
+    client: Arc<AcpClient>,
+    snapshot: AttachedSession,
+    rx: tokio::sync::mpsc::UnboundedReceiver<AcpEvent>,
+) {
+    let (
+        owner,
+        (
+            entries,
+            permission,
+            question,
+            error,
+            draft,
+            attachments,
+            queued_prompts,
+            submit_pulse,
+            focus_composer,
+            status,
+            model,
+            modes,
+            usage,
+            commands,
+        ),
+    ) = Owner::detached().run(|| {
+        create_root(|| {
+            (
+                signal(Vec::new()),
+                signal(None),
+                signal(None),
+                signal(None),
+                signal(String::new()),
+                signal(Vec::new()),
+                signal(Vec::new()),
+                signal((0_u64, false)),
+                signal(0_u64),
+                signal(AgentStatus::Starting),
+                signal(None),
+                signal(None),
+                signal(None),
+                signal(Vec::new()),
+            )
+        })
+    });
+    let harness = snapshot.resolved_harness.clone();
+    let agent_name = owner.run(|| signal(friendly_agent_name(snapshot.agent_name.as_deref(), &harness)));
+    let live = LiveAgent {
+        owner,
+        agent_name,
+        harness,
+        cwd: snapshot.cwd.clone(),
+        client: Some(client),
+        entries,
+        tool_calls: Rc::new(RefCell::new(HashMap::new())),
+        permission,
+        question,
+        pending_ask_input: Rc::new(RefCell::new(None)),
+        turn_had_ask_tool: Rc::new(Cell::new(false)),
+        last_question_dismiss_ms: Rc::new(Cell::new(0.0_f64)),
+        next_image_num: Rc::new(Cell::new(1_u32)),
+        error,
+        draft,
+        attachments,
+        queued_prompts,
+        submit_pulse,
+        focus_composer,
+        status,
+        model,
+        modes,
+        usage,
+        // Don't override whatever mode the live session is already running in.
+        applied_default_mode: Rc::new(Cell::new(snapshot.status != DaemonStatus::Starting)),
+        commands,
+        follow_tail: Rc::new(Cell::new(true)),
+        started_at_ms: nsh_core::time::unix_ms(),
+        wave_played: Rc::new(Cell::new(true)),
+    };
+
+    live.model.set(snapshot.model.clone());
+    live.modes.set(snapshot.modes.clone());
+    live.commands.set(snapshot.commands.clone());
+    live.usage.set(snapshot.usage);
+    if !snapshot.queued_prompts.is_empty() {
+        let restored_queue: Vec<QueuedPrompt> = snapshot
+            .queued_prompts
+            .into_iter()
+            .map(|q| QueuedPrompt {
+                id: q.id,
+                text: q.text,
+                attachments: deserialize_attachments(q.attachments),
+                queued_at_ms: q.queued_at_ms,
+            })
+            .collect();
+        live.queued_prompts.set(restored_queue);
+    }
+
+    // Replay buffered conversation entries synchronously with no entrance animations.
+    for item in snapshot.replay {
+        match item {
+            ReplayItem::UserPrompt { text, attachments } => {
+                finish_assistant(&live);
+                live.turn_had_ask_tool.set(false);
+                *live.pending_ask_input.borrow_mut() = None;
+                let parsed = deserialize_attachments(attachments);
+                let (body, attached, animate_in) = live.owner.run(|| (signal(text), signal(parsed), signal(None)));
+                live.entries.update(|list| {
+                    list.push(ThreadEntry {
+                        key: next_key(),
+                        kind: EntryKind::User { text: body, attachments: attached, animate_in },
+                    });
+                });
+            }
+            ReplayItem::UserChunk { text } => append_user(&live, text),
+            ReplayItem::Thought { text } => append_thought(&live, text),
+            ReplayItem::Assistant { text } => append_assistant(&live, text),
+            ReplayItem::ToolCall { data: tc } => {
+                apply_event(shell, id, &live, AcpEvent::ToolCall(tc));
+            }
+            ReplayItem::TurnDone { stop_reason, error } => {
+                finish_assistant(&live);
+                let cancelled = is_cancelled_stop_reason(stop_reason.as_deref());
+                let terminal = if cancelled {
+                    ToolStatus::Cancelled
+                } else if error.is_some() {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Completed
+                };
+                settle_running_tools(&live, terminal);
+                live.turn_had_ask_tool.set(false);
+                *live.pending_ask_input.borrow_mut() = None;
+            }
+        }
+    }
+
+    let final_status = match snapshot.status {
+        DaemonStatus::Starting => AgentStatus::Starting,
+        DaemonStatus::Idle => {
+            finish_assistant(&live);
+            settle_running_tools(&live, ToolStatus::Completed);
+            AgentStatus::Idle
+        }
+        DaemonStatus::Running => AgentStatus::Running,
+        DaemonStatus::Permission => AgentStatus::Permission,
+        DaemonStatus::Exited => {
+            finish_assistant(&live);
+            settle_running_tools(&live, ToolStatus::Failed);
+            AgentStatus::Exited
+        }
+    };
+    live.status.set(final_status);
+    if let Some(err) = snapshot.last_error {
+        live.error.set(Some(err));
+    }
+    if final_status == AgentStatus::Exited && live.error.with_untracked(Option::is_none) {
+        let detail = snapshot.exit_stderr.trim();
+        if !detail.is_empty() {
+            live.error.set(Some(format!("Process exited ({}) — {detail}", exit_label(snapshot.exit_code))));
+        } else if snapshot.exit_code.is_some_and(|c| c != 0) {
+            live.error.set(Some(format!("Process exited with status {}", exit_label(snapshot.exit_code))));
+        }
+    }
+    if let Some(perm) = snapshot.pending_permission {
+        apply_event(shell, id, &live, AcpEvent::PermissionRequest(perm));
+    }
+    if let Some(elic) = snapshot.pending_elicitation {
+        apply_event(shell, id, &live, AcpEvent::ElicitationRequest(elic));
+    }
+
+    let last_prompt = live.entries.with_untracked(|list| {
+        list.iter().rev().find_map(|e| match e.kind {
+            EntryKind::User { text, .. } => text.with_untracked(|s| prompt_preview(s)),
+            _ => None,
+        })
+    });
+    let daemon_id = snapshot.daemon_id;
+    let acp_session_id = snapshot.acp_session_id;
+    let title = snapshot.title;
+    let agent_reported_name = snapshot.agent_name;
+    let model_name = snapshot.model;
+    shell.update_agent(id, |a| {
+        a.status = final_status;
+        a.daemon_session_id = Some(daemon_id);
+        if acp_session_id.is_some() {
+            a.session_id = acp_session_id;
+        }
+        a.model = model_name;
+        if let Some(t) = title.filter(|s| !s.is_empty()) {
+            a.label = t;
+        } else if let Some(n) = agent_reported_name.filter(|s| !s.is_empty()) {
+            a.label = n;
+        }
+        if last_prompt.is_some() {
+            a.prompt = last_prompt;
+        }
+    });
+
+    SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
+    spawn_event_loop(shell, id, live, rx);
+}
+
+fn spawn_event_loop(
+    shell: Shell,
+    id: u64,
+    live: LiveAgent,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<AcpEvent>,
+) {
+    let batcher = StreamBatcher::new(shell, id, live.clone());
+    let owner = live.owner;
+    owner.run(|| {
+        spawn(async move {
+            while let Some(first) = rx.recv().await {
+                if !SESSIONS.with(|s| s.borrow().contains_key(&id)) {
+                    break;
+                }
+                ingest_event(shell, id, &live, &batcher, first);
+                while let Ok(next) = rx.try_recv() {
+                    if !SESSIONS.with(|s| s.borrow().contains_key(&id)) {
+                        return;
+                    }
+                    ingest_event(shell, id, &live, &batcher, next);
+                }
+                batcher.flush_or_schedule();
+            }
+            batcher.flush_all();
+        });
+    });
 }
 
 /// Attaches a Rivet note to ACP tab `id`'s composer with an inline `[Note: <name>]`
@@ -1110,17 +1390,36 @@ fn enqueue_prompt(live: &LiveAgent, text: String, attachments: Vec<Attachment>) 
     if trimmed.is_empty() && attachments.is_empty() {
         return;
     }
+    let blocks = build_prompt_blocks(&trimmed, &attachments);
+    let attachments_json = serialize_attachments(&attachments);
+    let queued_id = next_key();
+    let queued_at_ms = nsh_core::time::unix_ms();
     let item = QueuedPrompt {
-        id: next_key(),
-        text: trimmed,
+        id: queued_id,
+        text: trimmed.clone(),
         attachments,
-        queued_at_ms: nsh_core::time::unix_ms(),
+        queued_at_ms,
     };
     live.queued_prompts.update(|q| q.push(item));
+    if let Some(client) = live.client.as_ref() {
+        if let Err(e) = client.enqueue_prompt(&DaemonQueuedPrompt {
+            id: queued_id,
+            text: trimmed,
+            attachments: attachments_json,
+            blocks,
+            queued_at_ms,
+        }) {
+            live.queued_prompts.update(|q| q.retain(|i| i.id != queued_id));
+            live.error.set(Some(e));
+        }
+    }
 }
 
 fn remove_queued_prompt(live: &LiveAgent, queued_id: u64) {
     live.queued_prompts.update(|q| q.retain(|item| item.id != queued_id));
+    if let Some(client) = live.client.as_ref() {
+        client.remove_queued_prompt(queued_id);
+    }
 }
 
 fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64) -> bool {
@@ -1138,6 +1437,9 @@ fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64) -> bool {
     let Some(item) = pulled else {
         return false;
     };
+    if let Some(client) = live.client.as_ref() {
+        client.remove_queued_prompt(item.id);
+    }
     let next_img = item
         .attachments
         .iter()
@@ -1167,6 +1469,9 @@ fn dispatch_next_queued(shell: Shell, id: u64, live: &LiveAgent) -> bool {
     let Some(item) = next else {
         return false;
     };
+    if let Some(client) = live.client.as_ref() {
+        client.remove_queued_prompt(item.id);
+    }
     send_prompt_with_attachments(shell, id, &item.text, item.attachments).is_ok()
 }
 
@@ -1185,6 +1490,7 @@ fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: 
     }
     let client = live.client.as_ref().ok_or_else(|| "Agent connection unavailable".to_owned())?;
     let blocks = build_prompt_blocks(&display_text, &attachments);
+    let attachments_json = serialize_attachments(&attachments);
     live.error.set(None);
     live.question.set(None);
     live.turn_had_ask_tool.set(false);
@@ -1192,9 +1498,13 @@ fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: 
     live.follow_tail.set(true);
     finish_assistant(&live);
     let preview = prompt_preview(&display_text);
-    let body = signal(display_text);
-    let attached = signal(attachments);
-    let animate_in = signal(Some(nsh_core::time::unix_ms()));
+    let (body, attached, animate_in) = live.owner.run(|| {
+        (
+            signal(display_text.clone()),
+            signal(attachments),
+            signal(Some(nsh_core::time::unix_ms())),
+        )
+    });
     live.entries.update(|list| {
         list.push(ThreadEntry {
             key: next_key(),
@@ -1208,7 +1518,7 @@ fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: 
             a.prompt = preview;
         }
     });
-    if let Err(e) = client.send_prompt_blocks(&blocks) {
+    if let Err(e) = client.send_prompt(&display_text, attachments_json, &blocks) {
         live.error.set(Some(e.clone()));
         live.status.set(AgentStatus::Idle);
         shell.update_agent(id, |a| a.status = AgentStatus::Idle);
@@ -1223,6 +1533,7 @@ pub fn close(id: u64) {
         if let Some(client) = live.client {
             client.close();
         }
+        live.owner.dispose();
     }
 }
 
@@ -1233,7 +1544,7 @@ fn ingest_event(shell: Shell, id: u64, live: &LiveAgent, batcher: &StreamBatcher
         AcpEvent::UserChunk(chunk) => batcher.push_user(chunk),
         AcpEvent::ToolCall(tc) => batcher.push_tool(tc),
         AcpEvent::TurnDone { stop_reason, error } => batcher.push_turn_done(stop_reason, error),
-        other @ (AcpEvent::Ready { .. } | AcpEvent::Exited { .. }) => {
+        other @ (AcpEvent::Ready { .. } | AcpEvent::Exited { .. } | AcpEvent::QueuedPromptDispatched { .. }) => {
             batcher.flush_all();
             apply_event(shell, id, live, other);
         }
@@ -1251,13 +1562,32 @@ fn reveal_tool(live: &LiveAgent, tool: ToolSignals, animate_at_ms: Option<f64>) 
     if let Some(group) = last_group {
         group.tools.update(|t| t.push(tool));
     } else {
-        let group = ToolGroupSignals {
+        let group = live.owner.run(|| ToolGroupSignals {
             tools: signal(vec![tool]),
             selected: signal(None),
-        };
+        });
         live.entries.update(|list| {
             list.push(ThreadEntry { key: next_key(), kind: EntryKind::ToolGroup(group) });
         });
+    }
+}
+
+fn is_cancelled_stop_reason(stop_reason: Option<&str>) -> bool {
+    matches!(stop_reason, Some("cancelled" | "canceled"))
+}
+
+fn settle_running_tools(live: &LiveAgent, terminal: ToolStatus) {
+    let tools: Vec<ToolSignals> = live.tool_calls.borrow().values().copied().collect();
+    for tool in tools {
+        if job_is_running(tool.status.get_untracked()) {
+            tool.status.set(terminal);
+        }
+    }
+}
+
+fn update_tool_status(tool: ToolSignals, next: ToolStatus) {
+    if tool.status.get_untracked() != ToolStatus::Cancelled || !job_is_running(next) {
+        tool.status.set(next);
     }
 }
 
@@ -1269,8 +1599,16 @@ fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<
     }
     let had_ask = live.turn_had_ask_tool.replace(false);
     let raw_ask = live.pending_ask_input.borrow_mut().take();
-    let cancelled = stop_reason.as_deref() == Some("cancelled");
+    let cancelled = is_cancelled_stop_reason(stop_reason.as_deref());
     let had_error = error.is_some();
+    let terminal_tool_status = if cancelled {
+        ToolStatus::Cancelled
+    } else if had_error {
+        ToolStatus::Failed
+    } else {
+        ToolStatus::Completed
+    };
+    settle_running_tools(live, terminal_tool_status);
     let has_queued = !live.queued_prompts.with_untracked(Vec::is_empty);
     if let Some(msg) = error {
         live.error.set(Some(msg));
@@ -1282,7 +1620,7 @@ fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<
     if live.status.get_untracked() != AgentStatus::Exited {
         live.status.set(AgentStatus::Idle);
         shell.update_agent(id, |a| a.status = AgentStatus::Idle);
-        if !had_error && !cancelled {
+        if !had_error && !cancelled && !live.client.as_ref().is_some_and(|c| c.is_daemon()) {
             dispatch_next_queued(shell, id, live);
         }
     }
@@ -1309,9 +1647,7 @@ fn append_user(live: &LiveAgent, chunk: String) {
         text.update(|s| s.push_str(&chunk));
     } else {
         finish_assistant(live);
-        let text = signal(chunk);
-        let attachments = signal(Vec::new());
-        let animate_in = signal(None);
+        let (text, attachments, animate_in) = live.owner.run(|| (signal(chunk), signal(Vec::new()), signal(None)));
         live.entries.update(|list| {
             list.push(ThreadEntry { key: next_key(), kind: EntryKind::User { text, attachments, animate_in } });
         });
@@ -1330,8 +1666,7 @@ fn append_assistant(live: &LiveAgent, chunk: String) {
         text.update(|s| s.push_str(&chunk));
     } else {
         finish_assistant(live);
-        let text = signal(chunk);
-        let streaming = signal(true);
+        let (text, streaming) = live.owner.run(|| (signal(chunk), signal(true)));
         live.entries.update(|list| {
             list.push(ThreadEntry { key: next_key(), kind: EntryKind::Assistant { text, streaming } });
         });
@@ -1350,8 +1685,7 @@ fn append_thought(live: &LiveAgent, chunk: String) {
         text.update(|s| s.push_str(&chunk));
     } else {
         finish_assistant(live);
-        let text = signal(chunk);
-        let streaming = signal(true);
+        let (text, streaming) = live.owner.run(|| (signal(chunk), signal(true)));
         live.entries.update(|list| {
             list.push(ThreadEntry {
                 key: next_key(),
@@ -1365,6 +1699,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
     match event {
         AcpEvent::Ready { session_id, agent_name, model, modes } => {
             finish_assistant(live);
+            settle_running_tools(live, ToolStatus::Completed);
             live.turn_had_ask_tool.set(false);
             *live.pending_ask_input.borrow_mut() = None;
             live.status.set(AgentStatus::Idle);
@@ -1409,7 +1744,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     a.prompt = replayed_prompt;
                 }
             });
-            dispatch_next_queued(shell, id, live);
+            if !live.client.as_ref().is_some_and(|c| c.is_daemon()) {
+                dispatch_next_queued(shell, id, live);
+            }
         }
         AcpEvent::Title(title) => {
             shell.update_agent(id, |a| a.label = title);
@@ -1454,7 +1791,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 if tc.kind.is_some() {
                     tool.kind.set(tc.kind);
                 }
-                tool.status.set(tc.status);
+                update_tool_status(tool, tc.status);
                 if !tc.output.is_empty() {
                     tool.output.set(tc.output);
                 }
@@ -1462,7 +1799,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     tool.raw_input.set(tc.raw_input);
                 }
             } else {
-                let tool = ToolSignals {
+                let tool = live.owner.run(|| ToolSignals {
                     key: next_key(),
                     title: signal(tc.title),
                     name: signal(tc.name),
@@ -1471,7 +1808,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     output: signal(tc.output),
                     raw_input: signal(tc.raw_input),
                     animate_in: signal(None),
-                };
+                });
                 live.tool_calls.borrow_mut().insert(tc.id, tool);
                 reveal_tool(live, tool, None);
             }
@@ -1488,7 +1825,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     tool.kind.set(patch.kind);
                 }
                 if let Some(s) = patch.status {
-                    tool.status.set(s);
+                    update_tool_status(tool, s);
                 }
                 if let Some(out) = patch.output {
                     tool.output.set(out);
@@ -1539,11 +1876,44 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
         AcpEvent::TurnDone { stop_reason, error } => {
             apply_turn_done(shell, id, live, stop_reason, error);
         }
+        AcpEvent::QueuedPromptDispatched { queued_id, text, attachments } => {
+            live.queued_prompts.update(|q| q.retain(|item| item.id != queued_id));
+            live.error.set(None);
+            live.question.set(None);
+            live.turn_had_ask_tool.set(false);
+            *live.pending_ask_input.borrow_mut() = None;
+            live.follow_tail.set(true);
+            finish_assistant(live);
+            let preview = prompt_preview(&text);
+            let parsed_attachments = deserialize_attachments(attachments);
+            let (body, attached, animate_in) = live.owner.run(|| {
+                (
+                    signal(text),
+                    signal(parsed_attachments),
+                    signal(Some(nsh_core::time::unix_ms())),
+                )
+            });
+            live.entries.update(|list| {
+                list.push(ThreadEntry {
+                    key: next_key(),
+                    kind: EntryKind::User { text: body, attachments: attached, animate_in },
+                });
+            });
+            live.status.set(AgentStatus::Running);
+            shell.update_agent(id, |a| {
+                a.status = AgentStatus::Running;
+                if preview.is_some() {
+                    a.prompt = preview;
+                }
+            });
+        }
         AcpEvent::Error(msg) => {
             live.error.set(Some(msg));
         }
         AcpEvent::Exited { code, stderr } => {
+            let was_starting = live.status.get_untracked() == AgentStatus::Starting;
             finish_assistant(live);
+            settle_running_tools(live, ToolStatus::Failed);
             live.permission.set(None);
             live.question.set(None);
             live.status.set(AgentStatus::Exited);
@@ -1553,6 +1923,8 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 live.error.set(Some(format!("Process exited ({}) — {detail}", exit_label(code))));
             } else if code.is_some_and(|c| c != 0) {
                 live.error.set(Some(format!("Process exited with status {}", exit_label(code))));
+            } else if was_starting {
+                live.error.set(Some("Process exited before starting a session".into()));
             }
         }
     }
@@ -1600,6 +1972,7 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
 }
 
 fn cancel_turn(shell: Shell, id: u64, live: &LiveAgent) {
+    settle_running_tools(live, ToolStatus::Cancelled);
     if let Some(client) = live.client.as_ref() {
         if let Some(req) = live.permission.get_untracked() {
             client.respond_permission(req.request_id, None);
@@ -2162,7 +2535,7 @@ fn agent_chip(agent_name: Signal<String>) -> View {
         .min_w(px(0.0))
         .rounded_full()
         .px(px(9.0))
-        .py(px(2.0))
+        .py(px(4.0))
         .bg_linear_to_br()
         .gradient_from(move || Hsla::from(rgb(agent_chip_palette(&agent_name.get()).0)).opacity(0.36))
         .gradient_to(move || Hsla::from(rgb(agent_chip_palette(&agent_name.get()).1)).opacity(0.16))
@@ -2329,7 +2702,7 @@ fn context_usage_chip(usage: Signal<Option<ContextUsage>>, model: Signal<Option<
         .flex_shrink_0()
         .rounded_full()
         .px_2()
-        .py(px(2.0))
+        .py(px(4.0))
         .bg(rgba(0xffffff24))
         .tooltip(
             view()
@@ -2746,10 +3119,11 @@ pub fn agent_view(shell: Shell, id: u64) -> AnyElement {
                                     let prev = last_content_h.replace(h);
                                     if h > prev + 0.5
                                         && follow_on_content.get()
-                                        && matches!(
-                                            status_on_content.get_untracked(),
-                                            AgentStatus::Starting | AgentStatus::Running | AgentStatus::Permission
-                                        )
+                                        && (prev <= 0.5
+                                            || matches!(
+                                                status_on_content.get_untracked(),
+                                                AgentStatus::Starting | AgentStatus::Running | AgentStatus::Permission
+                                            ))
                                     {
                                         scroll_ref.scroll_to_end(false);
                                     }
@@ -2927,6 +3301,7 @@ fn tool_glyph(status: ToolStatus) -> &'static str {
         ToolStatus::InProgress => "◐",
         ToolStatus::Completed => "✓",
         ToolStatus::Failed => "✕",
+        ToolStatus::Cancelled => "■",
     }
 }
 
@@ -2936,6 +3311,7 @@ fn tool_tone(status: ToolStatus) -> Rgba {
         ToolStatus::InProgress => rgb(FG),
         ToolStatus::Completed => success(),
         ToolStatus::Failed => error_tone(),
+        ToolStatus::Cancelled => muted(),
     }
 }
 
@@ -3451,10 +3827,10 @@ fn tool_job_card(tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoE
                 .child(dynamic(move || {
                     let out = tool.output.get();
                     if out.is_empty() {
-                        let empty_label = if job_is_running(tool.status.get()) {
-                            "Running…"
-                        } else {
-                            "No output"
+                        let empty_label = match tool.status.get() {
+                            ToolStatus::Pending | ToolStatus::InProgress => "Running…",
+                            ToolStatus::Cancelled => "Cancelled",
+                            ToolStatus::Completed | ToolStatus::Failed => "No output",
                         };
                         Some(
                             view()
@@ -5393,7 +5769,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         .rounded(px(RADIUS))
         .px_2()
         .pt_2()
-        .pb(px(10.0))
+        .pb(px(6.0))
         .bg(rgba(0x00000059))
         .on_layout(move |b: &Bounds<Points>| composer_h.set(b.size.height.0))
         .on_file_drop(move |ev: &FileDropEvent| {
@@ -5725,7 +6101,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                         .child(agent_chip(agent_name))
                         .child(dynamic(move || {
                             let m = model.get()?;
-                            Some(chip("◈", m, muted))
+                            Some(chip("◈", m, muted).py(px(4.0)))
                         }))
                         .child(dynamic(move || {
                             let m = modes.get()?;
@@ -5743,7 +6119,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                                     .min_w(px(0.0))
                                     .rounded_full()
                                     .px_2()
-                                    .py(px(2.0))
+                                    .py(px(4.0))
                                     .bg(move || if mode_menu_open.get() { rgba(0xffffff38) } else { rgba(0xffffff24) })
                                     .hover(|s| s.bg(rgba(0xffffff33)))
                                     .cursor_pointer()
@@ -7249,6 +7625,7 @@ Which loader style do you want on the card?
         assert!(job_is_running(ToolStatus::InProgress));
         assert!(!job_is_running(ToolStatus::Completed));
         assert!(!job_is_running(ToolStatus::Failed));
+        assert!(!job_is_running(ToolStatus::Cancelled));
 
         // Bash with both summary and command shows summary + concise command detail.
         let bash_raw = serde_json::json!({
@@ -7355,5 +7732,641 @@ Which loader style do you want on the card?
             kind: AttachmentKind::Note { name: "spec".into(), content: "body".into() },
         };
         assert_eq!(queued_prompt_preview("   \n ", &[img, note]), "[Image #1] [Note: spec]");
+    }
+
+    #[test]
+    fn thread_entries_survive_view_unmount_and_remount_across_workspace_switches() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        use crate::{collapse::Collapse, settings::Settings};
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        let mut call_id = 0_u32;
+        let mut run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+            call_id += 1;
+            let f = RefCell::new(Some(f));
+            let done = Rc::new(Cell::new(false));
+            let done_inner = done.clone();
+            core.apply(Op::Rust(RustOp {
+                call: call_id,
+                run: RustCall::Op(Box::new(move |_| {
+                    (f.borrow_mut().take().unwrap())();
+                    done_inner.set(true);
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .expect("rust op executes cleanly");
+            assert!(done.get(), "closure panicked inside reactive runtime");
+        };
+
+        let app_owner_cell = Rc::new(Cell::new(Owner::detached()));
+        let shell_cell: Rc<Cell<Option<Shell>>> = Rc::new(Cell::new(None));
+        let tab_id = 999_001;
+
+        {
+            let app_owner_cell = app_owner_cell.clone();
+            let shell_cell = shell_cell.clone();
+            run_in_core(
+                &mut core,
+                Box::new(move || {
+                    let (app_owner, shell) = create_root(|| Shell {
+                        settings: signal(Settings {
+                            directory: "/tmp".into(),
+                            home: "/tmp".into(),
+                            tabs: Vec::new(),
+                            pinned: Vec::new(),
+                            groups: Vec::new(),
+                            group_ids: Default::default(),
+                            bookmarks: Default::default(),
+                            commands: Default::default(),
+                            extra: Default::default(),
+                        }),
+                        terms: signal(Vec::new()),
+                        docs: signal(Vec::new()),
+                        webs: signal(Vec::new()),
+                        agents: signal(Vec::new()),
+                        changes: signal(Vec::new()),
+                        settings_tab: signal(None),
+                        columns: signal(HashMap::new()),
+                        statuses: signal(HashMap::new()),
+                        sidebar_open: signal(true),
+                        collapse: signal(Collapse::default()),
+                        collapse_tick: signal(0),
+                        panes_overlay: signal(false),
+                        focus_pending: signal(false),
+                        key_terminal: signal(None),
+                        run_id: signal(0),
+                    });
+                    app_owner_cell.set(app_owner);
+                    shell_cell.set(Some(shell));
+
+                    // Start the session inside a transient UI owner (e.g. notes strip) and then
+                    // dispose that owner to simulate switching away from the workspace immediately.
+                    let mock_script = r#"
+                        while IFS= read -r line; do
+                            case "$line" in
+                                *'"method":"initialize"'*)
+                                    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp"}}}'
+                                    ;;
+                                *'"method":"session/new"'*)
+                                    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_test"}}'
+                                    ;;
+                                *'"method":"session/prompt"'*)
+                                    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+                                    ;;
+                            esac
+                        done
+                    "#;
+                    let (transient_owner, ()) = create_root(|| {
+                        start(
+                            shell,
+                            tab_id,
+                            "/tmp".into(),
+                            "/bin/sh".into(),
+                            vec!["-c".into(), mock_script.into()],
+                            "mock acp".into(),
+                            None,
+                        );
+                    });
+                    transient_owner.dispose();
+                }),
+            );
+        }
+
+        // Let the mock ACP handshake finish so the session reaches `Idle`.
+        let ready = Rc::new(Cell::new(false));
+        for _ in 0..100 {
+            core.run_component_tasks();
+            let ready_check = ready.clone();
+            run_in_core(
+                &mut core,
+                Box::new(move || {
+                    let live = SESSIONS
+                        .with(|s| s.borrow().get(&tab_id).cloned())
+                        .expect("session registered");
+                    if live.status.get_untracked() == AgentStatus::Idle {
+                        ready_check.set(true);
+                    }
+                }),
+            );
+            if ready.get() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.get(), "mock ACP session should reach Idle even after caller owner was disposed");
+
+        let app_owner = app_owner_cell.get();
+        let shell = shell_cell.get().expect("shell initialized");
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                let live = SESSIONS
+                    .with(|s| s.borrow().get(&tab_id).cloned())
+                    .expect("session registered");
+                assert!(live.owner.is_live(), "session owner must outlive caller owner");
+
+                // Mount #1 (Workspace A): submit first prompt and stream reply/thought/tool
+                // while running under the mounted view's owner.
+                let (view_owner_1, ()) = create_root(|| {
+                    send_prompt_with_attachments(shell, tab_id, "first prompt", Vec::new())
+                        .expect("first prompt sends");
+                    append_thought(&live, "thinking...".into());
+                    append_assistant(&live, "first answer".into());
+                    apply_event(
+                        shell,
+                        tab_id,
+                        &live,
+                        AcpEvent::ToolCall(ToolCallData {
+                            id: "tc_1".into(),
+                            title: "Read Cargo.toml".into(),
+                            name: Some("read".into()),
+                            kind: Some("read".into()),
+                            status: ToolStatus::Completed,
+                            output: "ok".into(),
+                            raw_input: None,
+                        }),
+                    );
+                    live.status.set(AgentStatus::Idle);
+                });
+
+                // Switch to Workspace B: view #1 unmounts and disposes its owner.
+                view_owner_1.dispose();
+
+                // Switch back to Workspace A (Mount #2): every thread entry signal must still
+                // be live and readable, and sending a second prompt must also survive another switch.
+                let (view_owner_2, ()) = create_root(|| {
+                    let entries = live.entries.get();
+                    assert_eq!(entries.len(), 4);
+                    match entries[0].kind {
+                        EntryKind::User { text, attachments, animate_in } => {
+                            assert_eq!(text.get(), "first prompt");
+                            assert!(attachments.get().is_empty());
+                            assert!(animate_in.get_untracked().is_some());
+                            animate_in.set(None);
+                        }
+                        _ => panic!("expected first entry to be user prompt"),
+                    }
+                    match entries[1].kind {
+                        EntryKind::Thought { text, streaming } => {
+                            assert_eq!(text.get(), "thinking...");
+                            assert!(!streaming.get());
+                        }
+                        _ => panic!("expected second entry to be thought"),
+                    }
+                    match entries[2].kind {
+                        EntryKind::Assistant { text, streaming } => {
+                            assert_eq!(text.get(), "first answer");
+                            assert!(!streaming.get());
+                        }
+                        _ => panic!("expected third entry to be assistant"),
+                    }
+                    match entries[3].kind {
+                        EntryKind::ToolGroup(group) => {
+                            let tools = group.tools.get();
+                            assert_eq!(tools.len(), 1);
+                            assert_eq!(tools[0].title.get(), "Read Cargo.toml");
+                            assert_eq!(group.selected.get(), None);
+                        }
+                        _ => panic!("expected fourth entry to be tool group"),
+                    }
+
+                    // Send a second prompt while mounted in view #2.
+                    send_prompt_with_attachments(shell, tab_id, "second prompt", Vec::new())
+                        .expect("second prompt sends");
+                });
+
+                // Switch away and back again (Mount #3): both prompts remain intact.
+                view_owner_2.dispose();
+                let (view_owner_3, ()) = create_root(|| {
+                    let user_texts: Vec<String> = live
+                        .entries
+                        .get()
+                        .into_iter()
+                        .filter_map(|e| match e.kind {
+                            EntryKind::User { text, .. } => Some(text.get()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(user_texts, vec!["first prompt", "second prompt"]);
+                });
+                view_owner_3.dispose();
+
+                let session_owner = live.owner;
+                close(tab_id);
+                assert!(!session_owner.is_live(), "closing session disposes its owner");
+                app_owner.dispose();
+            }),
+        );
+    }
+
+    #[test]
+    fn cancelling_or_ending_turn_stops_loading_tool_cards() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        use crate::{collapse::Collapse, settings::Settings};
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        let mut call_id = 0_u32;
+        let mut run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+            call_id += 1;
+            let f = RefCell::new(Some(f));
+            let done = Rc::new(Cell::new(false));
+            let done_inner = done.clone();
+            core.apply(Op::Rust(RustOp {
+                call: call_id,
+                run: RustCall::Op(Box::new(move |_| {
+                    (f.borrow_mut().take().unwrap())();
+                    done_inner.set(true);
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .expect("rust op executes cleanly");
+            assert!(done.get(), "closure panicked inside reactive runtime");
+        };
+
+        let tab_id = 999_002;
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                let (app_owner, shell) = create_root(|| Shell {
+                    settings: signal(Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+
+                // Start a session whose command exits cleanly; we'll drive live events directly.
+                start(
+                    shell,
+                    tab_id,
+                    "/tmp".into(),
+                    "/bin/sh".into(),
+                    vec!["-c".into(), "cat >/dev/null".into()],
+                    "mock acp".into(),
+                    None,
+                );
+                let live = SESSIONS
+                    .with(|s| s.borrow().get(&tab_id).cloned())
+                    .expect("session registered");
+                live.status.set(AgentStatus::Running);
+
+                // Emit one completed tool, one in-progress bash card, and one pending tool.
+                for (id, name, status) in [
+                    ("tc_done", "read", ToolStatus::Completed),
+                    ("tc_run", "bash", ToolStatus::InProgress),
+                    ("tc_wait", "bash", ToolStatus::Pending),
+                ] {
+                    apply_event(
+                        shell,
+                        tab_id,
+                        &live,
+                        AcpEvent::ToolCall(ToolCallData {
+                            id: id.into(),
+                            title: id.into(),
+                            name: Some(name.into()),
+                            kind: None,
+                            status,
+                            output: String::new(),
+                            raw_input: None,
+                        }),
+                    );
+                }
+
+                // Clicking stop immediately settles running/pending tools to Cancelled without touching Completed.
+                cancel_turn(shell, tab_id, &live);
+                let status_of = |id: &str| {
+                    live.tool_calls
+                        .borrow()
+                        .get(id)
+                        .copied()
+                        .expect("tool present")
+                        .status
+                        .get_untracked()
+                };
+                assert_eq!(status_of("tc_done"), ToolStatus::Completed);
+                assert_eq!(status_of("tc_run"), ToolStatus::Cancelled);
+                assert_eq!(status_of("tc_wait"), ToolStatus::Cancelled);
+                assert!(!job_is_running(status_of("tc_run")));
+
+                // A late in-flight InProgress update must not restart the loader, though partial output still lands.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                        id: "tc_run".into(),
+                        title: None,
+                        name: None,
+                        kind: None,
+                        status: Some(ToolStatus::InProgress),
+                        output: Some("partial stdout".into()),
+                        raw_input: None,
+                    }),
+                );
+                assert_eq!(status_of("tc_run"), ToolStatus::Cancelled);
+                assert_eq!(
+                    live.tool_calls.borrow().get("tc_run").unwrap().output.get_untracked(),
+                    "partial stdout"
+                );
+
+                // A subsequent terminal status update (e.g. Failed) is still accepted.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                        id: "tc_run".into(),
+                        title: None,
+                        name: None,
+                        kind: None,
+                        status: Some(ToolStatus::Failed),
+                        output: None,
+                        raw_input: None,
+                    }),
+                );
+                assert_eq!(status_of("tc_run"), ToolStatus::Failed);
+
+                // Server-side TurnDone { stop_reason: cancelled } also settles any running tool.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCall(ToolCallData {
+                        id: "tc_server_cancel".into(),
+                        title: "sleep 30".into(),
+                        name: Some("bash".into()),
+                        kind: None,
+                        status: ToolStatus::InProgress,
+                        output: String::new(),
+                        raw_input: None,
+                    }),
+                );
+                apply_turn_done(shell, tab_id, &live, Some("cancelled".into()), None);
+                assert_eq!(status_of("tc_server_cancel"), ToolStatus::Cancelled);
+
+                // Turn error and process exit settle any remaining running tool to Failed.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCall(ToolCallData {
+                        id: "tc_err".into(),
+                        title: "cargo test".into(),
+                        name: Some("bash".into()),
+                        kind: None,
+                        status: ToolStatus::InProgress,
+                        output: String::new(),
+                        raw_input: None,
+                    }),
+                );
+                apply_turn_done(shell, tab_id, &live, None, Some("boom".into()));
+                assert_eq!(status_of("tc_err"), ToolStatus::Failed);
+
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCall(ToolCallData {
+                        id: "tc_exit".into(),
+                        title: "cargo build".into(),
+                        name: Some("bash".into()),
+                        kind: None,
+                        status: ToolStatus::InProgress,
+                        output: String::new(),
+                        raw_input: None,
+                    }),
+                );
+                apply_event(shell, tab_id, &live, AcpEvent::Exited { code: Some(1), stderr: String::new() });
+                assert_eq!(status_of("tc_exit"), ToolStatus::Failed);
+
+                close(tab_id);
+                app_owner.dispose();
+            }),
+        );
+    }
+
+    #[test]
+    fn reattach_restores_transcript_pending_permission_queue_and_streams_live() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        let mut call_id = 0_u32;
+        let mut run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+            call_id += 1;
+            let f = RefCell::new(Some(f));
+            let done = Rc::new(Cell::new(false));
+            let done_inner = done.clone();
+            core.apply(Op::Rust(RustOp {
+                call: call_id,
+                run: RustCall::Op(Box::new(move |_| {
+                    (f.borrow_mut().take().unwrap())();
+                    done_inner.set(true);
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .expect("rust op executes cleanly");
+            assert!(done.get(), "closure panicked inside reactive runtime");
+        };
+
+        let tab_id: u64 = 999_889;
+        let app_owner_cell: Rc<Cell<Owner>> = Rc::new(Cell::new(Owner::detached()));
+        let shell_cell: Rc<Cell<Option<Shell>>> = Rc::new(Cell::new(None));
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AcpEvent>();
+        let mock_script = "while IFS= read -r _; do :; done";
+        let (client, _local_rx) =
+            AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), mock_script.into()], None, None).unwrap();
+
+        let snapshot = AttachedSession {
+            daemon_id: "acp-42-1".into(),
+            cwd: "/tmp".into(),
+            program: "omp".into(),
+            args: vec!["acp".into()],
+            command: "omp acp".into(),
+            resolved_harness: "omp".into(),
+            acp_session_id: Some("sess_live_42".into()),
+            agent_name: Some("Oh My Pi".into()),
+            title: Some("Fix persistence".into()),
+            model: Some("claude-opus".into()),
+            modes: None,
+            commands: Vec::new(),
+            usage: Some(ContextUsage { used: 12_000, size: Some(200_000) }),
+            status: DaemonStatus::Permission,
+            last_error: None,
+            exit_code: None,
+            exit_stderr: String::new(),
+            pending_permission: Some(PermissionRequest {
+                request_id: serde_json::json!(7),
+                tool_call_id: Some("tc_1".into()),
+                title: "Permission requested".into(),
+                name: None,
+                kind: None,
+                locations: Vec::new(),
+                diffs: Vec::new(),
+                raw_input: None,
+                detail: None,
+                options: vec![PermissionOption {
+                    option_id: "allow".into(),
+                    name: "Allow".into(),
+                    kind: "allow_once".into(),
+                }],
+            }),
+            pending_elicitation: None,
+            queued_prompts: vec![DaemonQueuedPrompt {
+                id: 501,
+                text: "follow up".into(),
+                attachments: None,
+                blocks: vec![PromptBlock::Text("follow up".into())],
+                queued_at_ms: 1.0,
+            }],
+            replay: vec![
+                ReplayItem::UserPrompt { text: "make acp persist".into(), attachments: None },
+                ReplayItem::Thought { text: "designing acpd".into() },
+                ReplayItem::ToolCall {
+                    data: ToolCallData {
+                        id: "tc_1".into(),
+                        title: "Edit src/acpd.rs".into(),
+                        name: Some("edit".into()),
+                        kind: Some("edit".into()),
+                        status: ToolStatus::InProgress,
+                        output: String::new(),
+                        raw_input: None,
+                    },
+                },
+                ReplayItem::Assistant { text: "Working on it".into() },
+            ],
+        };
+
+        {
+            let app_owner_cell = app_owner_cell.clone();
+            let shell_cell = shell_cell.clone();
+            let client = client.clone();
+            run_in_core(
+                &mut core,
+                Box::new(move || {
+                    let (app_owner, shell) = create_root(|| Shell {
+                        settings: signal(Settings {
+                            directory: "/tmp".into(),
+                            home: "/tmp".into(),
+                            tabs: Vec::new(),
+                            pinned: Vec::new(),
+                            groups: Vec::new(),
+                            group_ids: Default::default(),
+                            bookmarks: Default::default(),
+                            commands: Default::default(),
+                            extra: Default::default(),
+                        }),
+                        terms: signal(Vec::new()),
+                        docs: signal(Vec::new()),
+                        webs: signal(Vec::new()),
+                        agents: signal(vec![AgentTab {
+                            id: tab_id,
+                            cwd: "/tmp".into(),
+                            program: "omp".into(),
+                            args: vec!["acp".into()],
+                            label: "omp".into(),
+                            command: "omp acp".into(),
+                            status: AgentStatus::Starting,
+                            session_id: None,
+                            daemon_session_id: Some("acp-42-1".into()),
+                            model: None,
+                            prompt: None,
+                        }]),
+                        changes: signal(Vec::new()),
+                        settings_tab: signal(None),
+                        columns: signal(HashMap::new()),
+                        statuses: signal(HashMap::new()),
+                        sidebar_open: signal(true),
+                        collapse: signal(Collapse::default()),
+                        collapse_tick: signal(0),
+                        panes_overlay: signal(false),
+                        focus_pending: signal(false),
+                        key_terminal: signal(None),
+                        run_id: signal(0),
+                    });
+                    app_owner_cell.set(app_owner);
+                    shell_cell.set(Some(shell));
+
+                    attach(shell, tab_id, client, snapshot, rx);
+
+                    let live = SESSIONS.with(|s| s.borrow().get(&tab_id).cloned()).expect("attached");
+                    assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+                    assert_eq!(live.entries.get_untracked().len(), 4);
+                    assert_eq!(live.queued_prompts.get_untracked().len(), 1);
+                    assert_eq!(live.queued_prompts.get_untracked()[0].text, "follow up");
+                    let perm = live.permission.get_untracked().expect("permission restored");
+                    assert_eq!(perm.title, "Edit src/acpd.rs");
+                    assert_eq!(perm.name.as_deref(), Some("edit"));
+
+                    let tab = shell.agent(tab_id).expect("tab exists");
+                    assert_eq!(tab.session_id.as_deref(), Some("sess_live_42"));
+                    assert_eq!(tab.daemon_session_id.as_deref(), Some("acp-42-1"));
+                    assert_eq!(tab.label, "Fix persistence");
+                    assert_eq!(tab.prompt.as_deref(), Some("make acp persist"));
+                    assert_eq!(tab.status, AgentStatus::Permission);
+                }),
+            );
+        }
+
+        // Stream a live completion + daemon-dispatched queued prompt after reattach.
+        tx.send(AcpEvent::TextChunk(" — all done!".into())).unwrap();
+        tx.send(AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None }).unwrap();
+        tx.send(AcpEvent::QueuedPromptDispatched {
+            queued_id: 501,
+            text: "follow up".into(),
+            attachments: None,
+        })
+        .unwrap();
+
+        for _ in 0..20 {
+            core.run_component_tasks();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let app_owner = app_owner_cell.get();
+        let shell = shell_cell.get().unwrap();
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                let live = SESSIONS.with(|s| s.borrow().get(&tab_id).cloned()).expect("attached");
+                assert_eq!(live.status.get_untracked(), AgentStatus::Running);
+                assert!(live.queued_prompts.get_untracked().is_empty());
+                assert!(live.permission.get_untracked().is_none());
+                assert_eq!(shell.agent(tab_id).unwrap().prompt.as_deref(), Some("follow up"));
+                close(tab_id);
+                app_owner.dispose();
+            }),
+        );
     }
 }

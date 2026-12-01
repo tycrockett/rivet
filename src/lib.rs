@@ -4,6 +4,7 @@
 //! directory (`settings.rs`).
 
 mod acp;
+pub mod acpd;
 mod agent_tab;
 mod changes;
 mod collapse;

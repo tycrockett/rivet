@@ -1519,6 +1519,7 @@ mod tests {
             command: "omp acp".into(),
             status: AgentStatus::Starting,
             session_id: None,
+            daemon_session_id: None,
             model: None,
             prompt: None,
         };

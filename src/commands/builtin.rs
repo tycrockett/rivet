@@ -372,8 +372,7 @@ pub fn settings(ctx: &Ctx) -> Result {
 
 /// `rivet` (or shortcut `r`) `[agent [args...]]` opens a native ACP agent tab in the active column.
 pub fn rivet(ctx: &Ctx) -> Result {
-    let default_cmd = crate::acp::default_command_of(&ctx.settings);
-    let spec = crate::acp::parse_command_with_default(&ctx.args, default_cmd.as_deref());
+    let spec = crate::acp::parse_command_with_settings(&ctx.args, &ctx.settings);
     ctx.shell.open_agent(ctx.directory.clone(), spec);
     Ok(())
 }
