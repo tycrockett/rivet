@@ -36,7 +36,7 @@ use crate::{
     notes, ports,
     prs::{self, Badge, Pr},
     settings::{Settings, Tab},
-    state::{Shell, shell},
+    state::{AgentStatus, AgentTab, Shell, shell},
     workspace::{self, Action, bucket_by_group, group_home, numbered_rows},
 };
 
@@ -126,18 +126,25 @@ impl Live {
         });
     }
 
-    /// The terminals of `paths`, summed up for a collapsed heading
-    /// (`termSummary`): how many, the busiest status (agent, working,
+    /// The terminals and ACP agents of `paths`, summed up for a collapsed
+    /// heading (`termSummary`): how many, the busiest status (agent, working,
     /// idle), and whether one waits for the user.
     fn summary(self, shell: Shell, paths: &[String]) -> Option<(usize, String, bool)> {
         let ids: Vec<u64> = shell.terms.with(|t| t.iter().filter(|t| paths.contains(&t.cwd)).map(|t| t.id).collect());
-        if ids.is_empty() {
+        let agent_statuses: Vec<AgentStatus> =
+            shell.agents.with(|a| a.iter().filter(|a| paths.contains(&a.cwd)).map(|a| a.status).collect());
+        let total = ids.len() + agent_statuses.len();
+        if total == 0 {
             return None;
         }
         self.terms.with(|m| {
             let of = |s: &str| ids.iter().any(|id| m.get(id).is_some_and(|t| t.status == s));
-            let status = if of("agent") { "agent" } else if of("working") { "working" } else { "idle" };
-            Some((ids.len(), status.to_owned(), ids.iter().any(|id| m.get(id).is_some_and(|t| t.needs_input))))
+            let has_agent = of("agent") || agent_statuses.iter().any(|&s| s == AgentStatus::Running);
+            let has_working = of("working") || agent_statuses.iter().any(|&s| s == AgentStatus::Starting);
+            let waiting = ids.iter().any(|id| m.get(id).is_some_and(|t| t.needs_input))
+                || agent_statuses.iter().any(|&s| s == AgentStatus::Permission);
+            let status = if has_agent { "agent" } else if has_working { "working" } else { "idle" };
+            Some((total, status.to_owned(), waiting))
         })
     }
 }
@@ -145,15 +152,38 @@ impl Live {
 /// A terminal's color (`termBg`; `WAITING_CYAN` while it waits for you).
 fn status_color(status: &str, needs_input: bool) -> Hsla {
     let hex = if needs_input {
-        0x39c5cf
+        WAITING_CYAN
     } else {
         match status {
-            "agent" => 0x98c379,
+            "agent" => PULSE,
             "working" => crate::theme::current().vars.accent,
             _ => 0xe5c07b,
         }
     };
     rgb(hex).into()
+}
+
+/// An ACP agent tab's badge color, matching [`status_color`] for terminals
+/// running agents like `omp`.
+fn agent_status_color(status: AgentStatus) -> Hsla {
+    let hex = match status {
+        AgentStatus::Permission => WAITING_CYAN,
+        AgentStatus::Running => PULSE,
+        AgentStatus::Starting => crate::theme::current().vars.accent,
+        AgentStatus::Idle => 0xe5c07b,
+        AgentStatus::Exited => crate::theme::current().vars.fg_faint,
+    };
+    rgb(hex).into()
+}
+
+/// Pulse-dot color around an ACP agent chip's badge while active or awaiting
+/// permission.
+fn agent_pulse_color(status: AgentStatus) -> Option<u32> {
+    match status {
+        AgentStatus::Permission => Some(WAITING_CYAN),
+        AgentStatus::Running => Some(PULSE),
+        AgentStatus::Starting | AgentStatus::Idle | AgentStatus::Exited => None,
+    }
 }
 
 /// The 12pt square a terminal chip or a collapsed heading leads with, in
@@ -926,11 +956,13 @@ fn status_dot(shell: Shell, path: String) -> impl IntoElement {
         .opacity(move || if shown().is_some() { 1.0_f32 } else { 0.0 })
 }
 
-/// A chip per terminal open in `path`, led by its status square
-/// (`TerminalChip`), then the PR chip; a terminal chip's click shows it.
+/// A chip per terminal and `/r` ACP agent tab open in `path`, led by its
+/// status square (`TerminalChip`), then the PR chip; a chip's click shows it.
 fn chips(shell: Shell, live: Live, path: String, list: ElementRef) -> impl IntoElement {
+    let agent_path = path.clone();
     let pr_path = path.clone();
     let items = move || shell.terms_of(&path);
+    let agent_items = move || shell.agents_of(&agent_path);
     // Inside the row's card (its 8pt margin), lined up under the name.
     view()
         .pl(px(22.0))
@@ -988,6 +1020,36 @@ fn chips(shell: Shell, live: Live, path: String, list: ElementRef) -> impl IntoE
                     .flex_shrink(1.0)
                     .min_w(px(0.0))
                     .text_color(move || if shown() { theme().sidebar_foreground } else { theme().muted_foreground }),
+                );
+            hints::hint(chip, "workspaces", Opts::default(), Some(list), open)
+        }))
+        .child(each(agent_items, |a| a.id, move |agent, _| {
+            let id = agent.get_untracked().id;
+            let cwd = agent.get_untracked().cwd;
+            let shown = move || shell.shown(&cwd) == Some(id);
+            let go = agent.get_untracked().cwd;
+            let open = move || {
+                shell.show(id);
+                commands::submit(shell, format!("cd {go} --absolute"));
+            };
+            let chip = view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .h(px(20.0))
+                .min_w(px(0.0))
+                .on_press(open.clone())
+                .child(pulsing(
+                    badge(move || agent_status_color(agent.get().status), "◈"),
+                    move || agent_pulse_color(agent.get().status),
+                ))
+                .child(
+                    text(move || agent_chip_label(&agent.get()))
+                        .text_xs()
+                        .number_of_lines(1)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .text_color(move || if shown() { theme().sidebar_foreground } else { theme().muted_foreground }),
                 );
             hints::hint(chip, "workspaces", Opts::default(), Some(list), open)
         }))
@@ -1200,6 +1262,30 @@ fn chip_label(title: &str, label: &str) -> String {
     parts.extend(label.split(" · ").map(str::trim).filter(|p| !title.ends_with(p)));
     parts.retain(|p| !p.is_empty());
     crate::paths::tilde(&parts.join(" · "))
+}
+
+/// Label for a `/r` ACP agent workspace chip, mirroring `omp` terminal chips:
+/// `<title/agent> · <latest prompt>` (or live status when no prompt has been
+/// sent yet).
+fn agent_chip_label(agent: &AgentTab) -> String {
+    let prompt = agent.prompt.as_deref().unwrap_or("");
+    let base = chip_label(&agent.label, prompt);
+    if !prompt.trim().is_empty() {
+        return base;
+    }
+    let suffix = match agent.status {
+        AgentStatus::Starting => Some("starting"),
+        AgentStatus::Running => Some("working"),
+        AgentStatus::Permission => Some("waiting"),
+        AgentStatus::Exited => Some("exited"),
+        AgentStatus::Idle => None,
+    };
+    match (base.is_empty(), suffix) {
+        (true, Some(s)) => s.to_owned(),
+        (true, None) => "idle".to_owned(),
+        (false, Some(s)) => format!("{base} · {s}"),
+        (false, None) => base,
+    }
 }
 
 /// The strip's foot: the current directory's `branch · repo`, and at its
@@ -1420,5 +1506,42 @@ mod tests {
         assert_eq!(remove_group_hint(2, false, 1, 0), "Remove it, ungroup its 2 tabs, delete its 1 memory");
         assert_eq!(remove_group_hint(0, true, 0, 2), "Remove it, close its home (the worktree stays), delete its 2 notes");
         assert_eq!(remove_group_hint(1, false, 3, 1), "Remove it, ungroup its 1 tab, delete its 3 memories and 1 note");
+    }
+
+    #[test]
+    fn agent_workspace_chip_mirrors_omp_chip_label_and_pulse() {
+        let mut a = AgentTab {
+            id: 1,
+            cwd: "/repo".into(),
+            program: "omp".into(),
+            args: vec!["acp".into()],
+            label: "Oh My Pi".into(),
+            command: "omp acp".into(),
+            status: AgentStatus::Starting,
+            session_id: None,
+            model: None,
+            prompt: None,
+        };
+        assert_eq!(agent_chip_label(&a), "Oh My Pi · starting");
+        assert_eq!(agent_pulse_color(a.status), None);
+
+        a.status = AgentStatus::Idle;
+        assert_eq!(agent_chip_label(&a), "Oh My Pi");
+        assert_eq!(agent_pulse_color(a.status), None);
+
+        a.status = AgentStatus::Running;
+        assert_eq!(agent_chip_label(&a), "Oh My Pi · working");
+        assert_eq!(agent_pulse_color(a.status), Some(PULSE));
+
+        a.prompt = Some("add context usage progress bar".into());
+        assert_eq!(agent_chip_label(&a), "Oh My Pi · add context usage progress bar");
+
+        a.status = AgentStatus::Permission;
+        assert_eq!(agent_pulse_color(a.status), Some(WAITING_CYAN));
+
+        a.status = AgentStatus::Exited;
+        a.prompt = None;
+        assert_eq!(agent_chip_label(&a), "Oh My Pi · exited");
+        assert_eq!(agent_pulse_color(a.status), None);
     }
 }

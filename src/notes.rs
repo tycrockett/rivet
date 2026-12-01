@@ -226,7 +226,7 @@ pub fn provide(shell: Shell) -> Notes {
     set_interval(Duration::from_millis(3000), move || tick.update(|n| *n += 1));
     effect(move || {
         tick.get();
-        if notes.agents.with(Vec::is_empty) {
+        if notes.agents.with(Vec::is_empty) && shell.agents.with(Vec::is_empty) {
             return;
         }
         let prev = notes.notes.get_untracked();
@@ -276,11 +276,13 @@ fn color(c: u32) -> Hsla {
     rgb(c).into()
 }
 
-/// The strip under terminal `id`, whose shell runs in `cwd`.
-pub fn strip(shell: Shell, id: u64, session_id: String, cwd: String) -> impl IntoElement {
+/// The strip under terminal or ACP agent tab `id`, whose session runs in `cwd`.
+/// `session_id` is `Some` for a PTY terminal and `None` for a native ACP agent tab.
+pub fn strip(shell: Shell, id: u64, session_id: Option<String>, cwd: String) -> impl IntoElement {
     let state = notes();
     let width = signal(0.0_f32);
-    let is_agent = move || state.agents.with(|o| o.contains(&id));
+    let is_acp = session_id.is_none();
+    let is_agent = move || is_acp || state.agents.with(|o| o.contains(&id));
     let group = {
         let cwd = cwd.clone();
         move || shell.settings.with(|s| group_at(s, &cwd))
@@ -290,12 +292,19 @@ pub fn strip(shell: Shell, id: u64, session_id: String, cwd: String) -> impl Int
         move || -> Vec<Memory> { group().and_then(|g| state.memories.with(|m| m.get(&g).cloned())).unwrap_or_default() }
     };
     let items = {
-        let (group, group_memories) = (group.clone(), group_memories.clone());
+        let (group, group_memories, cwd_match) = (group.clone(), group_memories.clone(), cwd.clone());
         move || -> Vec<Item> {
-            let handle = hub::targets(shell)
-                .into_iter()
-                .find(|t| t.kind == TargetKind::Terminal && t.members[0].session_id.as_deref() == Some(session_id.as_str()))
-                .map(|t| t.handle);
+            let handle = if let Some(sid) = session_id.as_deref() {
+                hub::targets(shell)
+                    .into_iter()
+                    .find(|t| t.kind == TargetKind::Terminal && t.members[0].session_id.as_deref() == Some(sid))
+                    .map(|t| t.handle)
+            } else {
+                hub::targets(shell)
+                    .into_iter()
+                    .find(|t| t.kind == TargetKind::Workspace && t.path.as_deref() == Some(cwd_match.as_str()))
+                    .map(|t| t.handle)
+            };
             let mine = |m: &[String]| {
                 handle.as_ref().is_some_and(|h| m.contains(h) || m.iter().any(|x| Some(x.as_str()) == h.split('/').next()))
             };
@@ -444,12 +453,12 @@ fn note_actions(shell: Shell, id: u64, cwd: &str, note: &Note, group: Option<&st
     let (cwd_new, cwd_open) = (cwd.to_owned(), cwd.to_owned());
     let mut items = vec![
         MenuItem::new("Inject and remove").on_select(move || {
-            if inject(id, &p1) {
+            if inject(shell, id, &p1) {
                 remove(&p1);
             }
         }),
         MenuItem::new("Inject").on_select(move || {
-            inject(id, &p2);
+            inject(shell, id, &p2);
         }),
         MenuItem::new("Inject into new agent").on_select(move || inject_into_new_agent(shell, id, &cwd_new, &p3)),
         MenuItem::new("Open").on_select(move || shell.open_editable(cwd_open.clone(), p4.clone())),
@@ -498,9 +507,13 @@ fn more_menu(shell: Shell, id: u64, cwd: &str, hidden: &[Item], memories: Vec<Me
     let _ = popup_menu(items);
 }
 
-/// Pastes the note into terminal `id`'s prompt without submitting it.
-fn inject(id: u64, path: &str) -> bool {
+/// Pastes the note into terminal `id`'s prompt (or attaches it to ACP tab `id`'s composer) without submitting it.
+fn inject(shell: Shell, id: u64, path: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else { return false };
+    if shell.agent(id).is_some() {
+        let name = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "note".into());
+        return crate::agent_tab::attach_note(id, &name, &text);
+    }
     state::paste(id, text.trim_end());
     state::focus_terminal(id);
     true
@@ -539,6 +552,18 @@ fn remove(path: &str) {
 fn inject_into_new_agent(shell: Shell, like: u64, cwd: &str, path: &str) {
     let Ok(text) = std::fs::read_to_string(path) else { return };
     let text = text.trim_end().to_owned();
+    if let Some(agent) = shell.agent(like) {
+        let name = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "note".into());
+        let spec = crate::acp::CommandSpec {
+            program: agent.program,
+            args: agent.args,
+            label: agent.label,
+            display: agent.command,
+        };
+        let new_id = shell.open_agent(cwd.to_owned(), spec);
+        crate::agent_tab::attach_note(new_id, &name, &text);
+        return;
+    }
     let status = engine::terminal_status(like);
     let command = match (status.harness(), status.agent) {
         (Some(h), _) => engine::fleet::start_command(shell, h),

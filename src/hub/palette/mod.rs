@@ -345,6 +345,13 @@ impl Env {
                 let rest = rest.to_owned();
                 return Plan::sends(say, move || env.run_or_close(rest.clone())).echoed();
             }
+            if commands::canonical(word) == "rivet" {
+                let parsed = commands::parse(rest);
+                let default_cmd = crate::acp::default_command_setting(self.shell);
+                let spec = crate::acp::parse_command_with_default(&parsed.args, default_cmd.as_deref());
+                let rest = rest.to_owned();
+                return Plan::sends(format!("opens {}", spec.display), move || env.run_or_close(rest.clone())).echoed();
+            }
             if self.registry.iter().any(|r| r == word) {
                 let rest = rest.to_owned();
                 return Plan::sends(format!("runs {word}"), move || env.run_or_close(rest.clone())).echoed();
@@ -469,7 +476,11 @@ fn frame_color(shell: Shell) -> u32 {
 /// The slash menu: the registry then custom commands, the order `/`
 /// resolves in (`menu`).
 fn slash_menu(shell: Shell) -> (Vec<String>, Vec<Item>) {
-    let registry: Vec<String> = REGISTRY.iter().map(|c| c.name.to_owned()).chain(["git".to_owned()]).collect();
+    let registry: Vec<String> = REGISTRY
+        .iter()
+        .map(|c| c.name.to_owned())
+        .chain(["r".to_owned(), "git".to_owned()])
+        .collect();
     let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<Item> = Vec::new();
     let mut add = |keyword: String, hint: String| {

@@ -84,6 +84,7 @@ pub const REGISTRY: &[Command] = &[
     cmd("todo", Kind::BuiltIn, false),
     cmd("terminal", Kind::BuiltIn, true),
     cmd("browser", Kind::BuiltIn, true),
+    cmd("rivet", Kind::BuiltIn, true),
     cmd("trace", Kind::Git, true),
     cmd("edit", Kind::BuiltIn, false),
     cmd("notes", Kind::BuiltIn, true),
@@ -103,12 +104,20 @@ pub fn is_nav(cmd: &str) -> bool {
     matches!(cmd.split_whitespace().next().unwrap_or("").to_lowercase().as_str(), "cd" | ".." | "mkdir")
 }
 
+/// Resolves built-in command shortcuts to their canonical registry name (`/r` → `/rivet`).
+pub fn canonical(name: &str) -> &str {
+    match name {
+        "r" => "rivet",
+        _ => name,
+    }
+}
+
 /// Commands that show nothing in the palette, so it closes once they ran
 /// (`NON_RESULT_COMMANDS`).
 pub fn is_non_result(input: &str) -> bool {
     const NON_RESULT: &[&str] = &[
         "cd", "..", "terminal", "close", "edit", "notes", "snippets", "ai", "open", "browser", "diff",
-        "app", "repo", "mkdir", "clear",
+        "app", "repo", "mkdir", "clear", "rivet",
     ];
     let trimmed = input.trim();
     let first = trimmed.split_whitespace().next().unwrap_or("").to_lowercase();
@@ -118,7 +127,7 @@ pub fn is_non_result(input: &str) -> bool {
     if first == "notes" && trimmed.contains("--list") {
         return false;
     }
-    NON_RESULT.contains(&first.as_str())
+    NON_RESULT.contains(&canonical(first.as_str()))
         || first.starts_with(':')
         || trimmed == "bm"
         || trimmed == "settings"
@@ -288,7 +297,7 @@ pub fn submit(shell: Shell, input: String) {
 }
 
 async fn execute(ctx: &Ctx) -> Result<(), String> {
-    let name = ctx.command.as_str();
+    let name = canonical(ctx.command.as_str());
     if let Some(command) = name.strip_prefix(':') {
         return builtin::direct(ctx, command).await;
     }
@@ -342,6 +351,7 @@ async fn execute(ctx: &Ctx) -> Result<(), String> {
         "terminal" => builtin::terminal(ctx),
         "diff" => builtin::diff(ctx),
         "browser" => builtin::browser(ctx),
+        "rivet" => builtin::rivet(ctx),
         "pwd" => {
             ctx.add("pwd", ctx.directory.clone());
             Ok(())
@@ -374,5 +384,16 @@ mod tests {
         assert!(is_non_result(":ls"));
         assert!(!is_non_result("bm list"));
         assert!(!is_non_result("pwd"));
+        assert!(is_non_result("rivet"));
+        assert!(is_non_result("r"));
+        assert!(is_non_result("r omp"));
+        assert!(is_non_result("r rho"));
+    }
+
+    #[test]
+    fn canonical_maps_r_shortcut_to_rivet() {
+        assert_eq!(canonical("r"), "rivet");
+        assert_eq!(canonical("rivet"), "rivet");
+        assert_eq!(canonical("status"), "status");
     }
 }

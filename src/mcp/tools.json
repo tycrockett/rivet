@@ -427,5 +427,109 @@
         "cwd"
       ]
     }
+  },
+  {
+    "name": "listNotes",
+    "description": "List rivet notes (global and/or the caller workspace's Rivet group), newest edit first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string",
+          "description": "Working directory used to identify your Rivet group (optional for native ACP agent tabs)."
+        },
+        "group": {
+          "type": "string",
+          "description": "Explicit Rivet group name to list group notes from."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "all",
+            "global",
+            "group"
+          ],
+          "description": "Which notes to include: \"all\" (default), \"global\", or \"group\"."
+        }
+      }
+    }
+  },
+  {
+    "name": "readNote",
+    "description": "Read the full markdown content of a rivet note by name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The note's name (with or without .md)."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory used to identify your Rivet group (optional for native ACP agent tabs)."
+        },
+        "group": {
+          "type": "string",
+          "description": "Explicit Rivet group name when reading a group note."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "global",
+            "group"
+          ],
+          "description": "Optional scope; omitted checks your group's notes first, then global."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "listGroupMemories",
+    "description": "List and read all shared memories saved for your workspace's Rivet group (or a named group).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string",
+          "description": "Working directory used to identify your Rivet group (optional for native ACP agent tabs)."
+        },
+        "group": {
+          "type": "string",
+          "description": "Explicit Rivet group name."
+        }
+      }
+    }
+  },
+  {
+    "name": "saveGroupMemory",
+    "description": "Save or update a shared memory for your workspace's Rivet group (stored as <name>.md in the group's memories folder and shared across all sessions in the group).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Short memory title (saved as <name>.md, no slashes)."
+        },
+        "text": {
+          "type": "string",
+          "description": "Markdown body of the memory."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory used to identify your Rivet group (optional for native ACP agent tabs)."
+        },
+        "group": {
+          "type": "string",
+          "description": "Explicit Rivet group name."
+        }
+      },
+      "required": [
+        "name",
+        "text"
+      ]
+    }
   }
 ]

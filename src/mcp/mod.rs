@@ -39,7 +39,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::{hub::engine::spawn_root, state::Shell};
 
 /// Fixed, because `claude mcp add`, `codex mcp add` and omp's `mcp.json` store a literal URL.
-const PORT: u16 = 41779;
+pub const PORT: u16 = 41779;
 /// How long to wait before binding the port again when another process holds it.
 const RETRY: Duration = Duration::from_secs(5);
 /// How long a tool call may take before its caller is told it timed out.
@@ -54,9 +54,24 @@ const TOOLS_JSON: &str = include_str!("tools.json");
 /// A tool's answer: its text, or an error the caller sees as `isError`.
 pub type ToolResult = Result<String, String>;
 
+/// Identity attached by Rivet when an ACP agent tab connects to Rivet's MCP server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Caller {
+    pub agent_tab_id: Option<u64>,
+}
+
+/// HTTP MCP server config Rivet hands to an ACP agent tab in `session/new`.
+pub fn acp_server_for_tab(tab_id: u64) -> crate::acp::McpServerConfig {
+    crate::acp::McpServerConfig {
+        name: "rivet".into(),
+        url: format!("http://127.0.0.1:{PORT}/mcp?tab={tab_id}"),
+        headers: vec![("X-Rivet-Tab".into(), tab_id.to_string())],
+    }
+}
 struct Call {
     name: String,
     args: Value,
+    caller: Caller,
     reply: mpsc::SyncSender<ToolResult>,
 }
 
@@ -75,13 +90,13 @@ pub fn start(shell: Shell) {
 async fn serve_calls(shell: Shell, mut rx: UnboundedReceiver<Call>) {
     while let Some(call) = rx.recv().await {
         spawn_root(async move {
-            let result = dispatch(shell, &call.name, &call.args).await;
+            let result = dispatch(shell, call.caller, &call.name, &call.args).await;
             let _ = call.reply.send(result);
         });
     }
 }
 
-async fn dispatch(shell: Shell, name: &str, args: &Value) -> ToolResult {
+async fn dispatch(shell: Shell, caller: Caller, name: &str, args: &Value) -> ToolResult {
     if let Some(r) = workspace::call(shell, name, args).await {
         return r;
     }
@@ -91,7 +106,7 @@ async fn dispatch(shell: Shell, name: &str, args: &Value) -> ToolResult {
     if let Some(r) = editor::call(shell, name, args).await {
         return r;
     }
-    if let Some(r) = notes::call(shell, name, args).await {
+    if let Some(r) = notes::call(shell, caller, name, args).await {
         return r;
     }
     if let Some(r) = web::call(shell, name, args).await {
@@ -125,6 +140,7 @@ struct Request {
     method: String,
     path: String,
     origin: Option<String>,
+    tab_id: Option<u64>,
     body: Vec<u8>,
 }
 
@@ -150,12 +166,13 @@ fn connection(stream: TcpStream, tx: &UnboundedSender<Call>) -> std::io::Result<
         let err = json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } });
         return respond(&mut out, 400, "Bad Request", Some(&err));
     };
+    let caller = Caller { agent_tab_id: req.tab_id.or_else(|| query_tab_id(&req.path)) };
     let reply = match msg {
         Value::Array(batch) => {
-            let replies: Vec<Value> = batch.iter().filter_map(|m| handle(m, tx)).collect();
+            let replies: Vec<Value> = batch.iter().filter_map(|m| handle(m, caller, tx)).collect();
             (!replies.is_empty()).then_some(Value::Array(replies))
         }
-        m => handle(&m, tx),
+        m => handle(&m, caller, tx),
     };
     match reply {
         Some(body) => respond(&mut out, 200, "OK", Some(&body)),
@@ -171,7 +188,7 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
     let mut parts = line.split_whitespace();
     let (Some(method), Some(path)) = (parts.next(), parts.next()) else { return Ok(None) };
     let (method, path) = (method.to_owned(), path.to_owned());
-    let (mut length, mut origin) = (0usize, None);
+    let (mut length, mut origin, mut tab_id) = (0usize, None, None);
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -187,6 +204,8 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
             length = value.parse().unwrap_or(0);
         } else if key.eq_ignore_ascii_case("origin") {
             origin = Some(value.to_owned());
+        } else if key.eq_ignore_ascii_case("x-rivet-tab") {
+            tab_id = value.parse::<u64>().ok();
         }
     }
     if length > MAX_BODY {
@@ -194,7 +213,14 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, origin, body }))
+    Ok(Some(Request { method, path, origin, tab_id, body }))
+}
+
+fn query_tab_id(path: &str) -> Option<u64> {
+    let query = path.split_once('?')?.1;
+    query
+        .split('&')
+        .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "tab").and_then(|(_, v)| v.parse::<u64>().ok()))
 }
 
 /// `http://localhost:…`, `http://127.0.0.1:…`, `http://[::1]:…`; a page
@@ -218,13 +244,13 @@ fn respond(out: &mut TcpStream, status: u16, reason: &str, body: Option<&Value>)
 }
 
 /// One JSON-RPC message: its response, or `None` for a notification.
-fn handle(msg: &Value, tx: &UnboundedSender<Call>) -> Option<Value> {
+fn handle(msg: &Value, caller: Caller, tx: &UnboundedSender<Call>) -> Option<Value> {
     let id = msg.get("id").filter(|id| !id.is_null())?.clone();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let result = match msg.get("method").and_then(Value::as_str).unwrap_or("") {
         "initialize" => Ok(initialize(&params)),
         "tools/list" => Ok(tools_list()),
-        "tools/call" => tool_call(&params, tx).map(|r| match r {
+        "tools/call" => tool_call(&params, caller, tx).map(|r| match r {
             Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
             Err(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),
         }),
@@ -256,7 +282,7 @@ fn tools_list() -> Value {
 /// Hands a call to the engine thread and waits for its answer. The outer
 /// `Err` is a JSON-RPC error (no engine, timed out); the inner one is the
 /// tool's own.
-fn tool_call(params: &Value, tx: &UnboundedSender<Call>) -> Result<ToolResult, String> {
+fn tool_call(params: &Value, caller: Caller, tx: &UnboundedSender<Call>) -> Result<ToolResult, String> {
     let name = params.get("name").and_then(Value::as_str).ok_or("tools/call needs a name")?.to_owned();
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let timeout = if matches!(name.as_str(), "runCommand" | "createWorktrees" | "tack") {
@@ -266,7 +292,7 @@ fn tool_call(params: &Value, tx: &UnboundedSender<Call>) -> Result<ToolResult, S
         TIMEOUT
     };
     let (reply, answer) = mpsc::sync_channel(1);
-    tx.send(Call { name: name.clone(), args, reply }).map_err(|_| "Rivet is shutting down".to_owned())?;
+    tx.send(Call { name: name.clone(), args, caller, reply }).map_err(|_| "Rivet is shutting down".to_owned())?;
     answer.recv_timeout(timeout).map_err(|_| format!("{name} timed out after {}s", timeout.as_secs()))
 }
 
@@ -294,5 +320,22 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), tools.len());
+    }
+
+    #[test]
+    fn parses_tab_id_from_query_string() {
+        assert_eq!(query_tab_id("/mcp?tab=42"), Some(42));
+        assert_eq!(query_tab_id("/mcp?foo=bar&tab=7&baz=1"), Some(7));
+        assert_eq!(query_tab_id("/mcp"), None);
+        assert_eq!(query_tab_id("/mcp?tab=abc"), None);
+    }
+
+    #[test]
+    fn read_request_extracts_rivet_tab_header_and_query() {
+        let raw = b"POST /mcp?tab=9 HTTP/1.1\r\nHost: 127.0.0.1:41779\r\nX-Rivet-Tab: 42\r\nContent-Length: 2\r\n\r\n{}";
+        let mut cursor = std::io::Cursor::new(&raw[..]);
+        let req = read_request(&mut cursor).unwrap().unwrap();
+        assert_eq!(req.tab_id, Some(42));
+        assert_eq!(query_tab_id(&req.path), Some(9));
     }
 }

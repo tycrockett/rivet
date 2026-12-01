@@ -118,6 +118,45 @@ pub struct Web {
     pub inspected: u64,
 }
 
+/// Lifecycle state of a native ACP agent tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStatus {
+    Starting,
+    Idle,
+    Running,
+    Permission,
+    Exited,
+}
+
+impl AgentStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Permission => "permission",
+            Self::Exited => "exited",
+        }
+    }
+}
+
+/// A native ACP agent tab opened in a workspace's columns (`/rivet`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentTab {
+    pub id: u64,
+    pub cwd: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub label: String,
+    pub command: String,
+    pub status: AgentStatus,
+    pub session_id: Option<String>,
+    pub model: Option<String>,
+    /// Short preview of the latest user prompt sent in this session, for its
+    /// workspace strip chip.
+    pub prompt: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 pub struct Shell {
     pub settings: Signal<Settings>,
@@ -126,6 +165,8 @@ pub struct Shell {
     pub docs: Signal<Vec<Doc>>,
     /// The web tabs, every workspace's.
     pub webs: Signal<Vec<Web>>,
+    /// The native ACP agent tabs, every workspace's.
+    pub agents: Signal<Vec<AgentTab>>,
     /// The Changes tabs open in columns, one per workspace at most.
     pub changes: Signal<Vec<Changes>>,
     /// The Settings tab, and the workspace whose columns hold it.
@@ -215,6 +256,7 @@ pub fn provide() -> Shell {
         terms: signal(Vec::new()),
         docs: signal(Vec::new()),
         webs: signal(Vec::new()),
+        agents: signal(Vec::new()),
         changes: signal(Vec::new()),
         settings_tab: signal(None),
         columns: signal(HashMap::new()),
@@ -258,10 +300,14 @@ fn restore_terminals(shell: Shell) {
     };
     let sessions = match Pty::list() {
         Ok(sessions) => sessions,
-        Err(e) => return eprintln!("rivet: no pty daemon, terminals not restored: {e}"),
+        Err(e) => {
+            eprintln!("rivet: no pty daemon, terminals not restored: {e}");
+            Vec::new()
+        }
     };
     let alive: HashSet<&str> = sessions.iter().filter(|s| s.alive).map(|s| s.session_id.as_str()).collect();
-    let mut kept: HashSet<String> = HashSet::new();
+    let mut kept_terms: HashSet<String> = HashSet::new();
+    let mut kept_agents: usize = 0;
     let mut restored = HashMap::new();
     for ws in layout.workspaces {
         let mut cols = Columns::default();
@@ -269,15 +315,46 @@ fn restore_terminals(shell: Shell) {
         for (index, col) in ws.columns.iter().enumerate() {
             let mut ids = Vec::new();
             let mut shown = None;
+            let term_map: HashMap<&str, &saved::SavedTerm> = col.terminals.iter().map(|t| (t.session_id.as_str(), t)).collect();
+            let agent_map: HashMap<&str, &saved::SavedAgent> = col.agents.iter().map(|a| (a.key.as_str(), a)).collect();
+            let mut seen_keys: HashSet<&str> = HashSet::new();
+            let mut ordered: Vec<&str> = col.tab_order.iter().map(String::as_str).collect();
             for t in &col.terminals {
-                if !alive.contains(t.session_id.as_str()) || !kept.insert(t.session_id.clone()) {
+                ordered.push(t.session_id.as_str());
+            }
+            for a in &col.agents {
+                ordered.push(a.key.as_str());
+            }
+            for key in ordered {
+                if !seen_keys.insert(key) {
                     continue;
                 }
-                let Ok((pty, attached, output)) = Pty::attach(&t.session_id) else { continue };
-                if col.shown.as_deref() == Some(&t.session_id) {
-                    shown = Some(ids.len());
+                if let Some(t) = term_map.get(key) {
+                    if !alive.contains(t.session_id.as_str()) || !kept_terms.insert(t.session_id.clone()) {
+                        continue;
+                    }
+                    let Ok((pty, attached, output)) = Pty::attach(&t.session_id) else { continue };
+                    if col.shown.as_deref() == Some(t.session_id.as_str()) {
+                        shown = Some(ids.len());
+                    }
+                    ids.push(shell.adopt(pty, output, &t.cwd, t.title.clone(), attached.last_output_at, attached.replay));
+                } else if let Some(a) = agent_map.get(key) {
+                    if !Path::new(&a.cwd).is_dir() {
+                        continue;
+                    }
+                    if col.shown.as_deref() == Some(a.key.as_str()) {
+                        shown = Some(ids.len());
+                    }
+                    ids.push(shell.adopt_agent(
+                        a.cwd.clone(),
+                        a.program.clone(),
+                        a.args.clone(),
+                        a.label.clone(),
+                        a.command.clone(),
+                        a.session_id.clone(),
+                    ));
+                    kept_agents += 1;
                 }
-                ids.push(shell.adopt(pty, output, &t.cwd, t.title.clone(), attached.last_output_at, attached.replay));
             }
             let Some((&first, rest)) = ids.split_first() else { continue };
             cols.add(first, true);
@@ -305,18 +382,18 @@ fn restore_terminals(shell: Shell) {
             restored.insert(ws.cwd, cols);
         }
     }
-    let unsaved: Vec<&pty::SessionInfo> = sessions.iter().filter(|s| s.alive && !kept.contains(&s.session_id)).collect();
+    let unsaved: Vec<&pty::SessionInfo> = sessions.iter().filter(|s| s.alive && !kept_terms.contains(&s.session_id)).collect();
     for s in unsaved {
         let Ok((pty, attached, output)) = Pty::attach(&s.session_id) else { continue };
         let id = shell.adopt(pty, output, &s.cwd, String::new(), attached.last_output_at, attached.replay);
         restored.entry(s.cwd.clone()).or_insert_with(Columns::default).add(id, true);
-        kept.insert(s.session_id.clone());
+        kept_terms.insert(s.session_id.clone());
     }
     shell.columns.set(restored);
     for s in sessions.iter().filter(|s| !s.alive) {
         pty::forget_session(&s.session_id);
     }
-    eprintln!("rivet: {} terminal(s) reattached", kept.len());
+    eprintln!("rivet: {} terminal(s) reattached, {} ACP agent(s) restored", kept_terms.len(), kept_agents);
 }
 
 /// Saves the terminals' layout as it changes, to what [`restore_terminals`]
@@ -386,9 +463,14 @@ mod saved {
     pub struct Column {
         /// Share of the row (0: unsized).
         pub width: f32,
-        /// Session id of the terminal shown, if one is.
+        /// Session id of the terminal or key of the ACP agent tab shown.
         pub shown: Option<String>,
+        #[serde(default)]
         pub terminals: Vec<SavedTerm>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub agents: Vec<SavedAgent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub tab_order: Vec<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -398,11 +480,27 @@ mod saved {
         pub title: String,
     }
 
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct SavedAgent {
+        pub key: String,
+        pub session_id: Option<String>,
+        pub cwd: String,
+        pub program: String,
+        pub args: Vec<String>,
+        pub label: String,
+        pub command: String,
+    }
+
     impl Layout {
         pub fn without_titles(&self) -> Layout {
             let mut l = self.clone();
-            for t in l.workspaces.iter_mut().flat_map(|w| &mut w.columns).flat_map(|c| &mut c.terminals) {
-                t.title.clear();
+            for col in l.workspaces.iter_mut().flat_map(|w| &mut w.columns) {
+                for t in &mut col.terminals {
+                    t.title.clear();
+                }
+                for a in &mut col.agents {
+                    a.label.clear();
+                }
             }
             l
         }
@@ -434,30 +532,68 @@ mod saved {
         Ok(layout)
     }
 
-    /// The terminals as the columns hold them now. Reads the signals, for an
-    /// effect to follow.
+    fn agent_key(a: &super::AgentTab) -> String {
+        match &a.session_id {
+            Some(sid) if !sid.is_empty() => format!("acp:{sid}"),
+            _ => format!("acp-tab:{}", a.id),
+        }
+    }
+
+    /// The terminals and ACP agent tabs as the columns hold them now. Reads the
+    /// signals, for an effect to follow.
     pub fn of(shell: Shell) -> Layout {
         let terms: HashMap<u64, super::Term> = shell.terms.with(|t| t.iter().map(|t| (t.id, t.clone())).collect());
+        let agents: HashMap<u64, super::AgentTab> = shell.agents.with(|a| a.iter().map(|a| (a.id, a.clone())).collect());
         let mut workspaces: Vec<Workspace> = shell.columns.with(|all| {
             all.iter()
                 .filter_map(|(cwd, cols)| {
                     let mut columns = Vec::new();
                     let mut active_column = 0;
                     for g in &cols.groups {
-                        let list: Vec<SavedTerm> = g
-                            .tabs
-                            .iter()
-                            .filter_map(|id| terms.get(id))
-                            .map(|t| SavedTerm { session_id: t.session_id.clone(), cwd: t.cwd.clone(), title: t.title.clone() })
-                            .collect();
-                        if list.is_empty() {
+                        let mut term_list = Vec::new();
+                        let mut agent_list = Vec::new();
+                        let mut tab_order = Vec::new();
+                        for id in &g.tabs {
+                            if let Some(t) = terms.get(id) {
+                                tab_order.push(t.session_id.clone());
+                                term_list.push(SavedTerm {
+                                    session_id: t.session_id.clone(),
+                                    cwd: t.cwd.clone(),
+                                    title: t.title.clone(),
+                                });
+                            } else if let Some(a) = agents.get(id) {
+                                let key = agent_key(a);
+                                tab_order.push(key.clone());
+                                agent_list.push(SavedAgent {
+                                    key,
+                                    session_id: a.session_id.clone(),
+                                    cwd: a.cwd.clone(),
+                                    program: a.program.clone(),
+                                    args: a.args.clone(),
+                                    label: a.label.clone(),
+                                    command: a.command.clone(),
+                                });
+                            }
+                        }
+                        if term_list.is_empty() && agent_list.is_empty() {
                             continue;
                         }
                         if g.id == cols.active_group {
                             active_column = columns.len();
                         }
-                        let shown = g.tabs.get(g.active).and_then(|id| terms.get(id)).map(|t| t.session_id.clone());
-                        columns.push(Column { width: g.width, shown, terminals: list });
+                        let shown = g.tabs.get(g.active).and_then(|id| {
+                            terms
+                                .get(id)
+                                .map(|t| t.session_id.clone())
+                                .or_else(|| agents.get(id).map(agent_key))
+                        });
+                        columns.push(Column {
+                            width: g.width,
+                            shown,
+                            terminals: term_list,
+                            agents: agent_list,
+                            tab_order,
+                        });
                     }
                     (!columns.is_empty()).then(|| Workspace { cwd: cwd.clone(), active_column, columns })
                 })
@@ -465,6 +601,63 @@ mod saved {
         });
         workspaces.sort_by(|a, b| a.cwd.cmp(&b.cwd));
         Layout { version: VERSION, workspaces }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn legacy_layout_without_agents_or_tab_order_still_loads() {
+            let raw = r#"{
+                "version": 1,
+                "workspaces": [{
+                    "cwd": "/tmp/demo",
+                    "active_column": 0,
+                    "columns": [{
+                        "width": 1.0,
+                        "shown": "pty-1",
+                        "terminals": [{ "session_id": "pty-1", "cwd": "/tmp/demo", "title": "zsh" }]
+                    }]
+                }]
+            }"#;
+            let parsed: Layout = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed.workspaces.len(), 1);
+            assert!(parsed.workspaces[0].columns[0].agents.is_empty());
+            assert!(parsed.workspaces[0].columns[0].tab_order.is_empty());
+        }
+
+        #[test]
+        fn without_titles_clears_labels_but_preserves_agent_session_ids() {
+            let mut a = Layout {
+                version: VERSION,
+                workspaces: vec![Workspace {
+                    cwd: "/tmp/demo".into(),
+                    active_column: 0,
+                    columns: vec![Column {
+                        width: 1.0,
+                        shown: Some("acp:s1".into()),
+                        terminals: vec![],
+                        agents: vec![SavedAgent {
+                            key: "acp:s1".into(),
+                            session_id: Some("s1".into()),
+                            cwd: "/tmp/demo".into(),
+                            program: "omp".into(),
+                            args: vec!["acp".into()],
+                            label: "first title".into(),
+                            command: "omp acp".into(),
+                        }],
+                        tab_order: vec!["acp:s1".into()],
+                    }],
+                }],
+            };
+            let mut b = a.clone();
+            b.workspaces[0].columns[0].agents[0].label = "renamed title".into();
+            assert_eq!(a.without_titles(), b.without_titles());
+
+            a.workspaces[0].columns[0].agents[0].session_id = Some("s2".into());
+            assert_ne!(a.without_titles(), b.without_titles());
+        }
     }
 }
 
@@ -768,18 +961,82 @@ impl Shell {
         self.webs.with_untracked(|w| w.iter().find(|w| w.id == id).cloned())
     }
 
+    /// Opens a native ACP agent tab in `cwd` running `spec` (`/rivet`).
+    pub fn open_agent(&self, cwd: String, spec: crate::acp::CommandSpec) -> u64 {
+        let id = self.adopt_agent(cwd.clone(), spec.program, spec.args, spec.label, spec.display, None);
+        let new_column = self.opens_new_column();
+        self.columns.update(|c| c.entry(cwd).or_default().add(id, new_column));
+        id
+    }
+
+    /// Registers an ACP agent tab and starts (or resumes) its subprocess without
+    /// placing it into a column yet; used by both [`Self::open_agent`] and
+    /// [`restore_terminals`].
+    fn adopt_agent(
+        &self,
+        cwd: String,
+        program: String,
+        args: Vec<String>,
+        label: String,
+        command: String,
+        resume_session: Option<String>,
+    ) -> u64 {
+        let id = next_id();
+        self.agents.update(|a| {
+            a.push(AgentTab {
+                id,
+                cwd: cwd.clone(),
+                program: program.clone(),
+                args: args.clone(),
+                label,
+                command: command.clone(),
+                status: AgentStatus::Starting,
+                session_id: resume_session.clone(),
+                model: None,
+                prompt: None,
+            })
+        });
+        crate::agent_tab::start(*self, id, cwd, program, args, command, resume_session);
+        id
+    }
+
+    /// Updates ACP agent tab `id`, if it is still open.
+    pub fn update_agent(&self, id: u64, f: impl FnOnce(&mut AgentTab)) {
+        self.agents.update(|a| {
+            if let Some(tab) = a.iter_mut().find(|a| a.id == id) {
+                f(tab);
+            }
+        });
+    }
+
+    pub fn agent(&self, id: u64) -> Option<AgentTab> {
+        self.agents.with_untracked(|a| a.iter().find(|a| a.id == id).cloned())
+    }
+
+    /// Finds an ACP agent tab by its ACP `sessionId` or `"agent:<tabId>"`.
+    pub fn agent_by_session(&self, id: &str) -> Option<AgentTab> {
+        let by_prefix = id.strip_prefix("agent:").and_then(|n| n.parse::<u64>().ok());
+        self.agents.with_untracked(|a| {
+            a.iter()
+                .find(|t| t.session_id.as_deref() == Some(id) || by_prefix == Some(t.id))
+                .cloned()
+        })
+    }
+
     /// Closes a tab (`closeTabAtom`): a terminal's shell is killed, a
     /// file's, web page's, the Changes or the Settings tab dropped.
     pub fn close_tab(&self, id: u64) {
         if let Some(live) = PTYS.with(|p| p.borrow_mut().remove(&id)) {
             live.pty.kill();
         }
+        crate::agent_tab::close(id);
         let Some(cwd) = self.cwd_of(id) else {
             return;
         };
         self.terms.update(|t| t.retain(|t| t.id != id));
         self.docs.update(|d| d.retain(|d| d.id != id));
         self.webs.update(|w| w.retain(|w| w.id != id));
+        self.agents.update(|a| a.retain(|a| a.id != id));
         self.changes.update(|c| c.retain(|c| c.id != id));
         if self.settings_tab.with_untracked(|s| s.as_ref().is_some_and(|(s, _)| *s == id)) {
             self.settings_tab.set(None);
@@ -797,6 +1054,7 @@ impl Shell {
             .with_untracked(|t| t.iter().find(|t| t.id == id).map(|t| t.cwd.clone()))
             .or_else(|| self.docs.with_untracked(|d| d.iter().find(|d| d.id == id).map(|d| d.cwd.clone())))
             .or_else(|| self.webs.with_untracked(|w| w.iter().find(|w| w.id == id).map(|w| w.cwd.clone())))
+            .or_else(|| self.agents.with_untracked(|a| a.iter().find(|a| a.id == id).map(|a| a.cwd.clone())))
             .or_else(|| self.changes.with_untracked(|c| c.iter().find(|c| c.id == id).map(|c| c.cwd.clone())))
             .or_else(|| self.settings_tab.with_untracked(|s| s.as_ref().filter(|(s, _)| *s == id).map(|(_, cwd)| cwd.clone())))
     }
@@ -806,10 +1064,12 @@ impl Shell {
         self.columns.with_untracked(|c| c.get(cwd).map(|c| c.groups.iter().flat_map(|g| g.tabs.clone()).collect()).unwrap_or_default())
     }
 
-    /// The workspaces with terminals: the rows that draw a chip list
-    /// (`chippedWorkspacesAtom`, which also counts web tabs and PRs).
+    /// The workspaces with terminals or ACP agent tabs: the rows that draw a
+    /// chip list (`chippedWorkspacesAtom`, which also counts web tabs and PRs).
     pub fn chipped_paths(&self) -> std::collections::HashSet<String> {
-        self.terms.with(|t| t.iter().map(|t| t.cwd.clone()).collect())
+        let mut paths: std::collections::HashSet<String> = self.terms.with(|t| t.iter().map(|t| t.cwd.clone()).collect());
+        self.agents.with(|a| paths.extend(a.iter().map(|a| a.cwd.clone())));
+        paths
     }
 
     /// What the collapse cycle reads: the groups, those with a session
@@ -936,6 +1196,11 @@ impl Shell {
     /// The terminals of `cwd`, oldest first.
     pub fn terms_of(&self, cwd: &str) -> Vec<Term> {
         self.terms.with(|t| t.iter().filter(|t| t.cwd == cwd).cloned().collect())
+    }
+
+    /// The native ACP agent tabs of `cwd`, oldest first.
+    pub fn agents_of(&self, cwd: &str) -> Vec<AgentTab> {
+        self.agents.with(|a| a.iter().filter(|a| a.cwd == cwd).cloned().collect())
     }
 
     pub fn set_title(&self, id: u64, title: String) {

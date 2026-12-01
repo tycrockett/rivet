@@ -6,6 +6,7 @@ use nsh_base::input;
 use nsh_core::prelude::*;
 
 use crate::{
+    acp::{self, DEFAULT_ACP_COMMAND},
     hub::engine::{
         agents::Harness,
         fleet::{self, DEFAULT_AGENT_COMMAND},
@@ -57,6 +58,14 @@ pub fn settings_view(shell: Shell) -> AnyElement {
                     "Which CLI the agent command starts. Headless hops and @app run on it, and its hops reopen through the agent command",
                     choice(&Harness::ALL.map(|h| (h, h.id())), move || shell.settings.with(fleet::agent_harness_of), move |h| fleet::set_agent_harness(shell, h)),
                 ))
+                .child(row(
+                    "ACP command",
+                    "Default command opened by /r with no arguments (shell aliases supported). Empty uses the default",
+                    text_field(acp::default_command_setting(shell).unwrap_or_default(), format!("{DEFAULT_ACP_COMMAND} (default)"), move |command| {
+                        acp::set_default_command(shell, command)
+                    }),
+                ))
+                .child(acp_modes_editor(shell))
                 .child(view().h(px(24.0)))
                 .child(category("Keybindings"))
                 .child(row(
@@ -207,6 +216,122 @@ fn text_field(value: String, placeholder: String, save: impl Fn(&str) + 'static)
         .border_1()
         .border_color(move || color(theme::current().vars.border))
         .bg(move || color(theme::current().vars.bg_widget))
+}
+
+/// Per-harness default ACP modes editor (`settings.acpModes`).
+fn acp_modes_editor(shell: Shell) -> impl IntoElement {
+    let new_harness = signal(String::new());
+    let new_mode = signal(String::new());
+    let add_entry = std::rc::Rc::new(move || {
+        let h = new_harness.get_untracked();
+        let m = new_mode.get_untracked();
+        if !h.trim().is_empty() && !m.trim().is_empty() {
+            acp::set_default_mode(shell, &h, Some(&m));
+            new_harness.set(String::new());
+            new_mode.set(String::new());
+        }
+    });
+    let add_on_submit = add_entry.clone();
+    let add_on_press = add_entry.clone();
+
+    view()
+        .max_w(px(448.0))
+        .py_2()
+        .gap_2()
+        .child(
+            view()
+                .child(text("ACP default modes").text_xs().font_weight(FontWeight::MEDIUM).text_color(move || color(theme::current().vars.fg)))
+                .child(
+                    text("Mode applied automatically when each ACP harness opens (e.g. agy → auto). Also configurable from the mode picker in any ACP tab")
+                        .text_xs()
+                        .mt(px(2.0))
+                        .text_color(move || color(theme::current().vars.fg_muted).opacity(0.7)),
+                ),
+        )
+        .child(dynamic(move || {
+            let entries = shell.settings.with(acp::default_modes_of);
+            if entries.is_empty() {
+                return None;
+            }
+            let mut list = view().gap_1();
+            for (harness, mode) in entries {
+                let h_save = harness.clone();
+                let h_del = harness.clone();
+                list = list.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(harness)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || color(theme::current().vars.fg)),
+                        )
+                        .child(text_field(mode, "mode".into(), move |next| {
+                            acp::set_default_mode(shell, &h_save, Some(next));
+                        }))
+                        .child(button("×", move || {
+                            acp::set_default_mode(shell, &h_del, None);
+                        })),
+                );
+            }
+            Some(list)
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    input()
+                        .value(move || new_harness.get())
+                        .on_change(move |t: &str| new_harness.set(t.to_owned()))
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit({
+                            let add = add_entry;
+                            move |_: &str| add()
+                        })
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("harness (e.g. agy)")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .text_size(px(12.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border))
+                        .bg(move || color(theme::current().vars.bg_widget)),
+                )
+                .child(
+                    input()
+                        .value(move || new_mode.get())
+                        .on_change(move |t: &str| new_mode.set(t.to_owned()))
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit(move |_: &str| add_on_submit())
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("mode (e.g. auto)")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .text_size(px(12.0))
+                        .w(px(140.0))
+                        .flex_shrink(0.0)
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border))
+                        .bg(move || color(theme::current().vars.bg_widget)),
+                )
+                .child(button("Add", move || add_on_press())),
+        )
 }
 
 /// Theme selector: swatch chips for every built-in theme, saved to `theme.json`

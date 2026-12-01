@@ -453,6 +453,19 @@ pub const ENTRIES: &[HelpEntry] = &[
         script_runnable: true,
     },
     HelpEntry {
+        name: "rivet",
+        category: "Workspace & Views",
+        summary: "Open a native ACP agent tab (shortcut: /r; uses Settings → ACP command)",
+        usage: &["/rivet", "/r", "/rivet <agent>", "/r <agent>", "/rivet <command> [args…]"],
+        flags: &[],
+        completion_flags: &[],
+        examples: &["/rivet", "/r", "/r agy", "/r o", "/rivet agy acp --sandbox"],
+        notes: "Shortcut: `/r`. With no arguments runs the ACP command from Settings (default `omp acp`). A single word `<bin>` runs `<bin> acp` (resolving zsh/bash aliases if not on PATH); multiple arguments run verbatim.",
+        availability: Availability::Available,
+        slash: true,
+        script_runnable: true,
+    },
+    HelpEntry {
         name: "notes",
         category: "Workspace & Views",
         summary: "Open or manage project notes for this directory",
@@ -778,7 +791,8 @@ pub const ENTRIES: &[HelpEntry] = &[
 
 /// A command's 1-line description (for the `/` menu and completions).
 pub fn description(name: &str) -> &'static str {
-    ENTRIES.iter().find(|e| e.name == name).map_or("", |e| e.summary)
+    let canonical = super::canonical(name);
+    ENTRIES.iter().find(|e| e.name == canonical).map_or("", |e| e.summary)
 }
 
 /// Entries usable after `#run` in scripts.
@@ -883,9 +897,10 @@ pub fn resolve(args: &[String], custom: &BTreeMap<String, String>) -> HelpQuery 
     let stripped = lower.strip_prefix('/').unwrap_or(&lower);
 
     // 1. Exact command match (handles `commit`, `/commit`, `commit pop`, `@group`, `#script`, `:keyword`, etc.).
+    let canonical = super::canonical(stripped);
     if let Some(entry) = ENTRIES.iter().find(|e| {
         let name = e.name.to_lowercase();
-        name == lower || name == stripped
+        name == lower || name == stripped || name == canonical
     }) {
         return HelpQuery::Detail(entry_to_detail(entry));
     }
@@ -1048,6 +1063,15 @@ mod tests {
             HelpQuery::Detail(d) => assert_eq!(d.status.as_deref(), Some("finder only")),
             other => panic!("expected finder-only detail, got {other:?}"),
         }
+        match resolve(&["r".into()], &c) {
+            HelpQuery::Detail(d) => assert_eq!(d.name, "/rivet"),
+            other => panic!("expected rivet detail for /r shortcut, got {other:?}"),
+        }
+        match resolve(&["/r".into()], &c) {
+            HelpQuery::Detail(d) => assert_eq!(d.name, "/rivet"),
+            other => panic!("expected rivet detail for /r shortcut, got {other:?}"),
+        }
+        assert_eq!(description("r"), description("rivet"));
     }
 
     #[test]

@@ -180,6 +180,7 @@ enum TabItem {
     Term(Term),
     Doc(Doc),
     Web(Web),
+    Agent(crate::state::AgentTab),
     Changes(u64),
     Settings(u64),
 }
@@ -190,6 +191,7 @@ impl TabItem {
             TabItem::Term(t) => t.id,
             TabItem::Doc(d) => d.id,
             TabItem::Web(w) => w.id,
+            TabItem::Agent(a) => a.id,
             TabItem::Changes(id) | TabItem::Settings(id) => *id,
         }
     }
@@ -204,6 +206,7 @@ impl TabItem {
                 if d.proposal.is_some() { format!("Diff: {name}") } else { name }
             }
             TabItem::Web(w) => web::label(&w.url),
+            TabItem::Agent(a) => a.label.clone(),
             TabItem::Changes(_) => "Changes".into(),
             TabItem::Settings(_) => "Settings".into(),
         }
@@ -227,7 +230,7 @@ fn column(
     let items = move || {
         let cols = current(shell);
         let ids = cols.groups.iter().find(|g| g.id == group).map(|g| g.tabs.clone()).unwrap_or_default();
-        let (terms, docs, webs) = (shell.terms.get(), shell.docs.get(), shell.webs.get());
+        let (terms, docs, webs, agents) = (shell.terms.get(), shell.docs.get(), shell.webs.get(), shell.agents.get());
         let changes = shell.changes.with(|c| c.iter().map(|c| c.id).collect::<Vec<_>>());
         let settings = shell.settings_tab.with(|s| s.as_ref().map(|(id, _)| *id));
         ids.iter()
@@ -238,6 +241,7 @@ fn column(
                     .map(|t| TabItem::Term(t.clone()))
                     .or_else(|| docs.iter().find(|d| d.id == *id).map(|d| TabItem::Doc(d.clone())))
                     .or_else(|| webs.iter().find(|w| w.id == *id).map(|w| TabItem::Web(w.clone())))
+                    .or_else(|| agents.iter().find(|a| a.id == *id).map(|a| TabItem::Agent(a.clone())))
                     .or_else(|| changes.contains(id).then_some(TabItem::Changes(*id)))
                     .or_else(|| (settings == Some(*id)).then_some(TabItem::Settings(*id)))
             })
@@ -335,6 +339,8 @@ fn column(
                                 changes::changes_view().tab(id as u32).flex_1().into_element()
                             } else if shell.webs.with_untracked(|w| w.iter().any(|w| w.id == id)) {
                                 web::tab_view(shell, layer, id, active.get_untracked()).into_element()
+                            } else if shell.agents.with_untracked(|a| a.iter().any(|a| a.id == id)) {
+                                crate::agent_tab::agent_view(shell, id)
                             } else if shell.settings_tab.with_untracked(|s| s.as_ref().is_some_and(|(s, _)| *s == id)) {
                                 crate::settings_tab::settings_view(shell)
                             } else {
@@ -348,8 +354,11 @@ fn column(
                 ))
                 .child(dynamic(move || {
                     let id = shown.get()?;
-                    let t = shell.terms.with_untracked(|ts| ts.iter().find(|t| t.id == id).cloned())?;
-                    Some(notes::strip(shell, id, t.session_id, t.cwd))
+                    if let Some(t) = shell.terms.with_untracked(|ts| ts.iter().find(|t| t.id == id).cloned()) {
+                        return Some(notes::strip(shell, id, Some(t.session_id), t.cwd));
+                    }
+                    let a = shell.agents.with_untracked(|ag| ag.iter().find(|a| a.id == id).cloned())?;
+                    Some(notes::strip(shell, id, None, a.cwd))
                 })),
         )
 }

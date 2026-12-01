@@ -124,6 +124,7 @@ async fn workspace_tabs(shell: Shell) -> String {
     let states = git::off_thread(move || paths.iter().map(|p| tab_git_state(p)).collect::<Vec<_>>()).await;
     let targets = crate::hub::targets(shell);
     let terms = shell.terms.get_untracked();
+    let agents_open = shell.agents.get_untracked();
 
     let tabs: Vec<Value> = rows
         .iter()
@@ -144,6 +145,21 @@ async fn workspace_tabs(shell: Shell) -> String {
                     })
                 })
                 .collect();
+            let agents: Vec<Value> = agents_open
+                .iter()
+                .filter(|a| a.cwd == tab.path)
+                .map(|a| {
+                    json!({
+                        "tabId": a.id,
+                        "sessionId": a.session_id.clone().unwrap_or_else(|| format!("agent:{}", a.id)),
+                        "command": a.command,
+                        "label": a.label,
+                        "model": a.model,
+                        "status": a.status.label(),
+                        "needsInput": a.status == crate::state::AgentStatus::Permission,
+                    })
+                })
+                .collect();
             let group = group_key(tab, &s.groups);
             let mut row = json!({
                 "name": tab.name,
@@ -155,6 +171,7 @@ async fn workspace_tabs(shell: Shell) -> String {
                 "hidden": tab.hidden,
                 "active": tab.path == s.directory,
                 "terminals": terminals,
+                "agents": agents,
             });
             if let (Some(row), Some(state)) = (row.as_object_mut(), state.as_object()) {
                 row.extend(state.clone());

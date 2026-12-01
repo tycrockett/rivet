@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::ToolResult;
+use super::{Caller, ToolResult};
 use crate::{
     git,
     hub::{
@@ -199,15 +199,50 @@ async fn write_note(
     Ok(SavedNote { file_name, path, saved_in, from, known, unknown })
 }
 
-pub async fn call(shell: Shell, name: &str, args: &Value) -> Option<ToolResult> {
+pub async fn call(shell: Shell, caller: Caller, name: &str, args: &Value) -> Option<ToolResult> {
     match name {
-        "saveNote" => Some(save_note(shell, args).await),
-        "tack" => Some(tack(shell, args).await),
+        "saveNote" => Some(save_note(shell, caller, args).await),
+        "tack" => Some(tack(shell, caller, args).await),
+        "listNotes" => Some(list_notes(shell, caller, args).await),
+        "readNote" => Some(read_note(shell, caller, args).await),
+        "listGroupMemories" => Some(list_group_memories(shell, caller, args).await),
+        "saveGroupMemory" => Some(save_group_memory(shell, caller, args).await),
         _ => None,
     }
 }
 
-async fn save_note(shell: Shell, args: &Value) -> ToolResult {
+/// Resolves the effective cwd for a tool call: explicit `cwd` arg, else the
+/// calling ACP agent tab's workspace directory (if any).
+fn caller_cwd(shell: Shell, caller: Caller, args: &Value) -> String {
+    let given = trim_slash(args.get("cwd").and_then(Value::as_str).unwrap_or(""));
+    if !given.is_empty() {
+        return given.to_owned();
+    }
+    caller
+        .agent_tab_id
+        .and_then(|id| shell.agent(id))
+        .map(|a| trim_slash(&a.cwd).to_owned())
+        .unwrap_or_default()
+}
+
+/// Resolves a group name from explicit `group` arg, else from caller cwd / ACP tab.
+fn resolve_group(shell: Shell, caller: Caller, args: &Value, fallback_cwd: &str) -> Option<String> {
+    let explicit = args.get("group").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if let Some(g) = explicit {
+        return Some(g.to_owned());
+    }
+    let cwd = if !fallback_cwd.is_empty() {
+        fallback_cwd.to_owned()
+    } else {
+        caller_cwd(shell, caller, args)
+    };
+    if cwd.is_empty() {
+        return None;
+    }
+    shell.settings.with_untracked(|s| notes::group_at(s, &cwd))
+}
+
+async fn save_note(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
     let Some(file_name) = args.get("name").and_then(Value::as_str).and_then(note_file_name) else {
         return Err("name is required.".into());
     };
@@ -215,10 +250,14 @@ async fn save_note(shell: Shell, args: &Value) -> ToolResult {
         Some(t) if !t.trim().is_empty() => t.to_owned(),
         _ => return Err("text is required.".into()),
     };
-    let term = caller_terminal(shell, args);
-    let given = trim_slash(args.get("cwd").and_then(Value::as_str).unwrap_or("")).to_owned();
-    let term_cwd = term.as_ref().and_then(|id| shell.terms.get_untracked().into_iter().find(|t| &t.session_id == id).map(|t| t.cwd));
-    // The strip picks a terminal's group from the terminal's cwd, so that one decides here too.
+    let agent_tab = caller.agent_tab_id.and_then(|id| shell.agent(id));
+    let term = if agent_tab.is_some() { None } else { caller_terminal(shell, args) };
+    let given = caller_cwd(shell, caller, args);
+    let term_cwd = agent_tab
+        .as_ref()
+        .map(|a| a.cwd.clone())
+        .or_else(|| term.as_ref().and_then(|id| shell.terms.get_untracked().into_iter().find(|t| &t.session_id == id).map(|t| t.cwd)));
+    // The strip picks a tab's group from its cwd, so that one decides here too.
     let group = shell.settings.with_untracked(|s| {
         let g = notes::group_at(s, term_cwd.as_deref().unwrap_or(&given))?;
         let dir = notes::group_notes_dir(s, &g)?;
@@ -249,10 +288,172 @@ async fn save_note(shell: Shell, args: &Value) -> ToolResult {
     Ok(out)
 }
 
+async fn list_notes(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
+    let scope = args.get("scope").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if let Some(s) = scope {
+        if !matches!(s, "all" | "global" | "group") {
+            return Err(format!("Unknown scope {s:?}; expected \"all\", \"global\" or \"group\"."));
+        }
+    }
+    let group = resolve_group(shell, caller, args, "");
+    let group_dir = group.as_ref().and_then(|g| shell.settings.with_untracked(|s| notes::group_notes_dir(s, g)));
+    if scope == Some("group") && group_dir.is_none() {
+        return Err("scope \"group\" needs your workspace to be in a Rivet group (or pass group).".into());
+    }
+    let include_global = scope != Some("group");
+    let include_group = scope != Some("global");
+    let global_dir = notes::notes_dir();
+    let group_name = group.clone();
+    let items = git::off_thread(move || {
+        let mut rows: Vec<(f64, Value)> = Vec::new();
+        if include_global {
+            for (name, path, mtime) in notes::md_files(&global_dir) {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let mentions = notes::mentions(notes::split_signature(&text).0);
+                rows.push((
+                    mtime,
+                    json!({
+                        "name": name,
+                        "scope": "global",
+                        "group": Value::Null,
+                        "path": path.to_string_lossy(),
+                        "mentions": mentions,
+                    }),
+                ));
+            }
+        }
+        if include_group {
+            if let (Some(g), Some(dir)) = (group_name, group_dir) {
+                for (name, path, mtime) in notes::md_files(&dir) {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let mentions = notes::mentions(notes::split_signature(&text).0);
+                    rows.push((
+                        mtime,
+                        json!({
+                            "name": name,
+                            "scope": "group",
+                            "group": g,
+                            "path": path.to_string_lossy(),
+                            "mentions": mentions,
+                        }),
+                    ));
+                }
+            }
+        }
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+    })
+    .await;
+    Ok(json!({ "group": group, "notes": items }).to_string())
+}
+
+async fn read_note(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
+    let Some(file_name) = args.get("name").and_then(Value::as_str).and_then(note_file_name) else {
+        return Err("name is required.".into());
+    };
+    let scope = validate_scope(args.get("scope").and_then(Value::as_str))?;
+    let group = resolve_group(shell, caller, args, "");
+    let group_dir = group.as_ref().and_then(|g| shell.settings.with_untracked(|s| notes::group_notes_dir(s, g)));
+    let global_path = notes::notes_dir().join(&file_name);
+    let group_path = group_dir.map(|d| d.join(&file_name));
+
+    let chosen = match scope {
+        Some("group") => {
+            let Some(p) = group_path else {
+                return Err("scope \"group\" needs your workspace to be in a Rivet group (or pass group).".into());
+            };
+            (p, "group", group)
+        }
+        Some("global") => (global_path, "global", None),
+        None => {
+            if let Some(p) = group_path.filter(|p| p.is_file()) {
+                (p, "group", group)
+            } else {
+                (global_path, "global", None)
+            }
+        }
+        Some(_) => unreachable!(),
+    };
+    let (path, resolved_scope, resolved_group) = chosen;
+    let read_path = path.clone();
+    let text = git::off_thread(move || std::fs::read_to_string(&read_path).map_err(|e| e.to_string())).await.map_err(|_| {
+        format!("Note {file_name} not found in {resolved_scope} notes.")
+    })?;
+    Ok(json!({
+        "name": file_name,
+        "scope": resolved_scope,
+        "group": resolved_group,
+        "path": path.to_string_lossy(),
+        "text": text,
+    })
+    .to_string())
+}
+
+async fn list_group_memories(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
+    let Some(group) = resolve_group(shell, caller, args, "") else {
+        return Err("Workspace is not in a Rivet group; pass group or cwd of a grouped workspace.".into());
+    };
+    let Some(dir) = shell.settings.with_untracked(|s| notes::memories_dir(s, &group)) else {
+        return Err(format!("No Rivet group named {group}."));
+    };
+    let dir_clone = dir.clone();
+    let memories = git::off_thread(move || {
+        notes::md_files(&dir_clone)
+            .into_iter()
+            .map(|(name, path, _)| {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                json!({
+                    "name": name,
+                    "path": path.to_string_lossy(),
+                    "text": text,
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    Ok(json!({
+        "group": group,
+        "dir": dir.to_string_lossy(),
+        "memories": memories,
+    })
+    .to_string())
+}
+
+async fn save_group_memory(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
+    let Some(file_name) = args.get("name").and_then(Value::as_str).and_then(note_file_name) else {
+        return Err("name is required.".into());
+    };
+    let text = match args.get("text").and_then(Value::as_str) {
+        Some(t) if !t.trim().is_empty() => t.to_owned(),
+        _ => return Err("text is required.".into()),
+    };
+    let Some(group) = resolve_group(shell, caller, args, "") else {
+        return Err("Workspace is not in a Rivet group; pass group or cwd of a grouped workspace.".into());
+    };
+    let Some(dir) = shell.settings.with_untracked(|s| notes::memories_dir(s, &group)) else {
+        return Err(format!("No Rivet group named {group}."));
+    };
+    let path = dir.join(&file_name);
+    let write_path = path.clone();
+    git::off_thread(move || {
+        std::fs::create_dir_all(write_path.parent().expect("a memory has a folder")).map_err(|e| e.to_string())?;
+        std::fs::write(&write_path, text).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Could not save memory {file_name}: {e}"))?;
+    notes::refresh();
+    Ok(json!({
+        "group": group,
+        "name": file_name,
+        "path": path.to_string_lossy(),
+    })
+    .to_string())
+}
+
 /// `tack`: always creates both a workspace tab (branch + worktree + tab,
 /// leaving the user where they are) and a rivet note targeted at that tab.
-async fn tack(shell: Shell, args: &Value) -> ToolResult {
-    let cwd = trim_slash(args.get("cwd").and_then(Value::as_str).unwrap_or("")).to_owned();
+async fn tack(shell: Shell, caller: Caller, args: &Value) -> ToolResult {
+    let cwd = caller_cwd(shell, caller, args);
     if cwd.is_empty() {
         return Err("cwd is required: it is the repo the branch is cut from.".into());
     }
@@ -271,11 +472,14 @@ async fn tack(shell: Shell, args: &Value) -> ToolResult {
     let scope = validate_scope(args.get("scope").and_then(Value::as_str))?;
     let parent = opt_str("parent");
     let group = opt_str("group");
-    let term = caller_terminal(shell, args);
-    let term_cwd = term.as_ref().and_then(|id| shell.terms.get_untracked().into_iter().find(|t| &t.session_id == id).map(|t| t.cwd));
+    let agent_tab = caller.agent_tab_id.and_then(|id| shell.agent(id));
+    let term = if agent_tab.is_some() { None } else { caller_terminal(shell, args) };
+    let term_cwd = agent_tab
+        .as_ref()
+        .map(|a| a.cwd.clone())
+        .or_else(|| term.as_ref().and_then(|id| shell.terms.get_untracked().into_iter().find(|t| &t.session_id == id).map(|t| t.cwd)));
     let caller_group = shell.settings.with_untracked(|s| notes::group_at(s, term_cwd.as_deref().unwrap_or(&cwd)));
     let effective_group = resolve_tack_group(group, scope, caller_group)?;
-
     let home = shell.settings.get_untracked().home;
     let (dir, b, p) = (cwd.clone(), branch, parent);
     let (cuts, failure) = git::off_thread(move || cut_branches(&dir, &[b], p.as_deref(), &home)).await;

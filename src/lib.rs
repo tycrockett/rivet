@@ -3,12 +3,15 @@
 //! registry and the hub. Settings are kept in this app's own data
 //! directory (`settings.rs`).
 
+mod acp;
+mod agent_tab;
 mod changes;
 mod collapse;
 mod commands;
 mod files;
 mod git;
 mod group_memory;
+mod icons;
 mod hub;
 mod hints;
 mod drag;

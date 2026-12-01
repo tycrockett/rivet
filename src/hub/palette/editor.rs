@@ -738,4 +738,22 @@ mod tests {
         assert!(named("@uat-agent home o").is_none());
         assert!(named("@uat-agent run").is_none());
     }
+
+    #[test]
+    fn rivet_and_r_shortcut_offer_exact_match_without_agent_suggestions() {
+        let mut cmds = commands();
+        for kw in ["rename", "rivet", "r"] {
+            cmds.push(Item { keyword: kw.into(), hint: String::new() });
+        }
+        let run = |v: &str| suggestions(v, v.len(), &cmds, &[], &["this".into()], &[], &[]);
+        assert_eq!(labels(run("/r")), ["/r", "/rename", "/rivet"]);
+        assert_eq!(labels(run("/ri")), ["/rivet"]);
+        assert!(run("/r ").is_none());
+        assert!(run("/r o").is_none());
+        assert!(run("/r r").is_none());
+        assert!(run("/rivet ").is_none());
+        assert!(run("/rivet rh").is_none());
+        assert!(run("/r omp ").is_none());
+        assert!(run("/r goose").is_none());
+    }
 }

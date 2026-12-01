@@ -43,14 +43,32 @@ fn send_to_terminals(shell: Shell, args: &Value) -> ToolResult {
     if text.trim().is_empty() {
         return Err("text is required: what to type.".into());
     }
-    let terms: Vec<_> = ids.iter().map(|id| (id, state::term_by_session(shell, id))).collect();
-    let unknown: Vec<&str> = terms.iter().filter(|(_, t)| t.is_none()).map(|(id, _)| id.as_str()).collect();
-    if !unknown.is_empty() {
-        return Err(format!("No such terminal: {}. Nothing was sent.", unknown.join(", ")));
+    enum Target {
+        Pty(u64),
+        Acp(u64),
     }
-    for (_, term) in &terms {
-        if let Some(term) = term {
-            queue_submit(term.id, text);
+    let resolved: Vec<(&String, Option<Target>)> = ids
+        .iter()
+        .map(|id| {
+            let target = state::term_by_session(shell, id)
+                .map(|t| Target::Pty(t.id))
+                .or_else(|| shell.agent_by_session(id).map(|a| Target::Acp(a.id)));
+            (id, target)
+        })
+        .collect();
+    let unknown: Vec<&str> = resolved.iter().filter(|(_, t)| t.is_none()).map(|(id, _)| id.as_str()).collect();
+    if !unknown.is_empty() {
+        return Err(format!("No such terminal or agent: {}. Nothing was sent.", unknown.join(", ")));
+    }
+    for (id, target) in &resolved {
+        match target {
+            Some(Target::Pty(tid)) => queue_submit(*tid, text),
+            Some(Target::Acp(aid)) => {
+                if let Err(e) = crate::agent_tab::send_prompt(shell, *aid, text) {
+                    return Err(format!("Agent {id} could not accept prompt: {e}"));
+                }
+            }
+            None => {}
         }
     }
     Ok(json!({ "text": text, "sent": ids }).to_string())
