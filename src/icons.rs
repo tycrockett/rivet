@@ -49,9 +49,10 @@ impl ToolIcon {
                 | "terminal" => return Self::Bash,
                 "eval" | "python" | "debug" | "code" => return Self::Eval,
                 "web_search" | "web_fetch" | "fetch" | "github" | "gitlab" | "browser" => return Self::Web,
-                "task" | "subagent" | "agent" | "wait" | "invoke_subagent" | "run_workflow" | "dispatch"
-                | "delegate" => return Self::Task,
-                "todo" | "todowrite" | "plan" => return Self::Todo,
+                "task" | "subagent" | "sub_agent" | "agent" | "wait" | "wait_agent" | "spawn_agent"
+                | "invoke_subagent" | "run_workflow" | "dispatch" | "delegate" | "agent_task" => return Self::Task,
+                "todo" | "todowrite" | "todo_write" | "todoread" | "todo_read" | "plan" | "update_plan"
+                | "update_steps" => return Self::Todo,
                 "ask" | "ask_user" | "ask_question" | "askuserquestion" => return Self::Ask,
                 "lsp" | "diagnostics" | "references" => return Self::Lsp,
                 "think" | "checkpoint" | "rewind" | "retain" | "recall" | "reflect" | "learn" | "memory_edit" => {
@@ -72,6 +73,8 @@ impl ToolIcon {
                 "execute" => return Self::Bash,
                 "think" => return Self::Think,
                 "fetch" => return Self::Web,
+                "task" | "subagent" | "sub_agent" | "agent" => return Self::Task,
+                "todo" | "plan" => return Self::Todo,
                 "switch_mode" => return Self::SwitchMode,
                 _ => {}
             }
@@ -90,7 +93,7 @@ impl ToolIcon {
             "bash" | "run" | "running" | "exec" | "execute" => Self::Bash,
             "eval" => Self::Eval,
             "fetch" | "fetching" | "web" => Self::Web,
-            "task" | "agent" | "subagent" | "workflow" => Self::Task,
+            "task" | "agent" | "subagent" | "sub-agent" | "workflow" | "delegate" | "delegating" => Self::Task,
             "todo" | "plan" => Self::Todo,
             "ask" => Self::Ask,
             "lsp" => Self::Lsp,
@@ -99,9 +102,21 @@ impl ToolIcon {
     }
 
     /// Whether this tool represents an execution or subagent job that renders as
-    /// a full-width job card instead of a compact square tile.
+    /// a full-width card instead of a compact square tile.
     pub fn is_job(self) -> bool {
         matches!(self, Self::Bash | Self::Task | Self::Eval)
+    }
+
+    /// Whether this tool delegates work to a subagent/workflow and should render
+    /// with the dedicated subagent card treatment instead of an execution card.
+    pub fn is_subagent(self) -> bool {
+        matches!(self, Self::Task)
+    }
+
+    /// Whether this tool manages a todo list or plan and should render as a
+    /// dedicated full-width collapsible checklist card.
+    pub fn is_todo(self) -> bool {
+        matches!(self, Self::Todo)
     }
 
     /// Short human label fallback for a compact tile when the title is empty.
@@ -288,8 +303,25 @@ mod tests {
         assert!(!ToolIcon::Web.is_job());
         assert!(!ToolIcon::Mcp.is_job());
 
+        assert!(ToolIcon::Task.is_subagent());
+        assert!(!ToolIcon::Bash.is_subagent());
+        assert!(!ToolIcon::Eval.is_subagent());
+        assert!(!ToolIcon::Read.is_subagent());
+
         assert_eq!(ToolIcon::resolve(Some("invoke_subagent"), None, ""), ToolIcon::Task);
+        assert_eq!(ToolIcon::resolve(Some("spawn_agent"), None, ""), ToolIcon::Task);
         assert_eq!(ToolIcon::resolve(Some("run_workflow"), None, ""), ToolIcon::Task);
+        assert_eq!(ToolIcon::resolve(None, Some("subagent"), "Explore auth"), ToolIcon::Task);
         assert_eq!(ToolIcon::resolve(Some("shell_command"), None, ""), ToolIcon::Bash);
+
+        assert!(ToolIcon::Todo.is_todo());
+        assert!(!ToolIcon::Bash.is_todo());
+        assert!(!ToolIcon::Read.is_todo());
+        assert_eq!(ToolIcon::resolve(Some("todo"), None, ""), ToolIcon::Todo);
+        assert_eq!(ToolIcon::resolve(Some("todo_write"), None, ""), ToolIcon::Todo);
+        assert_eq!(ToolIcon::resolve(Some("TodoWrite"), None, ""), ToolIcon::Todo);
+        assert_eq!(ToolIcon::resolve(Some("update_plan"), None, ""), ToolIcon::Todo);
+        assert_eq!(ToolIcon::resolve(Some("update_steps"), None, ""), ToolIcon::Todo);
+        assert_eq!(ToolIcon::resolve(None, Some("plan"), "Update plan"), ToolIcon::Todo);
     }
 }

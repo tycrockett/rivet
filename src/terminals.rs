@@ -340,7 +340,7 @@ fn column(
                             } else if shell.webs.with_untracked(|w| w.iter().any(|w| w.id == id)) {
                                 web::tab_view(shell, layer, id, active.get_untracked()).into_element()
                             } else if shell.agents.with_untracked(|a| a.iter().any(|a| a.id == id)) {
-                                crate::agent_tab::agent_view(shell, id)
+                                crate::agent_tab::agent_view().tab(id as u32).flex_1().into_element()
                             } else if shell.settings_tab.with_untracked(|s| s.as_ref().is_some_and(|(s, _)| *s == id)) {
                                 crate::settings_tab::settings_view(shell)
                             } else {

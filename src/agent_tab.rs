@@ -16,7 +16,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, LazyLock},
@@ -89,6 +89,8 @@ const JOB_LOADER_MS: f32 = 1200.0;
 /// Same corner radius as the palette frame, cards, and terminal boxes.
 const RADIUS: f32 = 12.0;
 const FG: u32 = 0xffffff;
+/// Single flat dark-gray fill for semantic block cards across composer, user prompts, and assistant output.
+const SEMANTIC_CARD_BG: u32 = 0x27272a;
 
 fn muted() -> Rgba {
     rgba(0xffffffb8)
@@ -136,6 +138,9 @@ struct ToolSignals {
     status: Signal<ToolStatus>,
     output: Signal<String>,
     raw_input: Signal<Option<serde_json::Value>>,
+    /// Independent open/closed state for subagent cards so parallel delegated
+    /// workers can be inspected side-by-side without collapsing each other.
+    expanded: Signal<bool>,
     /// Timestamp (`unix_ms`) when this tile entered the thread live, consumed
     /// once on mount to play its entrance animation. `None` for replayed or
     /// already-animated tiles.
@@ -189,6 +194,363 @@ struct QueuedPrompt {
     queued_at_ms: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposerPart {
+    Text(String),
+    Block { tag: String, content: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemanticTrigger {
+    before: String,
+    tag: String,
+    after: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct ComposerSegment {
+    id: u64,
+    kind: ComposerSegmentKind,
+}
+
+#[derive(Clone, PartialEq)]
+enum ComposerSegmentKind {
+    Text { text: Signal<String> },
+    Block { tag: SharedString, content: Signal<String> },
+}
+
+#[derive(Clone)]
+struct ActiveInput {
+    seg_id: u64,
+    text: Signal<String>,
+    selection: Signal<(usize, usize)>,
+    force_sel: Signal<(u32, u32)>,
+}
+
+impl ComposerSegment {
+    fn new_text_in_current_owner(initial: String) -> Self {
+        Self {
+            id: next_key(),
+            kind: ComposerSegmentKind::Text { text: signal(initial) },
+        }
+    }
+
+    fn new_text(owner: Owner, initial: String) -> Self {
+        owner.run(|| Self::new_text_in_current_owner(initial))
+    }
+
+    fn new_block(owner: Owner, tag: impl Into<SharedString>, initial: String) -> Self {
+        owner.run(|| Self {
+            id: next_key(),
+            kind: ComposerSegmentKind::Block {
+                tag: tag.into(),
+                content: signal(initial),
+            },
+        })
+    }
+
+    fn text_signal(&self) -> Signal<String> {
+        match &self.kind {
+            ComposerSegmentKind::Text { text } => *text,
+            ComposerSegmentKind::Block { content, .. } => *content,
+        }
+    }
+}
+
+/// Detects when typing a single space immediately after `$<tag>` (at start of
+/// input or preceded by whitespace) should transform `$<tag> ` into a semantic
+/// block card. Accepts any non-empty, non-whitespace tag name; ignores pastes
+/// and deletions.
+fn detect_semantic_trigger(prev: &str, next: &str, caret_before: Option<usize>) -> Option<SemanticTrigger> {
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let inserted = &next[prefix..next.len() - suffix];
+    if inserted != " " {
+        return None;
+    }
+    // When typing a space immediately before an existing space (e.g. `$orient` before ` world`),
+    // common-prefix walks past the existing space; disambiguate using the pre-edit caret.
+    let mut space_pos = prefix;
+    if let Some(c) = caret_before {
+        let mut run_start = prefix;
+        while run_start > 0 && next.as_bytes()[run_start - 1] == b' ' {
+            run_start -= 1;
+        }
+        if c >= run_start && c <= prefix {
+            space_pos = c;
+        }
+    }
+    let head = &next[..space_pos];
+    let token_start = head
+        .rfind(char::is_whitespace)
+        .map_or(0, |i| i + head[i..].chars().next().map_or(1, char::len_utf8));
+    let token = &head[token_start..];
+    let tag = token.strip_prefix('$')?;
+    if tag.is_empty() {
+        return None;
+    }
+    Some(SemanticTrigger {
+        before: next[..token_start].to_owned(),
+        tag: tag.to_owned(),
+        after: next[space_pos + 1..].to_owned(),
+    })
+}
+
+/// Serializes interleaved ordinary text and semantic blocks into a standard
+/// text prompt, rendering each block as `<tag>content</tag>` in position.
+fn serialize_composer_parts(parts: &[ComposerPart]) -> String {
+    let mut out = String::new();
+    let mut prev_was_block = false;
+    for part in parts {
+        match part {
+            ComposerPart::Text(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                if prev_was_block && !out.is_empty() && !t.starts_with(char::is_whitespace) {
+                    out.push('\n');
+                }
+                out.push_str(t);
+                prev_was_block = false;
+            }
+            ComposerPart::Block { tag, content } => {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push('\n');
+                }
+                out.push('<');
+                out.push_str(tag);
+                out.push('>');
+                out.push_str(content);
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+                prev_was_block = true;
+            }
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_valid_xml_semantic_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.starts_with(['/', '!', '?'])
+        && !tag.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>'))
+}
+
+fn strip_outer_newlines(s: &str) -> &str {
+    let s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
+}
+
+fn find_closing_tag(s: &str, after_open: usize, tag: &str) -> Option<(usize, usize)> {
+    let open_pat = format!("<{tag}>");
+    let close_pat = format!("</{tag}>");
+    let mut pos = after_open;
+    let mut depth = 1usize;
+    while pos < s.len() {
+        let next_close = s[pos..].find(&close_pat).map(|o| pos + o)?;
+        if let Some(next_open_rel) = s[pos..next_close].find(&open_pat) {
+            depth += 1;
+            pos = pos + next_open_rel + open_pat.len();
+        } else {
+            depth -= 1;
+            if depth == 0 {
+                return Some((next_close, next_close + close_pat.len()));
+            }
+            pos = next_close + close_pat.len();
+        }
+    }
+    None
+}
+
+/// Checks whether a line starting at `pos` opens a Markdown fenced code block
+/// (up to 3 leading spaces followed by 3+ backticks or tildes). Returns
+/// `(fence_char, fence_len, after_line_end)` if so.
+fn match_code_fence_open(s: &str, pos: usize) -> Option<(u8, usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = pos;
+    let mut spaces = 0;
+    while i < bytes.len() && bytes[i] == b' ' && spaces < 3 {
+        i += 1;
+        spaces += 1;
+    }
+    let ch = *bytes.get(i)?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i] == ch {
+        i += 1;
+    }
+    let len = i - start;
+    if len < 3 {
+        return None;
+    }
+    let line_end = s[i..].find('\n').map_or(s.len(), |o| i + o + 1);
+    // Per CommonMark, backtick fence info strings cannot contain backticks.
+    if ch == b'`' && s[i..line_end].contains('`') {
+        return None;
+    }
+    Some((ch, len, line_end))
+}
+
+fn skip_fenced_code_block(s: &str, after_open_line: usize, fence_ch: u8, fence_len: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut pos = after_open_line;
+    while pos < bytes.len() {
+        let line_end = s[pos..].find('\n').map_or(bytes.len(), |o| pos + o + 1);
+        let mut i = pos;
+        let mut spaces = 0;
+        while i < line_end && bytes[i] == b' ' && spaces < 3 {
+            i += 1;
+            spaces += 1;
+        }
+        let run_start = i;
+        while i < line_end && bytes[i] == fence_ch {
+            i += 1;
+        }
+        if i - run_start >= fence_len
+            && s[i..line_end].chars().all(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        {
+            return line_end;
+        }
+        pos = line_end;
+    }
+    bytes.len()
+}
+
+/// Parses `<tag>content</tag>` semantic blocks interleaved with ordinary text.
+/// When `skip_code` is true (for Markdown output), ignores tags inside fenced
+/// code blocks and inline backtick spans.
+fn parse_semantic_parts(input: &str, skip_code: bool) -> Vec<ComposerPart> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    if !input.contains("</") {
+        return vec![ComposerPart::Text(input.to_owned())];
+    }
+    let bytes = input.as_bytes();
+    let mut raw = Vec::new();
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+    let mut at_line_start = true;
+    let mut found_block = false;
+
+    while i < bytes.len() {
+        if skip_code {
+            if at_line_start {
+                if let Some((ch, len, after_open)) = match_code_fence_open(input, i) {
+                    i = skip_fenced_code_block(input, after_open, ch, len);
+                    at_line_start = true;
+                    continue;
+                }
+            }
+            if bytes[i] == b'`' {
+                let tick_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - tick_start;
+                let mut j = i;
+                let mut closed = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let run_start = j;
+                        while j < bytes.len() && bytes[j] == b'`' {
+                            j += 1;
+                        }
+                        if j - run_start == ticks {
+                            closed = Some(j);
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                if let Some(end) = closed {
+                    at_line_start = input[..end].ends_with('\n');
+                    i = end;
+                } else {
+                    at_line_start = false;
+                }
+                continue;
+            }
+        }
+
+        if bytes[i] == b'<' {
+            if let Some(rel_close) = input[i + 1..].find('>') {
+                let close_angle = i + 1 + rel_close;
+                let tag = &input[i + 1..close_angle];
+                if is_valid_xml_semantic_tag(tag) {
+                    if let Some((content_end, after_close)) = find_closing_tag(input, close_angle + 1, tag) {
+                        if i > text_start {
+                            raw.push(ComposerPart::Text(input[text_start..i].to_owned()));
+                        }
+                        let body = strip_outer_newlines(&input[close_angle + 1..content_end]);
+                        raw.push(ComposerPart::Block {
+                            tag: tag.to_owned(),
+                            content: body.to_owned(),
+                        });
+                        found_block = true;
+                        i = after_close;
+                        text_start = after_close;
+                        at_line_start = input[..i].ends_with('\n');
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let c = input[i..].chars().next().unwrap();
+        at_line_start = c == '\n';
+        i += c.len_utf8();
+    }
+
+    if !found_block {
+        return vec![ComposerPart::Text(input.to_owned())];
+    }
+    if text_start < input.len() {
+        raw.push(ComposerPart::Text(input[text_start..].to_owned()));
+    }
+
+    // Strip single separator newlines introduced between stacked blocks and surrounding text.
+    let len = raw.len();
+    let mut out = Vec::with_capacity(len);
+    for (idx, part) in raw.iter().enumerate() {
+        match part {
+            ComposerPart::Block { .. } => out.push(part.clone()),
+            ComposerPart::Text(t) => {
+                let prev_is_block = idx > 0 && matches!(raw[idx - 1], ComposerPart::Block { .. });
+                let next_is_block = idx + 1 < len && matches!(raw[idx + 1], ComposerPart::Block { .. });
+                let mut s = t.as_str();
+                if prev_is_block {
+                    s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
+                }
+                if next_is_block {
+                    s = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
+                }
+                if !s.is_empty() && !(prev_is_block && next_is_block && s.trim().is_empty()) {
+                    out.push(ComposerPart::Text(s.to_owned()));
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum EntryKind {
     User {
@@ -221,6 +583,7 @@ struct QuestionChoice {
 struct QuestionItem {
     key: String,
     prompt: String,
+    description: Option<String>,
     multi_select: bool,
     is_boolean: bool,
     required: bool,
@@ -243,6 +606,7 @@ enum QuestionRow {
 struct QuestionPrompt {
     key: u64,
     source: QuestionSource,
+    message: Option<String>,
     questions: Vec<QuestionItem>,
     selected: Vec<Vec<usize>>,
     cursor: usize,
@@ -250,58 +614,104 @@ struct QuestionPrompt {
 
 impl QuestionPrompt {
     fn new(source: QuestionSource, questions: Vec<QuestionItem>) -> Self {
+        Self::with_message(source, None, questions)
+    }
+
+    fn with_message(source: QuestionSource, message: Option<String>, questions: Vec<QuestionItem>) -> Self {
         let len = questions.len();
-        Self { key: next_key(), source, questions, selected: vec![Vec::new(); len], cursor: 0 }
+        Self { key: next_key(), source, message, questions, selected: vec![Vec::new(); len], cursor: 0 }
     }
 
     fn from_elicitation(req: ElicitationRequest) -> Option<Self> {
-        let questions: Vec<QuestionItem> = req
+        let mut card_message = Some(req.message.trim().to_owned()).filter(|s| !s.is_empty());
+
+        let parsed: Vec<_> = req
             .fields
             .into_iter()
             .filter_map(|f| {
-                let prompt = if f.label.is_empty() { f.key.clone() } else { f.label };
-                match f.kind {
-                    ElicitationFieldKind::SingleSelect(opts) if !opts.is_empty() => Some(QuestionItem {
-                        key: f.key,
-                        prompt,
-                        multi_select: false,
-                        is_boolean: false,
-                        required: f.required,
-                        options: opts
-                            .into_iter()
+                let (multi_select, is_boolean, options) = match f.kind {
+                    ElicitationFieldKind::SingleSelect(opts) if !opts.is_empty() => (
+                        false,
+                        false,
+                        opts.into_iter()
                             .map(|o| QuestionChoice { value: o.value, label: o.label, description: o.description })
                             .collect(),
-                    }),
-                    ElicitationFieldKind::MultiSelect(opts) if !opts.is_empty() => Some(QuestionItem {
-                        key: f.key,
-                        prompt,
-                        multi_select: true,
-                        is_boolean: false,
-                        required: f.required,
-                        options: opts
-                            .into_iter()
+                    ),
+                    ElicitationFieldKind::MultiSelect(opts) if !opts.is_empty() => (
+                        true,
+                        false,
+                        opts.into_iter()
                             .map(|o| QuestionChoice { value: o.value, label: o.label, description: o.description })
                             .collect(),
-                    }),
-                    ElicitationFieldKind::Boolean => Some(QuestionItem {
-                        key: f.key,
-                        prompt,
-                        multi_select: false,
-                        is_boolean: true,
-                        required: f.required,
-                        options: vec![
+                    ),
+                    ElicitationFieldKind::Boolean => (
+                        false,
+                        true,
+                        vec![
                             QuestionChoice { value: "true".into(), label: "Yes".into(), description: None },
                             QuestionChoice { value: "false".into(), label: "No".into(), description: None },
                         ],
-                    }),
-                    _ => None,
-                }
+                    ),
+                    _ => return None,
+                };
+                Some((f.key, f.label, f.description, f.required, multi_select, is_boolean, options))
             })
             .collect();
-        if questions.is_empty() {
+
+        if parsed.is_empty() {
             return None;
         }
-        Some(Self::new(QuestionSource::Elicitation { request_id: req.request_id }, questions))
+
+        let single_field = parsed.len() == 1;
+        let questions: Vec<QuestionItem> = parsed
+            .into_iter()
+            .map(|(key, label, description, required, multi_select, is_boolean, options)| {
+                let trimmed_label = label.trim();
+                // Treat an empty label (no schema `title`) or a raw lowercase schema key echoed
+                // back as `label` (e.g. `"value"` from an older daemon) as untitled.
+                let is_untitled = trimmed_label.is_empty()
+                    || (trimmed_label == key
+                        && !trimmed_label.contains(' ')
+                        && trimmed_label.chars().all(|c| !c.is_uppercase()));
+                let desc = description.map(|d| d.trim().to_owned()).filter(|d| !d.is_empty());
+
+                let (prompt, description) = if single_field {
+                    if is_untitled {
+                        if let Some(msg) = card_message.take() {
+                            let d = desc.filter(|d| d != &msg);
+                            (msg, d)
+                        } else if let Some(d) = desc {
+                            (d, None)
+                        } else {
+                            (key.clone(), None)
+                        }
+                    } else {
+                        let title = trimmed_label.to_owned();
+                        if card_message.as_deref() == Some(title.as_str()) {
+                            card_message = None;
+                        }
+                        let d = desc.filter(|d| d != &title && card_message.as_deref() != Some(d.as_str()));
+                        (title, d)
+                    }
+                } else if !is_untitled {
+                    let title = trimmed_label.to_owned();
+                    let d = desc.filter(|d| d != &title);
+                    (title, d)
+                } else if let Some(d) = desc {
+                    (d, None)
+                } else {
+                    (key.clone(), None)
+                };
+
+                QuestionItem { key, prompt, description, multi_select, is_boolean, required, options }
+            })
+            .collect();
+
+        Some(Self::with_message(
+            QuestionSource::Elicitation { request_id: req.request_id },
+            card_message,
+            questions,
+        ))
     }
 
     fn is_elicitation(&self) -> bool {
@@ -510,9 +920,20 @@ struct LiveAgent {
     question: Signal<Option<QuestionPrompt>>,
     pending_ask_input: Rc<RefCell<Option<serde_json::Value>>>,
     turn_had_ask_tool: Rc<Cell<bool>>,
+    /// True once an interactive ACP `elicitation/create` prompt was shown or answered
+    /// during the current turn, preventing completed `ask` tool updates from re-opening
+    /// the same question card as a `ReplyPrompt` at `TurnDone`.
+    turn_had_elicitation: Rc<Cell<bool>>,
+    /// Tool call IDs of `ask` tools already answered or dismissed via elicitation so
+    /// subsequent completion `ToolCallUpdate` patches never re-record them.
+    answered_ask_tools: Rc<RefCell<HashSet<String>>>,
+    /// Tool call IDs that already triggered a Rivet PR refresh, avoiding duplicate fetches.
+    pr_refreshed_tools: Rc<RefCell<HashSet<String>>>,
+    /// True once a tool call in the current turn triggered a PR refresh.
+    turn_pr_refreshed: Rc<Cell<bool>>,
     last_question_dismiss_ms: Rc<Cell<f64>>,
     error: Signal<Option<String>>,
-    draft: Signal<String>,
+    composer_segments: Signal<Vec<ComposerSegment>>,
     attachments: Signal<Vec<Attachment>>,
     /// Prompts queued while a turn (or startup) is in progress; dispatched FIFO
     /// when the session returns to `AgentStatus::Idle`.
@@ -521,9 +942,9 @@ struct LiveAgent {
     /// immediately or added to the queue) to drive composer submit animations.
     /// The boolean marks whether it was sent directly (`true`) vs queued (`false`).
     submit_pulse: Signal<(u64, bool)>,
-    /// Monotonic counter incremented to move keyboard focus into the composer
-    /// (e.g. after pulling a queued prompt back into the draft for editing).
-    focus_composer: Signal<u64>,
+    /// Target `(seq, segment_id, utf16_offset)` for programmatic focus moves
+    /// inside the composer (`None` offset places the caret at the end).
+    pending_focus: Signal<Option<(u64, u64, Option<u32>)>>,
     next_image_num: Rc<Cell<u32>>,
     status: Signal<AgentStatus>,
     model: Signal<Option<String>>,
@@ -725,7 +1146,7 @@ impl StreamBatcher {
     }
 
     fn push_tool(&self, tc: ToolCallData) {
-        record_ask_tool_call(&self.live, tc.name.as_deref(), &tc.title, tc.raw_input.as_ref());
+        record_ask_tool_call(&self.live, &tc.id, tc.name.as_deref(), &tc.title, Some(tc.status), tc.raw_input.as_ref());
         let existing = self.live.tool_calls.borrow().get(&tc.id).copied();
         if let Some(tool) = existing {
             tool.title.set(tc.title);
@@ -742,11 +1163,15 @@ impl StreamBatcher {
             if tc.raw_input.is_some() {
                 tool.raw_input.set(tc.raw_input);
             }
+            if !self.is_replaying() {
+                maybe_refresh_pr_for_tool(self.shell, &self.live, &tc.id, tool);
+            }
             return;
         }
 
         // Register immediately in `tool_calls` so `ToolCallUpdate` and
         // `PermissionRequest` stay live even while this tile waits its turn.
+        let tc_id = tc.id.clone();
         let tool = self.live.owner.run(|| ToolSignals {
             key: next_key(),
             title: signal(tc.title),
@@ -755,9 +1180,13 @@ impl StreamBatcher {
             status: signal(tc.status),
             output: signal(tc.output),
             raw_input: signal(tc.raw_input),
+            expanded: signal(false),
             animate_in: signal(None),
         });
         self.live.tool_calls.borrow_mut().insert(tc.id, tool);
+        if !self.is_replaying() {
+            maybe_refresh_pr_for_tool(self.shell, &self.live, &tc_id, tool);
+        }
 
         if self.is_replaying() && self.queue.borrow().is_empty() {
             reveal_tool(&self.live, tool, None);
@@ -966,11 +1395,11 @@ pub fn start(
             permission,
             question,
             error,
-            draft,
+            composer_segments,
             attachments,
             queued_prompts,
             submit_pulse,
-            focus_composer,
+            pending_focus,
             status,
             model,
             modes,
@@ -984,11 +1413,11 @@ pub fn start(
                 signal(None),
                 signal(None),
                 signal(None),
-                signal(String::new()),
+                signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
                 signal(Vec::new()),
                 signal(Vec::new()),
                 signal((0_u64, false)),
-                signal(0_u64),
+                signal(None),
                 signal(AgentStatus::Starting),
                 signal(None),
                 signal(None),
@@ -1000,6 +1429,10 @@ pub fn start(
     let tool_calls = Rc::new(RefCell::new(HashMap::new()));
     let pending_ask_input = Rc::new(RefCell::new(None));
     let turn_had_ask_tool = Rc::new(Cell::new(false));
+    let turn_had_elicitation = Rc::new(Cell::new(false));
+    let answered_ask_tools = Rc::new(RefCell::new(HashSet::new()));
+    let pr_refreshed_tools = Rc::new(RefCell::new(HashSet::new()));
+    let turn_pr_refreshed = Rc::new(Cell::new(false));
     let last_question_dismiss_ms = Rc::new(Cell::new(0.0_f64));
     let next_image_num = Rc::new(Cell::new(1_u32));
     let applied_default_mode = Rc::new(Cell::new(false));
@@ -1039,13 +1472,17 @@ pub fn start(
                 question,
                 pending_ask_input,
                 turn_had_ask_tool,
+                turn_had_elicitation,
+                answered_ask_tools,
+                pr_refreshed_tools,
+                turn_pr_refreshed,
                 last_question_dismiss_ms,
                 error,
-                draft,
+                composer_segments,
                 attachments,
                 queued_prompts,
                 submit_pulse,
-                focus_composer,
+                pending_focus,
                 next_image_num,
                 status,
                 model,
@@ -1081,13 +1518,17 @@ pub fn start(
                         question,
                         pending_ask_input,
                         turn_had_ask_tool,
+                        turn_had_elicitation,
+                        answered_ask_tools,
+                        pr_refreshed_tools,
+                        turn_pr_refreshed,
                         last_question_dismiss_ms,
                         error,
-                        draft,
+                        composer_segments,
                         attachments,
                         queued_prompts,
                         submit_pulse,
-                        focus_composer,
+                        pending_focus,
                         next_image_num,
                         status,
                         model,
@@ -1121,11 +1562,11 @@ pub fn attach(
             permission,
             question,
             error,
-            draft,
+            composer_segments,
             attachments,
             queued_prompts,
             submit_pulse,
-            focus_composer,
+            pending_focus,
             status,
             model,
             modes,
@@ -1139,11 +1580,11 @@ pub fn attach(
                 signal(None),
                 signal(None),
                 signal(None),
-                signal(String::new()),
+                signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
                 signal(Vec::new()),
                 signal(Vec::new()),
                 signal((0_u64, false)),
-                signal(0_u64),
+                signal(None),
                 signal(AgentStatus::Starting),
                 signal(None),
                 signal(None),
@@ -1166,14 +1607,18 @@ pub fn attach(
         question,
         pending_ask_input: Rc::new(RefCell::new(None)),
         turn_had_ask_tool: Rc::new(Cell::new(false)),
+        turn_had_elicitation: Rc::new(Cell::new(false)),
+        answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+        pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+        turn_pr_refreshed: Rc::new(Cell::new(false)),
         last_question_dismiss_ms: Rc::new(Cell::new(0.0_f64)),
         next_image_num: Rc::new(Cell::new(1_u32)),
         error,
-        draft,
+        composer_segments,
         attachments,
         queued_prompts,
         submit_pulse,
-        focus_composer,
+        pending_focus,
         status,
         model,
         modes,
@@ -1210,6 +1655,7 @@ pub fn attach(
             ReplayItem::UserPrompt { text, attachments } => {
                 finish_assistant(&live);
                 live.turn_had_ask_tool.set(false);
+                live.turn_had_elicitation.set(false);
                 *live.pending_ask_input.borrow_mut() = None;
                 let parsed = deserialize_attachments(attachments);
                 let (body, attached, animate_in) = live.owner.run(|| (signal(text), signal(parsed), signal(None)));
@@ -1224,6 +1670,12 @@ pub fn attach(
             ReplayItem::Thought { text } => append_thought(&live, text),
             ReplayItem::Assistant { text } => append_assistant(&live, text),
             ReplayItem::ToolCall { data: tc } => {
+                if snapshot.status == DaemonStatus::Running
+                    && tc.status == ToolStatus::Completed
+                    && is_ask_tool(tc.name.as_deref(), &tc.title)
+                {
+                    live.answered_ask_tools.borrow_mut().insert(tc.id.clone());
+                }
                 apply_event(shell, id, &live, AcpEvent::ToolCall(tc));
             }
             ReplayItem::TurnDone { stop_reason, error } => {
@@ -1238,6 +1690,7 @@ pub fn attach(
                 };
                 settle_running_tools(&live, terminal);
                 live.turn_had_ask_tool.set(false);
+                live.turn_had_elicitation.set(false);
                 *live.pending_ask_input.borrow_mut() = None;
             }
         }
@@ -1360,8 +1813,10 @@ pub fn attach_note(id: u64, name: &str, text: &str) -> bool {
             });
         }
     });
-    if !updated_existing || !live.draft.with_untracked(|d| d.contains(&tag)) {
-        live.draft.update(|d| insert_tag_at_end(d, &tag));
+    if !updated_existing || !composer_contains_untracked(&live, &tag) {
+        if let Some((_, trailing)) = composer_trailing_text_signal(&live) {
+            trailing.update(|d| insert_tag_at_end(d, &tag));
+        }
     }
     true
 }
@@ -1423,7 +1878,7 @@ fn remove_queued_prompt(live: &LiveAgent, queued_id: u64) {
 }
 
 fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64) -> bool {
-    let composer_empty = live.draft.with_untracked(|d| d.trim().is_empty())
+    let composer_empty = composer_is_empty_untracked(live)
         && live.attachments.with_untracked(Vec::is_empty);
     if !composer_empty {
         return false;
@@ -1446,10 +1901,9 @@ fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64) -> bool {
         .filter(|a| matches!(a.kind, AttachmentKind::Image { .. }))
         .count() as u32
         + 1;
-    live.draft.set(item.text);
+    set_composer_plain_text(live, item.text, true);
     live.attachments.set(item.attachments);
     live.next_image_num.set(next_img);
-    live.focus_composer.update(|n| *n = n.wrapping_add(1));
     true
 }
 
@@ -1494,6 +1948,8 @@ fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: 
     live.error.set(None);
     live.question.set(None);
     live.turn_had_ask_tool.set(false);
+    live.turn_had_elicitation.set(false);
+    live.turn_pr_refreshed.set(false);
     *live.pending_ask_input.borrow_mut() = None;
     live.follow_tail.set(true);
     finish_assistant(&live);
@@ -1552,9 +2008,36 @@ fn ingest_event(shell: Shell, id: u64, live: &LiveAgent, batcher: &StreamBatcher
     }
 }
 
+fn tool_icon_untracked(tool: ToolSignals) -> ToolIcon {
+    let name = tool.name.get_untracked();
+    let kind = tool.kind.get_untracked();
+    let title = tool.title.get_untracked();
+    ToolIcon::resolve(name.as_deref(), kind.as_deref(), &title)
+}
+
+/// Keeps the newest todo card expanded while collapsing older todo snapshots so
+/// repeated updates in a long turn stay compact without hiding current progress.
+fn focus_latest_todo_card(live: &LiveAgent, latest: ToolSignals) {
+    if !tool_icon_untracked(latest).is_todo() {
+        return;
+    }
+    let others: Vec<ToolSignals> = live
+        .tool_calls
+        .borrow()
+        .values()
+        .copied()
+        .filter(|t| t.key != latest.key && tool_icon_untracked(*t).is_todo())
+        .collect();
+    for prev in others {
+        prev.expanded.set(false);
+    }
+    latest.expanded.set(true);
+}
+
 fn reveal_tool(live: &LiveAgent, tool: ToolSignals, animate_at_ms: Option<f64>) {
     finish_assistant(live);
     tool.animate_in.set(animate_at_ms);
+    focus_latest_todo_card(live, tool);
     let last_group = live.entries.with_untracked(|list| match list.last().map(|e| e.kind) {
         Some(EntryKind::ToolGroup(g)) => Some(g),
         _ => None,
@@ -1576,13 +2059,62 @@ fn is_cancelled_stop_reason(stop_reason: Option<&str>) -> bool {
     matches!(stop_reason, Some("cancelled" | "canceled"))
 }
 
-fn settle_running_tools(live: &LiveAgent, terminal: ToolStatus) {
-    let tools: Vec<ToolSignals> = live.tool_calls.borrow().values().copied().collect();
-    for tool in tools {
+fn settle_running_tools(live: &LiveAgent, terminal: ToolStatus) -> Vec<(String, ToolSignals)> {
+    let tools: Vec<(String, ToolSignals)> = live
+        .tool_calls
+        .borrow()
+        .iter()
+        .map(|(id, &tool)| (id.clone(), tool))
+        .collect();
+    let mut settled = Vec::new();
+    for (id, tool) in tools {
         if job_is_running(tool.status.get_untracked()) {
             tool.status.set(terminal);
+            settled.push((id, tool));
         }
     }
+    settled
+}
+
+fn maybe_refresh_pr_for_tool(shell: Shell, live: &LiveAgent, tool_id: &str, tool: ToolSignals) {
+    if live.status.get_untracked() == AgentStatus::Starting {
+        return;
+    }
+    if tool.status.get_untracked() != ToolStatus::Completed {
+        return;
+    }
+    if live.pr_refreshed_tools.borrow().contains(tool_id) {
+        return;
+    }
+    let name = tool.name.get_untracked();
+    let kind = tool.kind.get_untracked();
+    let title = tool.title.get_untracked();
+    let raw_input = tool.raw_input.get_untracked();
+    let output = tool.output.get_untracked();
+    if !crate::acp::tool_indicates_pr_change(name.as_deref(), kind.as_deref(), &title, raw_input.as_ref(), &output) {
+        return;
+    }
+    live.pr_refreshed_tools.borrow_mut().insert(tool_id.to_owned());
+    live.turn_pr_refreshed.set(true);
+    shell.refresh_pr(live.cwd.clone());
+    if let Some(extra_cwd) = crate::acp::tool_raw_input_cwd(raw_input.as_ref()) {
+        if extra_cwd != live.cwd && Path::new(&extra_cwd).is_dir() {
+            shell.refresh_pr(extra_cwd);
+        }
+    }
+}
+
+fn turn_assistant_mentions_pr_url(live: &LiveAgent) -> bool {
+    live.entries.with_untracked(|list| {
+        let start = list
+            .iter()
+            .rposition(|e| matches!(e.kind, EntryKind::User { .. }))
+            .map_or(0, |idx| idx + 1);
+        list[start..].iter().any(|e| match e.kind {
+            EntryKind::Assistant { text, .. } => text.with_untracked(|s| crate::acp::contains_github_pr_url(s)),
+            _ => false,
+        })
+    })
 }
 
 fn update_tool_status(tool: ToolSignals, next: ToolStatus) {
@@ -1598,6 +2130,7 @@ fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<
         live.question.set(None);
     }
     let had_ask = live.turn_had_ask_tool.replace(false);
+    live.turn_had_elicitation.set(false);
     let raw_ask = live.pending_ask_input.borrow_mut().take();
     let cancelled = is_cancelled_stop_reason(stop_reason.as_deref());
     let had_error = error.is_some();
@@ -1608,7 +2141,18 @@ fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<
     } else {
         ToolStatus::Completed
     };
-    settle_running_tools(live, terminal_tool_status);
+    let settled = settle_running_tools(live, terminal_tool_status);
+    let was_replaying = live.status.get_untracked() == AgentStatus::Starting;
+    if !was_replaying && terminal_tool_status == ToolStatus::Completed {
+        for (tool_id, tool) in settled {
+            maybe_refresh_pr_for_tool(shell, live, &tool_id, tool);
+        }
+        if !live.turn_pr_refreshed.get() && turn_assistant_mentions_pr_url(live) {
+            live.turn_pr_refreshed.set(true);
+            shell.refresh_pr(live.cwd.clone());
+        }
+    }
+    live.turn_pr_refreshed.set(false);
     let has_queued = !live.queued_prompts.with_untracked(Vec::is_empty);
     if let Some(msg) = error {
         live.error.set(Some(msg));
@@ -1701,6 +2245,8 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             finish_assistant(live);
             settle_running_tools(live, ToolStatus::Completed);
             live.turn_had_ask_tool.set(false);
+            live.turn_had_elicitation.set(false);
+            live.turn_pr_refreshed.set(false);
             *live.pending_ask_input.borrow_mut() = None;
             live.status.set(AgentStatus::Idle);
             live.model.set(model.clone());
@@ -1781,7 +2327,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
         AcpEvent::TextChunk(chunk) => append_assistant(live, chunk),
         AcpEvent::ThoughtChunk(chunk) => append_thought(live, chunk),
         AcpEvent::ToolCall(tc) => {
-            record_ask_tool_call(live, tc.name.as_deref(), &tc.title, tc.raw_input.as_ref());
+            record_ask_tool_call(live, &tc.id, tc.name.as_deref(), &tc.title, Some(tc.status), tc.raw_input.as_ref());
             let existing = live.tool_calls.borrow().get(&tc.id).copied();
             if let Some(tool) = existing {
                 tool.title.set(tc.title);
@@ -1798,7 +2344,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 if tc.raw_input.is_some() {
                     tool.raw_input.set(tc.raw_input);
                 }
+                maybe_refresh_pr_for_tool(shell, live, &tc.id, tool);
             } else {
+                let tc_id = tc.id.clone();
                 let tool = live.owner.run(|| ToolSignals {
                     key: next_key(),
                     title: signal(tc.title),
@@ -1807,14 +2355,17 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     status: signal(tc.status),
                     output: signal(tc.output),
                     raw_input: signal(tc.raw_input),
+                    expanded: signal(false),
                     animate_in: signal(None),
                 });
                 live.tool_calls.borrow_mut().insert(tc.id, tool);
                 reveal_tool(live, tool, None);
+                maybe_refresh_pr_for_tool(shell, live, &tc_id, tool);
             }
         }
         AcpEvent::ToolCallUpdate(patch) => {
             if let Some(tool) = live.tool_calls.borrow().get(&patch.id).copied() {
+                let was_todo = tool_icon_untracked(tool).is_todo();
                 if let Some(t) = patch.title {
                     tool.title.set(t);
                 }
@@ -1830,12 +2381,24 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 if let Some(out) = patch.output {
                     tool.output.set(out);
                 }
+                if !was_todo && tool_icon_untracked(tool).is_todo() {
+                    focus_latest_todo_card(live, tool);
+                }
                 let name = tool.name.get_untracked();
                 let title = tool.title.get_untracked();
-                record_ask_tool_call(live, name.as_deref(), &title, patch.raw_input.as_ref());
+                let current_status = tool.status.get_untracked();
+                record_ask_tool_call(
+                    live,
+                    &patch.id,
+                    name.as_deref(),
+                    &title,
+                    Some(current_status),
+                    patch.raw_input.as_ref(),
+                );
                 if patch.raw_input.is_some() {
                     tool.raw_input.set(patch.raw_input);
                 }
+                maybe_refresh_pr_for_tool(shell, live, &patch.id, tool);
             }
         }
         AcpEvent::PermissionRequest(mut req) => {
@@ -1868,6 +2431,8 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
         }
         AcpEvent::ElicitationRequest(req) => {
             if let Some(prompt) = QuestionPrompt::from_elicitation(req) {
+                live.turn_had_elicitation.set(true);
+                mark_active_ask_tools_answered(live);
                 live.question.set(Some(prompt));
                 live.status.set(AgentStatus::Permission);
                 shell.update_agent(id, |a| a.status = AgentStatus::Permission);
@@ -1881,6 +2446,8 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             live.error.set(None);
             live.question.set(None);
             live.turn_had_ask_tool.set(false);
+            live.turn_had_elicitation.set(false);
+            live.turn_pr_refreshed.set(false);
             *live.pending_ask_input.borrow_mut() = None;
             live.follow_tail.set(true);
             finish_assistant(live);
@@ -1937,13 +2504,14 @@ fn exit_label(code: Option<i32>) -> String {
 fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     let status = live.status.get_untracked();
     if status == AgentStatus::Permission {
-        let trimmed = live.draft.get_untracked();
-        if let Some(req) = live.permission.get_untracked() {
-            if let Ok(idx) = trimmed.trim().parse::<usize>() {
-                if let Some(opt) = idx.checked_sub(1).and_then(|i| req.options.get(i)) {
-                    live.draft.set(String::new());
-                    answer_permission(shell, id, live, Some(&opt.option_id));
-                    return;
+        if let Some(plain) = composer_single_plain_text(live) {
+            if let Some(req) = live.permission.get_untracked() {
+                if let Ok(idx) = plain.trim().parse::<usize>() {
+                    if let Some(opt) = idx.checked_sub(1).and_then(|i| req.options.get(i)) {
+                        clear_composer(live, true);
+                        answer_permission(shell, id, live, Some(&opt.option_id));
+                        return;
+                    }
                 }
             }
         }
@@ -1951,12 +2519,12 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     if status == AgentStatus::Exited {
         return;
     }
-    let text = live.draft.get_untracked();
+    let text = serialize_composer(live);
     let attachments = live.attachments.get_untracked();
-    if text.trim().is_empty() && attachments.is_empty() {
+    if text.is_empty() && attachments.is_empty() {
         return;
     }
-    live.draft.set(String::new());
+    clear_composer(live, true);
     live.attachments.set(Vec::new());
     live.next_image_num.set(1);
     let direct_send = status == AgentStatus::Idle;
@@ -1980,6 +2548,7 @@ fn cancel_turn(shell: Shell, id: u64, live: &LiveAgent) {
         }
         if let Some(q) = live.question.get_untracked() {
             if let QuestionSource::Elicitation { request_id } = q.source {
+                mark_active_ask_tools_answered(live);
                 client.respond_elicitation(request_id, "cancel", None);
             }
             live.question.set(None);
@@ -2014,8 +2583,40 @@ fn is_ask_tool(name: Option<&str>, title: &str) -> bool {
     name.is_some_and(matches_key) || matches_key(title)
 }
 
-fn record_ask_tool_call(live: &LiveAgent, name: Option<&str>, title: &str, raw_input: Option<&serde_json::Value>) {
+fn mark_active_ask_tools_answered(live: &LiveAgent) {
+    let ask_ids: Vec<String> = live
+        .tool_calls
+        .borrow()
+        .iter()
+        .filter_map(|(tc_id, tool)| {
+            let name = tool.name.get_untracked();
+            let title = tool.title.get_untracked();
+            is_ask_tool(name.as_deref(), &title).then(|| tc_id.clone())
+        })
+        .collect();
+    if !ask_ids.is_empty() {
+        live.answered_ask_tools.borrow_mut().extend(ask_ids);
+    }
+    live.turn_had_ask_tool.set(false);
+    *live.pending_ask_input.borrow_mut() = None;
+}
+
+fn record_ask_tool_call(
+    live: &LiveAgent,
+    tool_id: &str,
+    name: Option<&str>,
+    title: &str,
+    status: Option<ToolStatus>,
+    raw_input: Option<&serde_json::Value>,
+) {
     if !is_ask_tool(name, title) {
+        return;
+    }
+    if live.answered_ask_tools.borrow().contains(tool_id) {
+        return;
+    }
+    if status == Some(ToolStatus::Completed) && live.turn_had_elicitation.get() {
+        live.answered_ask_tools.borrow_mut().insert(tool_id.to_owned());
         return;
     }
     live.turn_had_ask_tool.set(true);
@@ -2120,9 +2721,16 @@ fn parse_raw_question_obj(idx: usize, obj: &serde_json::Map<String, serde_json::
     if options.len() < 2 {
         return None;
     }
+    let description = obj
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Some(QuestionItem {
         key: format!("q_{idx}"),
         prompt,
+        description,
         multi_select,
         is_boolean: false,
         required: true,
@@ -2230,6 +2838,7 @@ fn parse_questions_from_markdown(text: &str, allow_numbered: bool) -> Option<Vec
                 questions.push(QuestionItem {
                     key: format!("q_{idx}"),
                     prompt: run.prompt,
+                    description: None,
                     multi_select,
                     is_boolean: false,
                     required: true,
@@ -2357,6 +2966,8 @@ fn submit_question_prompt(shell: Shell, id: u64, live: &LiveAgent) {
     *live.pending_ask_input.borrow_mut() = None;
     match prompt.source {
         QuestionSource::Elicitation { ref request_id } => {
+            live.turn_had_elicitation.set(true);
+            mark_active_ask_tools_answered(live);
             let content = prompt.build_elicitation_content();
             if let Some(client) = live.client.as_ref() {
                 client.respond_elicitation(request_id.clone(), "accept", Some(content));
@@ -2380,8 +2991,8 @@ fn dismiss_question(shell: Shell, id: u64, live: &LiveAgent) {
     live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
     live.question.set(None);
     if let QuestionSource::Elicitation { request_id } = prompt.source {
-        live.turn_had_ask_tool.set(false);
-        *live.pending_ask_input.borrow_mut() = None;
+        live.turn_had_elicitation.set(true);
+        mark_active_ask_tools_answered(live);
         if let Some(client) = live.client.as_ref() {
             client.respond_elicitation(request_id, "cancel", None);
         }
@@ -3025,8 +3636,19 @@ fn chat_spinner(status: Signal<AgentStatus>) -> impl IntoElement {
     )
 }
 
-/// The mounted view for Agent tab `id`.
-pub fn agent_view(shell: Shell, id: u64) -> AnyElement {
+#[derive(Clone, Copy, PartialEq, Props)]
+pub struct AgentViewProps {
+    /// The Agent tab ([`crate::state::AgentTab::id`]).
+    pub tab: Prop<u32>,
+}
+
+/// The mounted view for an Agent tab. A component: `TextView` descendants adopt
+/// the nearest ancestor component's owner, so `markdown_parts` must be provided
+/// by a component rather than a plain function nested inside `resizable_panel`.
+#[component]
+pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
+    let shell = crate::state::shell();
+    let id = u64::from(props.tab.get_untracked());
     let Some(live) = SESSIONS.with(|s| s.borrow().get(&id).cloned()) else {
         return view()
             .flex_1()
@@ -3077,7 +3699,6 @@ pub fn agent_view(shell: Shell, id: u64) -> AnyElement {
         .flex_col()
         .p_3()
         .bg(move || Hsla::from(rgb(theme::current().xterm.background)))
-        .child(header(&live))
         .child(
             view()
                 .relative()
@@ -3225,27 +3846,66 @@ fn sticky_prompt_overlay(
         });
         let content: AnyElement = if has_text {
             let jump = jump_to_prompt.clone();
-            view()
-                .max_w(px(520.0))
-                .rounded(px(RADIUS))
-                .px(px(14.0))
-                .py_2()
-                .bg_linear_to_br()
-                .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
-                .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
-                .border_1()
-                .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.14))
-                .shadow_lg()
-                .cursor_pointer()
-                .on_press(move || jump())
-                .child(dynamic(move || {
-                    let t = body.get();
-                    if t.is_empty() {
-                        return None;
+            dynamic(move || {
+                let t = body.get();
+                if t.is_empty() {
+                    return None;
+                }
+                let jump_click = jump.clone();
+                let parts = parse_semantic_parts(&t, false);
+                let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
+                if !has_blocks {
+                    return Some(
+                        view()
+                            .max_w(px(520.0))
+                            .rounded(px(RADIUS))
+                            .px(px(14.0))
+                            .py_2()
+                            .bg_linear_to_br()
+                            .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
+                            .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
+                            .border_1()
+                            .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.14))
+                            .shadow_lg()
+                            .cursor_pointer()
+                            .on_press(move || jump_click())
+                            .child(paint_tagged_text(&t, size(), Some(size() * 1.65), Some(2)))
+                            .into_element(),
+                    );
+                }
+                let mut col = view()
+                    .max_w(px(520.0))
+                    .items_end()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .on_press(move || jump_click());
+                for part in parts.into_iter().take(2) {
+                    match part {
+                        ComposerPart::Text(txt) => {
+                            let trimmed = txt.trim();
+                            if !trimmed.is_empty() {
+                                col = col.child(
+                                    view()
+                                        .max_w(px(520.0))
+                                        .rounded(px(RADIUS))
+                                        .px(px(14.0))
+                                        .py_2()
+                                        .bg_linear_to_br()
+                                        .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
+                                        .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
+                                        .shadow_lg()
+                                        .child(paint_tagged_text(trimmed, size(), Some(size() * 1.65), Some(1))),
+                                );
+                            }
+                        }
+                        ComposerPart::Block { tag, content } => {
+                            col = col.child(semantic_text_card(tag, content, size(), Some(1)).shadow_lg());
+                        }
                     }
-                    Some(paint_tagged_text(&t, size(), Some(size() * 1.65), Some(2)))
-                }))
-                .into_element()
+                }
+                Some(col.into_element())
+            })
+            .into_element()
         } else {
             let jump = jump_to_prompt.clone();
             attachment_strip(attachments, None)
@@ -3274,27 +3934,6 @@ fn sticky_prompt_overlay(
     })
 }
 
-fn header(live: &LiveAgent) -> impl IntoElement {
-    let title = crate::paths::tilde(&live.cwd);
-
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .pb_2()
-        .min_w(px(0.0))
-        .child(
-            text(title)
-                .flex_1()
-                .min_w(px(0.0))
-                .number_of_lines(1)
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(FG)),
-        )
-}
-
 fn tool_glyph(status: ToolStatus) -> &'static str {
     match status {
         ToolStatus::Pending => "○",
@@ -3313,6 +3952,94 @@ fn tool_tone(status: ToolStatus) -> Rgba {
         ToolStatus::Failed => error_tone(),
         ToolStatus::Cancelled => muted(),
     }
+}
+
+fn semantic_text_card(tag: String, content: String, font_size: f32, max_lines: Option<u32>) -> View {
+    let mut card = view()
+        .max_w(px(520.0))
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(rgb(SEMANTIC_CARD_BG))
+        .px(px(12.0))
+        .py(px(8.0))
+        .gap(px(4.0))
+        .child(
+            text(tag)
+                .font_family(terminals::font_family())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .number_of_lines(1)
+                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+        );
+    if !content.is_empty() {
+        card = card.child(paint_tagged_text(&content, font_size, Some(font_size * 1.55), max_lines));
+    }
+    card
+}
+
+fn render_user_prompt_body(body: &str, font_size: f32) -> AnyElement {
+    let parts = parse_semantic_parts(body, false);
+    let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
+    if !has_blocks {
+        return view()
+            .max_w(px(520.0))
+            .rounded(px(RADIUS))
+            .px(px(14.0))
+            .py_2()
+            .bg_linear_to_br()
+            .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
+            .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
+            .child(paint_tagged_text(body, font_size, Some(font_size * 1.65), None))
+            .into_element();
+    }
+    let mut col = view().items_end().gap(px(6.0));
+    for part in parts {
+        match part {
+            ComposerPart::Text(txt) => {
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    col = col.child(
+                        view()
+                            .max_w(px(520.0))
+                            .rounded(px(RADIUS))
+                            .px(px(14.0))
+                            .py_2()
+                            .bg_linear_to_br()
+                            .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
+                            .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
+                            .child(paint_tagged_text(trimmed, font_size, Some(font_size * 1.65), None)),
+                    );
+                }
+            }
+            ComposerPart::Block { tag, content } => {
+                col = col.child(semantic_text_card(tag, content, font_size, None));
+            }
+        }
+    }
+    col.into_element()
+}
+
+fn assistant_markdown_view(
+    shell: Shell,
+    md_cwd: String,
+    click_cwd: String,
+    streaming: Signal<bool>,
+    markdown: impl Fn() -> String + 'static,
+) -> AnyElement {
+    text_view()
+        .w_full()
+        .markdown(move || Some(SharedString::from(linkify_files(&markdown(), &md_cwd))))
+        .styles(move || markdown_styles())
+        .options(move || MarkdownOptions {
+            streaming: streaming.get(),
+            ..MarkdownOptions::default()
+        })
+        .selectable(true)
+        .code_block_actions(vec![TextViewCodeAction::new("copy").with_label("Copy")])
+        .on_link_press(move |ev: &TextViewLinkPressEvent| {
+            handle_link_press(shell, &click_cwd, ev.url.as_ref());
+        })
+        .into_element()
 }
 
 /// Mounts a single thread entry once; all streaming/status updates flow
@@ -3342,21 +4069,13 @@ fn entry_row(
                 .child(when(
                     move || !body.with(String::is_empty),
                     move || {
-                        view()
-                            .max_w(px(520.0))
-                            .rounded(px(RADIUS))
-                            .px(px(14.0))
-                            .py_2()
-                            .bg_linear_to_br()
-                            .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
-                            .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
-                            .child(dynamic(move || {
-                                let t = body.get();
-                                if t.is_empty() {
-                                    return None;
-                                }
-                                Some(paint_tagged_text(&t, size(), Some(size() * 1.65), None))
-                            }))
+                        dynamic(move || {
+                            let t = body.get();
+                            if t.is_empty() {
+                                return None;
+                            }
+                            Some(render_user_prompt_body(&t, size()))
+                        })
                     },
                 ))
                 .child(when(
@@ -3407,27 +4126,108 @@ fn entry_row(
         // Assistant response: streaming Markdown rendered natively via `nsh_base::text_view`,
         // with Rivet-themed inline code colors and clickable underlined file links.
         EntryKind::Assistant { text: body, streaming } => {
-            let md_cwd = cwd.clone();
-            let click_cwd = cwd;
+            let shape = computed(move || {
+                body.with(|s| {
+                    if !s.contains("</") {
+                        return Vec::new();
+                    }
+                    let parts = parse_semantic_parts(s, true);
+                    if !parts.iter().any(|p| matches!(p, ComposerPart::Block { .. })) {
+                        return Vec::new();
+                    }
+                    parts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, p)| match p {
+                            ComposerPart::Text(_) => (idx, None),
+                            ComposerPart::Block { tag, .. } => (idx, Some(tag)),
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
+            let has_blocks = computed(move || !shape.with(Vec::is_empty));
             view()
                 .w_full()
                 .px_1()
                 .py(px(2.0))
-                .child(
-                    text_view()
+                .child(dynamic(move || {
+                    if !has_blocks.get() {
+                        let md_cwd = cwd.clone();
+                        let click_cwd = cwd.clone();
+                        return assistant_markdown_view(shell, md_cwd, click_cwd, streaming, move || body.get());
+                    }
+                    let row_cwd = cwd.clone();
+                    view()
                         .w_full()
-                        .markdown(move || Some(SharedString::from(linkify_files(&body.get(), &md_cwd))))
-                        .styles(move || markdown_styles())
-                        .options(move || MarkdownOptions {
-                            streaming: streaming.get(),
-                            ..MarkdownOptions::default()
-                        })
-                        .selectable(true)
-                        .code_block_actions(vec![TextViewCodeAction::new("copy").with_label("Copy")])
-                        .on_link_press(move |ev: &TextViewLinkPressEvent| {
-                            handle_link_press(shell, &click_cwd, ev.url.as_ref());
-                        }),
-                )
+                        .gap(px(8.0))
+                        .child(each(
+                            move || shape.get(),
+                            |(idx, tag)| (*idx, tag.clone()),
+                            move |item, _| {
+                                let (idx, tag) = item.get_untracked();
+                                let md_cwd = row_cwd.clone();
+                                let click_cwd = row_cwd.clone();
+                                match tag {
+                                    None => assistant_markdown_view(shell, md_cwd, click_cwd, streaming, move || {
+                                        body.with(|s| match parse_semantic_parts(s, true).into_iter().nth(idx) {
+                                            Some(ComposerPart::Text(t)) => t,
+                                            _ => String::new(),
+                                        })
+                                    }),
+                                    Some(tag_name) => {
+                                        let md_cwd_body = md_cwd.clone();
+                                        let click_cwd_body = click_cwd.clone();
+                                        view()
+                                            .w_full()
+                                            .rounded(px(8.0))
+                                            .overflow_hidden()
+                                            .bg(rgb(SEMANTIC_CARD_BG))
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .gap(px(4.0))
+                                            .child(
+                                                text(tag_name)
+                                                    .font_family(terminals::font_family())
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .number_of_lines(1)
+                                                    .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                            )
+                                            .child(when(
+                                                move || {
+                                                    body.with(|s| {
+                                                        match parse_semantic_parts(s, true).into_iter().nth(idx) {
+                                                            Some(ComposerPart::Block { content, .. }) => !content.is_empty(),
+                                                            _ => false,
+                                                        }
+                                                    })
+                                                },
+                                                move || {
+                                                    let md_cwd = md_cwd_body.clone();
+                                                    let click_cwd = click_cwd_body.clone();
+                                                    assistant_markdown_view(
+                                                        shell,
+                                                        md_cwd,
+                                                        click_cwd,
+                                                        streaming,
+                                                        move || {
+                                                            body.with(|s| {
+                                                                match parse_semantic_parts(s, true).into_iter().nth(idx) {
+                                                                    Some(ComposerPart::Block { content, .. }) => content,
+                                                                    _ => String::new(),
+                                                                }
+                                                            })
+                                                        },
+                                                    )
+                                                },
+                                            ))
+                                            .into_element()
+                                    }
+                                }
+                            },
+                        ))
+                        .into_element()
+                }))
                 .into_element()
         }
 
@@ -3646,6 +4446,306 @@ fn job_full_input(icon: ToolIcon, raw_input: Option<&serde_json::Value>) -> Opti
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubagentSummary {
+    /// Human-readable role or job title (e.g. "Codebase Researcher", "Explore auth flow").
+    role: String,
+    /// Kind/type pill shown next to the role (e.g. "research", "Explore", "workflow", "subagent").
+    badge: String,
+    /// Optional explicit model override (omits "inherit"/"default").
+    model: Option<String>,
+    /// Optional workspace/isolation mode (omits "inherit"/"default").
+    workspace: Option<String>,
+    /// Natural-language brief preview shown in the card body (proportional font).
+    brief: Option<String>,
+    /// Full prompt/instructions text for the expanded drawer.
+    full_prompt: Option<String>,
+}
+
+fn collapse_prose_preview(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= max_chars {
+        Some(collapsed)
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+fn non_default_meta(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("inherit")
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Extracts structured identity, metadata pills, and natural-language brief for
+/// a delegated subagent/workflow card from ACP tool metadata and `rawInput`.
+fn describe_subagent(
+    name: Option<&str>,
+    title: &str,
+    raw_input: Option<&serde_json::Value>,
+) -> SubagentSummary {
+    let raw_obj = raw_input.and_then(serde_json::Value::as_object);
+    let (clean_title, _) = clean_job_title(title);
+    let is_workflow = name
+        .map(|n| n.trim().eq_ignore_ascii_case("run_workflow"))
+        .unwrap_or(false)
+        || title.trim().to_ascii_lowercase().starts_with("workflow");
+
+    let agent_type = raw_obj
+        .and_then(|m| json_str(m, &["subagent_type", "TypeName", "agent_type", "agent", "type"]))
+        .and_then(single_line_summary);
+
+    let role_field = raw_obj
+        .and_then(|m| json_str(m, &["Role", "role", "description", "toolSummary", "summary", "title", "name"]))
+        .and_then(single_line_summary)
+        .filter(|s| !is_generic_job_title(s));
+
+    let full_prompt = raw_obj
+        .and_then(|m| json_str(m, &["Prompt", "prompt", "task", "instructions", "context"]))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let role = role_field
+        .or(clean_title)
+        .or_else(|| agent_type.clone())
+        .unwrap_or_else(|| if is_workflow { "Workflow".to_owned() } else { "Subagent".to_owned() });
+
+    let badge = match agent_type {
+        Some(kind) if !kind.eq_ignore_ascii_case(&role) => kind,
+        _ if is_workflow => "workflow".to_owned(),
+        _ => "subagent".to_owned(),
+    };
+
+    let model = non_default_meta(raw_obj.and_then(|m| json_str(m, &["Model", "model"])));
+    let workspace = non_default_meta(raw_obj.and_then(|m| json_str(m, &["Workspace", "workspace", "isolation"])));
+
+    let brief = full_prompt
+        .as_deref()
+        .and_then(|p| collapse_prose_preview(p, 200))
+        .filter(|b| !b.eq_ignore_ascii_case(&role));
+
+    SubagentSummary { role, badge, model, workspace, brief, full_prompt }
+}
+
+fn subagent_show_full_brief(summary: &SubagentSummary) -> bool {
+    let Some(full) = summary.full_prompt.as_deref() else {
+        return false;
+    };
+    if full.eq_ignore_ascii_case(&summary.role) {
+        return false;
+    }
+    full.contains('\n') || full.chars().count() > 110
+}
+
+/// Condenses a subagent's Markdown/prose output into a clean 1-line excerpt for
+/// the collapsed card footer, stripping leading Markdown markers and fenced blocks.
+fn subagent_output_preview(output: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut len = 0usize;
+    let mut in_fence = false;
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches(['#', '>', '-', '*', '+'])
+            .trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let cleaned = stripped.replace("**", "").replace('`', "");
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        len += cleaned.chars().count();
+        parts.push(cleaned.to_owned());
+        if len >= 140 || parts.len() >= 2 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    collapse_prose_preview(&parts.join(" · "), 140)
+}
+
+/// Returns `(primary_hex, secondary_hex, label_hex)` for a subagent card based
+/// on its kind badge and role so delegated agents stand apart from flat neutral
+/// execution cards and sibling subagents remain visually distinct.
+fn subagent_palette(badge: &str, role: &str) -> (u32, u32, u32) {
+    let probe = format!("{} {}", badge.trim(), role.trim()).to_ascii_lowercase();
+    if probe.contains("research")
+        || probe.contains("explore")
+        || probe.contains("search")
+        || probe.contains("scout")
+    {
+        (0x38bdf8, 0x6366f1, 0xe0f2fe)
+    } else if probe.contains("plan") || probe.contains("architect") || probe.contains("design") {
+        (0xa78bfa, 0xd946ef, 0xf3e8ff)
+    } else if probe.contains("review")
+        || probe.contains("audit")
+        || probe.contains("verify")
+        || probe.contains("test")
+        || probe.contains("qa")
+    {
+        (0x2dd4bf, 0x10b981, 0xccfbf1)
+    } else if probe.contains("debug") || probe.contains("fix") || probe.contains("bug") {
+        (0xfb7185, 0xf59e0b, 0xffe4e6)
+    } else if probe.contains("workflow") || probe.contains("swarm") || probe.contains("orchestrat") {
+        (0x60a5fa, 0x8b5cf6, 0xdbeafe)
+    } else {
+        (0x818cf8, 0xa855f7, 0xe0e7ff)
+    }
+}
+
+fn subagent_status_label(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Pending => "Queued",
+        ToolStatus::InProgress => "Working",
+        ToolStatus::Completed => "Done",
+        ToolStatus::Failed => "Failed",
+        ToolStatus::Cancelled => "Stopped",
+    }
+}
+
+/// Sweeping 2px top bar tinted in the subagent's accent hue while running.
+fn subagent_card_loader(palette: Memo<(u32, u32, u32)>) -> View {
+    if reduce_motion() {
+        return view()
+            .absolute()
+            .top_0()
+            .left(px(3.0))
+            .right_0()
+            .h(px(2.0))
+            .child(
+                view()
+                    .h_full()
+                    .w(relative(JOB_LOADER_WIDTH))
+                    .bg(move || Hsla::from(rgb(palette.get().0)).opacity(0.85)),
+            );
+    }
+    let width = animated_value(0.0);
+    let at = animated_value(-JOB_LOADER_WIDTH);
+    let sweep = Animation::timing(&at, 1.0, Timing::new(JOB_LOADER_MS, Easing::EaseInOut)).looped(None);
+    let _ = sweep.start();
+    cleanup(move || sweep.stop());
+    view()
+        .absolute()
+        .top_0()
+        .left(px(3.0))
+        .right_0()
+        .h(px(2.0))
+        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+        .child(
+            view()
+                .h_full()
+                .w(relative(JOB_LOADER_WIDTH))
+                .bg(move || Hsla::from(rgb(palette.get().0)))
+                .bind_translate_x(&at.mul(&width)),
+        )
+}
+
+/// Circular tinted bot avatar badge with a concentric orbital spinner ring while
+/// the subagent is active.
+fn subagent_avatar(palette: Memo<(u32, u32, u32)>, status: Signal<ToolStatus>) -> View {
+    view()
+        .relative()
+        .w(px(30.0))
+        .h(px(30.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .bg_linear_to_br()
+                .gradient_from(move || {
+                    if status.get() == ToolStatus::Failed {
+                        Hsla::from(error_tone()).opacity(0.28)
+                    } else {
+                        Hsla::from(rgb(palette.get().0)).opacity(0.28)
+                    }
+                })
+                .gradient_to(move || {
+                    if status.get() == ToolStatus::Failed {
+                        Hsla::from(error_tone()).opacity(0.10)
+                    } else {
+                        Hsla::from(rgb(palette.get().1)).opacity(0.14)
+                    }
+                })
+                .border_color(move || {
+                    if status.get() == ToolStatus::Failed {
+                        Hsla::from(error_tone()).opacity(0.55)
+                    } else if job_is_running(status.get()) {
+                        Hsla::from(rgb(palette.get().0)).opacity(0.18)
+                    } else {
+                        Hsla::from(rgb(palette.get().0)).opacity(0.42)
+                    }
+                })
+                .child(
+                    svg(ImageSrc::svg_markup(ToolIcon::Task.svg()))
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .text_color(move || {
+                            if status.get() == ToolStatus::Failed {
+                                Hsla::from(error_tone())
+                            } else {
+                                Hsla::from(rgb(palette.get().2))
+                            }
+                        }),
+                ),
+        )
+        .child(when(
+            move || job_is_running(status.get()),
+            move || {
+                if reduce_motion() {
+                    return view()
+                        .absolute()
+                        .inset_0()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(move || Hsla::from(rgb(palette.get().0)).opacity(0.55));
+                }
+                let angle = animated_value(0.0);
+                let spin = Animation::timing(&angle, 360.0, Timing::new(950.0, Easing::Linear)).looped(None);
+                let _ = spin.start();
+                cleanup(move || spin.stop());
+                view()
+                    .absolute()
+                    .inset_0()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(move || Hsla::from(rgb(palette.get().0)).opacity(0.16))
+                    .border_t_color(move || Hsla::from(rgb(palette.get().0)))
+                    .bind_rotate(&angle)
+            },
+        ))
+}
+
 /// Sweeping 2px top bar for a running job card, matching `src/hub/palette/cards.rs::loader`.
 fn job_card_loader() -> View {
     if reduce_motion() {
@@ -3678,7 +4778,1075 @@ fn job_card_loader() -> View {
         )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TodoStatus {
+    Completed,
+    InProgress,
+    Pending,
+    Cancelled,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TodoItem {
+    text: String,
+    details: Option<String>,
+    status: TodoStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TodoPhase {
+    title: Option<String>,
+    items: Vec<TodoItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TodoSnapshot {
+    phases: Vec<TodoPhase>,
+    active_phase_index: Option<usize>,
+    overall_done: usize,
+    overall_total: usize,
+    overall_open: usize,
+    summary_note: Option<String>,
+}
+
+impl TodoSnapshot {
+    fn all_complete(&self) -> bool {
+        self.overall_total > 0 && self.overall_open == 0
+    }
+
+    fn active_item(&self) -> Option<(Option<&str>, &TodoItem)> {
+        for phase in &self.phases {
+            if let Some(item) = phase.items.iter().find(|i| i.status == TodoStatus::InProgress) {
+                return Some((phase.title.as_deref(), item));
+            }
+        }
+        for phase in &self.phases {
+            if let Some(item) = phase.items.iter().find(|i| matches!(i.status, TodoStatus::Pending | TodoStatus::Blocked)) {
+                return Some((phase.title.as_deref(), item));
+            }
+        }
+        None
+    }
+
+    fn active_phase_title(&self) -> Option<&str> {
+        self.active_phase_index
+            .and_then(|idx| self.phases.get(idx))
+            .and_then(|p| p.title.as_deref())
+    }
+
+    fn footer_summary(&self) -> String {
+        let mut parts = Vec::new();
+        parts.push(format!("{} of {} done", self.overall_done, self.overall_total));
+        if self.all_complete() {
+            parts.push("all complete".to_owned());
+        } else {
+            parts.push(format!("{} open", self.overall_open));
+        }
+        let named_phases = self.phases.iter().filter(|p| p.title.is_some()).count();
+        if named_phases > 1 {
+            if let Some(idx) = self.active_phase_index {
+                parts.push(format!("phase {}/{}", idx + 1, self.phases.len()));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+fn parse_todo_status(raw: &str) -> Option<TodoStatus> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "complete" | "checked" | "x" => Some(TodoStatus::Completed),
+        "in_progress" | "in-progress" | "in progress" | "active" | "working" | "running" | "started" | "~" | "*"
+        | ">" | "→" | "•" | "/" => Some(TodoStatus::InProgress),
+        "pending" | "open" | "todo" | "not_started" | "not-started" | "queued" | "waiting" | "" => {
+            Some(TodoStatus::Pending)
+        }
+        "abandoned" | "cancelled" | "canceled" | "skipped" | "dropped" | "-" => Some(TodoStatus::Cancelled),
+        "blocked" | "failed" | "gate_failed" | "error" | "!" => Some(TodoStatus::Blocked),
+        _ => None,
+    }
+}
+
+fn strip_todo_bullet(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    for prefix in ["- ", "* ", "• "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(rest.trim_start());
+        }
+    }
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 {
+        let after = &trimmed[digits_len..];
+        if let Some(rest) = after.strip_prefix(". ").or_else(|| after.strip_prefix(") ")) {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+fn strip_trailing_status_bracket(s: &str) -> Option<(&str, TodoStatus)> {
+    let trimmed = s.trim_end();
+    if !trimmed.ends_with(']') {
+        return None;
+    }
+    let open = trimmed.rfind('[')?;
+    let inside = &trimmed[open + 1..trimmed.len() - 1];
+    let status = parse_todo_status(inside)?;
+    let before = trimmed[..open].trim_end();
+    if before.is_empty() {
+        return None;
+    }
+    Some((before, status))
+}
+
+/// Parses an OMP `Remaining items` line such as:
+/// `- Run repo checks (a, b) [pending] (Verify & Push)`
+fn parse_remaining_todo_line(line: &str) -> Option<(Option<String>, TodoItem)> {
+    let body = strip_todo_bullet(line)?;
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Check for trailing `[status] (Phase Name)` by scanning from the right so
+    // parenthetical notes inside the task text are preserved intact.
+    if trimmed.ends_with(')') {
+        if let Some(open_paren) = trimmed.rfind('(') {
+            let phase = trimmed[open_paren + 1..trimmed.len() - 1].trim();
+            let before_paren = trimmed[..open_paren].trim_end();
+            if !phase.is_empty() {
+                if let Some((text, status)) = strip_trailing_status_bracket(before_paren) {
+                    return Some((
+                        Some(phase.to_owned()),
+                        TodoItem { text: text.to_owned(), details: None, status },
+                    ));
+                }
+            }
+        }
+    }
+    if let Some((text, status)) = strip_trailing_status_bracket(trimmed) {
+        return Some((None, TodoItem { text: text.to_owned(), details: None, status }));
+    }
+    None
+}
+
+fn strip_trailing_status_paren(s: &str) -> Option<(&str, TodoStatus)> {
+    let trimmed = s.trim_end();
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    let open = trimmed.rfind('(')?;
+    let inside = trimmed[open + 1..trimmed.len() - 1].trim();
+    // Only match explicit multi-character status keywords so normal parenthetical
+    // notes like `(Verify & Push)` or `(a)` are never stripped.
+    let status = match inside.to_ascii_lowercase().as_str() {
+        "completed" | "done" => TodoStatus::Completed,
+        "in_progress" | "in-progress" | "in progress" | "active" => TodoStatus::InProgress,
+        "pending" | "open" => TodoStatus::Pending,
+        "abandoned" | "cancelled" | "canceled" | "skipped" => TodoStatus::Cancelled,
+        "blocked" | "failed" | "gate_failed" => TodoStatus::Blocked,
+        _ => return None,
+    };
+    let before = trimmed[..open].trim_end();
+    if before.is_empty() {
+        return None;
+    }
+    Some((before, status))
+}
+
+fn parse_checkbox_todo_line(line: &str) -> Option<TodoItem> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Bullet + bracketed checkbox or status token: `- [X] ...`, `- [~] ...`, `- [in_progress] ...`
+    if let Some(rest) = strip_todo_bullet(trimmed) {
+        if let Some(after_open) = rest.strip_prefix('[') {
+            if let Some(close) = after_open.find(']') {
+                let marker = &after_open[..close];
+                let after = after_open[close + 1..].trim();
+                if !after.is_empty() {
+                    if let Some(mut status) = parse_todo_status(marker) {
+                        let mut text = after;
+                        if let Some((clean, trailing_status)) =
+                            strip_trailing_status_bracket(text).or_else(|| strip_trailing_status_paren(text))
+                        {
+                            if status == TodoStatus::Pending {
+                                status = trailing_status;
+                            }
+                            text = clean;
+                        }
+                        return Some(TodoItem { text: text.to_owned(), details: None, status });
+                    }
+                }
+            }
+        }
+        // Bullet + trailing `[status]` without leading checkbox: `- Run tests [in_progress]`
+        if let Some((text, status)) = strip_trailing_status_bracket(rest) {
+            return Some(TodoItem { text: text.to_owned(), details: None, status });
+        }
+    }
+
+    // 2. Unicode status glyph at line start: `✓ Task`, `● Task`, `○ Task`, `◐ Task`, `☑ Task`, `☐ Task`
+    let unicode_prefixes: &[(&str, TodoStatus)] = &[
+        ("✓ ", TodoStatus::Completed),
+        ("✔ ", TodoStatus::Completed),
+        ("☑ ", TodoStatus::Completed),
+        ("✅ ", TodoStatus::Completed),
+        ("● ", TodoStatus::InProgress),
+        ("◐ ", TodoStatus::InProgress),
+        ("◑ ", TodoStatus::InProgress),
+        ("▸ ", TodoStatus::InProgress),
+        ("→ ", TodoStatus::InProgress),
+        ("☐ ", TodoStatus::Pending),
+        ("○ ", TodoStatus::Pending),
+        ("✗ ", TodoStatus::Cancelled),
+        ("✘ ", TodoStatus::Cancelled),
+        ("⊘ ", TodoStatus::Cancelled),
+    ];
+    let probe = strip_todo_bullet(trimmed).unwrap_or(trimmed);
+    for &(prefix, status) in unicode_prefixes {
+        if let Some(rest) = probe.strip_prefix(prefix) {
+            let text = rest.trim();
+            if !text.is_empty() {
+                return Some(TodoItem { text: text.to_owned(), details: None, status });
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_overall_counts(line: &str) -> Option<(usize, usize, usize)> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("Overall:")
+        .or_else(|| trimmed.strip_prefix("overall:"))?
+        .trim();
+    let first_tok = rest.split_whitespace().next()?;
+    let (done_s, total_s) = first_tok.split_once('/')?;
+    let done: usize = done_s.parse().ok()?;
+    let total: usize = total_s.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    let open = rest
+        .split(',')
+        .nth(1)
+        .and_then(|seg| seg.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or_else(|| total.saturating_sub(done));
+    Some((done, total, open))
+}
+
+fn parse_active_phase_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("active phase") {
+        return None;
+    }
+    let start = trimmed.find('"')? + 1;
+    let end = trimmed[start..].find('"')? + start;
+    let name = trimmed[start..end].trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn is_todo_metadata_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("remaining items")
+        || lower.starts_with("overall:")
+        || lower.starts_with("active phase")
+        || lower.starts_with("no remaining items")
+        || lower.starts_with("summary:")
+        || lower.starts_with("status:")
+        || lower.starts_with("note:")
+        || lower.starts_with("details:")
+}
+
+fn parse_phase_heading_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || strip_todo_bullet(trimmed).is_some() || is_todo_metadata_line(trimmed) {
+        return None;
+    }
+    if trimmed.starts_with('#') {
+        let heading = trimmed.trim_start_matches('#').trim().trim_end_matches(':').trim();
+        return (!heading.is_empty()).then(|| heading.to_owned());
+    }
+    if let Some(before_colon) = trimmed.strip_suffix(':') {
+        let heading = before_colon.trim();
+        if !heading.is_empty() && heading.len() <= 80 && !heading.contains("http://") && !heading.contains("https://") {
+            return Some(heading.to_owned());
+        }
+    }
+    None
+}
+
+fn normalize_todo_match_key(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+fn finalize_todo_snapshot(
+    mut phases: Vec<TodoPhase>,
+    active_phase_name: Option<String>,
+    overall_override: Option<(usize, usize, usize)>,
+    summary_note: Option<String>,
+) -> Option<TodoSnapshot> {
+    phases.retain(|p| !p.items.is_empty());
+    if phases.is_empty() {
+        return None;
+    }
+    let mut parsed_done = 0_usize;
+    let mut parsed_open = 0_usize;
+    let mut parsed_total = 0_usize;
+    for phase in &phases {
+        for item in &phase.items {
+            parsed_total += 1;
+            match item.status {
+                TodoStatus::Completed => parsed_done += 1,
+                TodoStatus::InProgress | TodoStatus::Pending | TodoStatus::Blocked => parsed_open += 1,
+                TodoStatus::Cancelled => {}
+            }
+        }
+    }
+
+    let (overall_done, overall_total, overall_open) = match overall_override {
+        Some((d, t, o)) if t >= parsed_total => (d, t, o),
+        _ => (parsed_done, parsed_total, parsed_open),
+    };
+
+    let active_phase_index = active_phase_name
+        .as_deref()
+        .and_then(|name| {
+            phases.iter().position(|p| {
+                p.title.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name))
+            })
+        })
+        .or_else(|| {
+            phases.iter().position(|p| p.items.iter().any(|i| i.status == TodoStatus::InProgress))
+        })
+        .or_else(|| {
+            phases
+                .iter()
+                .position(|p| p.items.iter().any(|i| matches!(i.status, TodoStatus::Pending | TodoStatus::Blocked)))
+        });
+
+    Some(TodoSnapshot {
+        phases,
+        active_phase_index,
+        overall_done,
+        overall_total,
+        overall_open,
+        summary_note,
+    })
+}
+
+fn parse_todo_text(text: &str) -> Option<TodoSnapshot> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(snap) = parse_todo_json(&val) {
+                return Some(snap);
+            }
+        }
+    }
+
+    let mut remaining: Vec<(Option<String>, TodoItem)> = Vec::new();
+    let mut in_remaining = false;
+    let mut overall_override: Option<(usize, usize, usize)> = None;
+    let mut active_phase_name: Option<String> = None;
+    let mut phases: Vec<TodoPhase> = Vec::new();
+    let mut current_phase: Option<usize> = None;
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim_end();
+        let t = line.trim();
+        if t.is_empty() {
+            in_remaining = false;
+            continue;
+        }
+
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("remaining items") {
+            in_remaining = true;
+            continue;
+        }
+        if let Some(counts) = parse_overall_counts(t) {
+            in_remaining = false;
+            overall_override = Some(counts);
+            continue;
+        }
+        if let Some(name) = parse_active_phase_name(t) {
+            in_remaining = false;
+            active_phase_name = Some(name);
+            continue;
+        }
+
+        if in_remaining {
+            if let Some(entry) = parse_remaining_todo_line(line) {
+                remaining.push(entry);
+                continue;
+            }
+            in_remaining = false;
+        }
+
+        if let Some(item) = parse_checkbox_todo_line(line) {
+            let idx = match current_phase {
+                Some(i) => i,
+                None => {
+                    phases.push(TodoPhase { title: None, items: Vec::new() });
+                    let i = phases.len() - 1;
+                    current_phase = Some(i);
+                    i
+                }
+            };
+            phases[idx].items.push(item);
+            continue;
+        }
+
+        if let Some(heading) = parse_phase_heading_line(line) {
+            phases.push(TodoPhase { title: Some(heading), items: Vec::new() });
+            current_phase = Some(phases.len() - 1);
+        }
+    }
+
+    let has_phase_items = phases.iter().any(|p| !p.items.is_empty());
+    if has_phase_items {
+        // Cross-reference `Remaining items` to preserve `[in_progress]` / `[blocked]`
+        // status and backfill any truncated trailing phase.
+        for (rem_phase, rem_item) in remaining {
+            let rem_key = normalize_todo_match_key(&rem_item.text);
+            let mut matched = false;
+            for phase in &mut phases {
+                let phase_ok = rem_phase.as_deref().is_none_or(|rp| {
+                    phase.title.as_deref().is_none_or(|pt| pt.eq_ignore_ascii_case(rp))
+                });
+                if !phase_ok {
+                    continue;
+                }
+                if let Some(existing) = phase
+                    .items
+                    .iter_mut()
+                    .find(|it| normalize_todo_match_key(&it.text) == rem_key)
+                {
+                    if existing.status == TodoStatus::Pending
+                        && matches!(rem_item.status, TodoStatus::InProgress | TodoStatus::Blocked | TodoStatus::Cancelled)
+                    {
+                        existing.status = rem_item.status;
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                if let Some(rp) = rem_phase {
+                    if let Some(phase) = phases
+                        .iter_mut()
+                        .find(|p| p.title.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&rp)))
+                    {
+                        phase.items.push(rem_item);
+                    }
+                }
+            }
+        }
+    } else if !remaining.is_empty() {
+        // Only the `Remaining items` block was present; group cleanly by phase.
+        phases.clear();
+        for (rem_phase, rem_item) in remaining {
+            if let Some(existing) = phases.iter_mut().find(|p| match (&p.title, &rem_phase) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            }) {
+                existing.items.push(rem_item);
+            } else {
+                phases.push(TodoPhase { title: rem_phase, items: vec![rem_item] });
+            }
+        }
+    }
+
+    finalize_todo_snapshot(phases, active_phase_name, overall_override, None)
+}
+
+fn parse_todo_item_value(val: &serde_json::Value) -> Option<(Option<String>, TodoItem)> {
+    if let Some(s) = val.as_str() {
+        let text = s.trim();
+        if text.is_empty() {
+            return None;
+        }
+        return Some((None, TodoItem { text: text.to_owned(), details: None, status: TodoStatus::Pending }));
+    }
+    let map = val.as_object()?;
+    let text = json_str(map, &["content", "title", "step", "text", "subject", "name", "activeForm"])?
+        .trim()
+        .to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    let status = json_str(map, &["status", "state"])
+        .and_then(parse_todo_status)
+        .unwrap_or_else(|| {
+            if json_bool(map, &["completed", "done"]) {
+                TodoStatus::Completed
+            } else {
+                TodoStatus::Pending
+            }
+        });
+    let details = json_str(map, &["details", "description", "notes", "note"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&text))
+        .map(str::to_owned);
+    let phase = json_str(map, &["phase", "group", "section"]).map(|s| s.trim().to_owned());
+    Some((phase, TodoItem { text, details, status }))
+}
+
+fn parse_todo_array(arr: &[serde_json::Value]) -> Vec<TodoPhase> {
+    let mut phases: Vec<TodoPhase> = Vec::new();
+    for entry in arr {
+        let Some((phase, item)) = parse_todo_item_value(entry) else {
+            continue;
+        };
+        if let Some(existing) = phases.iter_mut().find(|p| match (&p.title, &phase) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        }) {
+            existing.items.push(item);
+        } else {
+            phases.push(TodoPhase { title: phase, items: vec![item] });
+        }
+    }
+    phases
+}
+
+fn parse_todo_phases_array(arr: &[serde_json::Value]) -> Vec<TodoPhase> {
+    let mut phases = Vec::new();
+    for entry in arr {
+        let Some(map) = entry.as_object() else {
+            continue;
+        };
+        let title = json_str(map, &["name", "title", "label"]).map(|s| s.trim().to_owned());
+        let tasks = json_get_ci(map, &["tasks", "items", "todos", "steps"])
+            .and_then(serde_json::Value::as_array)
+            .map(|list| list.iter().filter_map(parse_todo_item_value).map(|(_, it)| it).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !tasks.is_empty() {
+            phases.push(TodoPhase { title, items: tasks });
+        }
+    }
+    phases
+}
+
+fn parse_todo_json(val: &serde_json::Value) -> Option<TodoSnapshot> {
+    if let Some(arr) = val.as_array() {
+        return finalize_todo_snapshot(parse_todo_array(arr), None, None, None);
+    }
+    let map = val.as_object()?;
+    let note = json_str(map, &["explanation", "summary"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(arr) = json_get_ci(map, &["phases"]).and_then(serde_json::Value::as_array) {
+        let phases = parse_todo_phases_array(arr);
+        if let Some(snap) = finalize_todo_snapshot(phases, None, None, note.clone()) {
+            return Some(snap);
+        }
+    }
+
+    if let Some(ops) = json_get_ci(map, &["ops"]).and_then(serde_json::Value::as_array) {
+        // OMP `todo_write` ops: prefer the latest `replace` op with full phases,
+        // otherwise gather any `add_phase` / `add` ops so pending tool calls still preview cleanly.
+        for op in ops.iter().rev() {
+            if let Some(om) = op.as_object() {
+                if let Some(arr) = json_get_ci(om, &["phases"]).and_then(serde_json::Value::as_array) {
+                    let phases = parse_todo_phases_array(arr);
+                    if let Some(snap) = finalize_todo_snapshot(phases, None, None, note.clone()) {
+                        return Some(snap);
+                    }
+                }
+            }
+        }
+        let mut phases: Vec<TodoPhase> = Vec::new();
+        for op in ops {
+            let Some(om) = op.as_object() else {
+                continue;
+            };
+            let kind = json_str(om, &["op", "action"]).unwrap_or("").to_ascii_lowercase();
+            if kind == "add_phase" {
+                let title = json_str(om, &["name", "title"]).map(|s| s.trim().to_owned());
+                let tasks = json_get_ci(om, &["tasks", "items"])
+                    .and_then(serde_json::Value::as_array)
+                    .map(|list| list.iter().filter_map(parse_todo_item_value).map(|(_, it)| it).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if !tasks.is_empty() {
+                    phases.push(TodoPhase { title, items: tasks });
+                }
+            } else if kind == "add" {
+                if let Some((phase, item)) = parse_todo_item_value(op) {
+                    phases.push(TodoPhase { title: phase, items: vec![item] });
+                }
+            }
+        }
+        if let Some(snap) = finalize_todo_snapshot(phases, None, None, note.clone()) {
+            return Some(snap);
+        }
+    }
+
+    for key in ["todos", "plan", "steps", "tasks", "items"] {
+        if let Some(arr) = json_get_ci(map, &[key]).and_then(serde_json::Value::as_array) {
+            let phases = parse_todo_array(arr);
+            if let Some(snap) = finalize_todo_snapshot(phases, None, None, note.clone()) {
+                return Some(snap);
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_todo_snapshot(output: &str, raw_input: Option<&serde_json::Value>) -> Option<TodoSnapshot> {
+    parse_todo_text(output).or_else(|| raw_input.and_then(parse_todo_json))
+}
+
+fn todo_card_title(name: Option<&str>, title: &str) -> &'static str {
+    let probe = name.unwrap_or(title).trim().to_ascii_lowercase();
+    if probe.contains("plan") {
+        "Plan"
+    } else {
+        "Todo"
+    }
+}
+
+/// Full-width collapsible checklist card for `todo` / `todowrite` / `plan` tool calls,
+/// following the understated visual language of [`question_bar`]: translucent dark surface,
+/// hairline border, stacked phase sections, circular status indicators, active-row highlight,
+/// proportional typography, and a quiet progress footer.
+fn tool_todo_card(tool: ToolSignals) -> impl IntoElement {
+    let is_expanded = move || tool.expanded.get();
+    let toggle = move || tool.expanded.update(|open| *open = !*open);
+
+    let snapshot = computed(move || {
+        let out = tool.output.get();
+        tool.raw_input.with(|raw| parse_todo_snapshot(&out, raw.as_ref()))
+    });
+
+    let revealed_at = tool.animate_in.get_untracked();
+    if revealed_at.is_some() {
+        tool.animate_in.set(None);
+    }
+    let animate = should_animate_tool_tile(revealed_at, nsh_core::time::unix_ms(), reduce_motion());
+
+    let card = view()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .rounded(px(RADIUS))
+        .overflow_hidden()
+        .bg(rgba(0x00000059))
+        .border_1()
+        .border_color(rgba(0xffffff14))
+        .child(when(move || job_is_running(tool.status.get()), job_card_loader))
+        // Clickable header row: always visible, summarizes progress and active task when collapsed.
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff0a)))
+                .on_press(toggle)
+                .child(
+                    svg(move || ImageSrc::svg_markup(ToolIcon::Todo.svg()))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_shrink_0()
+                        .text_color(move || {
+                            let status = tool.status.get();
+                            if status == ToolStatus::Failed {
+                                Hsla::from(error_tone())
+                            } else if let Some(snap) = snapshot.get() {
+                                if snap.all_complete() {
+                                    Hsla::from(success())
+                                } else if snap.active_item().is_some_and(|(_, it)| it.status == TodoStatus::InProgress)
+                                    || job_is_running(status)
+                                {
+                                    Hsla::from(rgb(theme::current().vars.accent))
+                                } else {
+                                    Hsla::from(muted())
+                                }
+                            } else {
+                                Hsla::from(muted())
+                            }
+                        }),
+                )
+                .child(
+                    view().flex_1().min_w(px(0.0)).child(dynamic(move || {
+                        let name = tool.name.get();
+                        let title = tool.title.get();
+                        let heading = todo_card_title(name.as_deref(), &title);
+                        let snap = snapshot.get();
+                        let expanded = is_expanded();
+
+                        let mut top = view().w_full().flex_row().items_baseline().gap(px(8.0)).child(
+                            text(heading)
+                                .flex_shrink_0()
+                                .text_size(px(13.5))
+                                .line_height(px(20.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(FG)),
+                        );
+
+                        if !expanded {
+                            if let Some(ref s) = snap {
+                                if let Some(phase_name) = s.active_phase_title() {
+                                    top = top.child(
+                                        text(phase_name.to_owned())
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .number_of_lines(1)
+                                            .text_size(px(12.0))
+                                            .line_height(px(18.0))
+                                            .text_color(faint()),
+                                    );
+                                }
+                            }
+                        }
+
+                        let mut col = view().w_full().min_w(px(0.0)).gap(px(2.0)).child(top);
+                        if !expanded {
+                            if let Some(ref s) = snap {
+                                if let Some((_, item)) = s.active_item() {
+                                    let is_active = item.status == TodoStatus::InProgress;
+                                    let mut preview = view().w_full().flex_row().items_center().gap(px(6.0));
+                                    if is_active {
+                                        preview = preview.child(
+                                            view()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                        );
+                                    }
+                                    preview = preview.child(
+                                        text(item.text.clone())
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .number_of_lines(1)
+                                            .text_size(px(12.0))
+                                            .line_height(px(17.0))
+                                            .text_color(if is_active { muted() } else { faint() }),
+                                    );
+                                    col = col.child(preview);
+                                } else if s.all_complete() {
+                                    col = col.child(
+                                        text(format!("All {} complete", s.overall_total))
+                                            .number_of_lines(1)
+                                            .text_size(px(12.0))
+                                            .line_height(px(17.0))
+                                            .text_color(faint()),
+                                    );
+                                }
+                            } else {
+                                let out = tool.output.get();
+                                if let Some(first) = single_line_summary(&out) {
+                                    col = col.child(
+                                        text(first)
+                                            .number_of_lines(1)
+                                            .text_size(px(12.0))
+                                            .line_height(px(17.0))
+                                            .text_color(faint()),
+                                    );
+                                }
+                            }
+                        }
+                        col
+                    })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(dynamic(move || {
+                            let status = tool.status.get();
+                            if status != ToolStatus::Completed {
+                                return Some(
+                                    chip(
+                                        move || SharedString::from(tool_glyph(tool.status.get())),
+                                        move || SharedString::from(tool.status.get().label()),
+                                        move || tool_tone(tool.status.get()),
+                                    )
+                                    .into_element(),
+                                );
+                            }
+                            if let Some(snap) = snapshot.get() {
+                                let all_done = snap.all_complete();
+                                let label = if all_done {
+                                    format!("✓ {}/{}", snap.overall_done, snap.overall_total)
+                                } else {
+                                    format!("{}/{}", snap.overall_done, snap.overall_total)
+                                };
+                                Some(
+                                    view()
+                                        .rounded_full()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .bg(if all_done {
+                                            Hsla::from(success()).opacity(0.16)
+                                        } else {
+                                            Hsla::from(rgba(0xffffff12))
+                                        })
+                                        .child(
+                                            text(label)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if all_done { success() } else { muted() }),
+                                        )
+                                        .into_element(),
+                                )
+                            } else {
+                                Some(
+                                    chip(
+                                        move || SharedString::from(tool_glyph(tool.status.get())),
+                                        move || SharedString::from(tool.status.get().label()),
+                                        move || tool_tone(tool.status.get()),
+                                    )
+                                    .into_element(),
+                                )
+                            }
+                        }))
+                        .child(
+                            text(move || if is_expanded() { "▾" } else { "▸" })
+                                .text_size(px(11.0))
+                                .text_color(faint()),
+                        ),
+                ),
+        )
+        // Expanded body mirroring `question_bar`: stacked phase sections, 15px status rings,
+        // subtle highlight on the active item, proportional typography, and quiet footer.
+        .child(when(is_expanded, move || {
+            view().w_full().border_t_1().border_color(rgba(0xffffff14)).child(dynamic(move || {
+                let Some(snap) = snapshot.get() else {
+                    let out = tool.output.get();
+                    let body_text = if out.trim().is_empty() {
+                        match tool.status.get() {
+                            ToolStatus::Pending | ToolStatus::InProgress => "Updating todos…".to_owned(),
+                            ToolStatus::Cancelled => "Cancelled".to_owned(),
+                            ToolStatus::Completed | ToolStatus::Failed => "No todo items".to_owned(),
+                        }
+                    } else {
+                        out
+                    };
+                    let is_placeholder = tool.output.with(|s| s.trim().is_empty());
+                    return Some(
+                        view()
+                            .w_full()
+                            .p(px(16.0))
+                            .child(
+                                text(body_text)
+                                    .px(px(10.0))
+                                    .text_size(px(13.0))
+                                    .line_height(px(19.0))
+                                    .text_color(if is_placeholder { faint() } else { muted() }),
+                            )
+                            .into_element(),
+                    );
+                };
+
+                let mut sections = view().w_full().gap(px(18.0));
+                for phase in &snap.phases {
+                    let mut section = view().w_full().gap(px(8.0));
+                    let phase_total = phase.items.len();
+                    let phase_done = phase.items.iter().filter(|i| i.status == TodoStatus::Completed).count();
+                    let phase_complete = phase_total > 0 && phase_done == phase_total;
+
+                    if let Some(title) = phase.title.as_ref() {
+                        let heading = view()
+                            .w_full()
+                            .flex_row()
+                            .items_baseline()
+                            .gap_2()
+                            .px(px(10.0))
+                            .child(
+                                text(title.clone())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(14.0))
+                                    .line_height(px(20.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if phase_complete { muted() } else { rgb(FG) }),
+                            )
+                            .child(
+                                text(format!("{phase_done}/{phase_total}"))
+                                    .text_size(px(11.0))
+                                    .text_color(if phase_complete { success() } else { faint() }),
+                            );
+                        section = section.child(heading);
+                    }
+
+                    let mut list = view().w_full().gap(px(6.0));
+                    for item in &phase.items {
+                        let indicator = match item.status {
+                            TodoStatus::InProgress => view()
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .mt(px(2.5))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .border_1()
+                                .items_center()
+                                .justify_center()
+                                .border_color(move || Hsla::from(rgb(theme::current().vars.accent)))
+                                .child(
+                                    view()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                ),
+                            TodoStatus::Completed => view()
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .mt(px(2.5))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .border_1()
+                                .items_center()
+                                .justify_center()
+                                .border_color(Hsla::from(success()).opacity(0.65))
+                                .bg(Hsla::from(success()).opacity(0.16))
+                                .child(
+                                    text("✓")
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(success()),
+                                ),
+                            TodoStatus::Pending => view()
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .mt(px(2.5))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .border_1()
+                                .items_center()
+                                .justify_center()
+                                .border_color(rgba(0xffffff33)),
+                            TodoStatus::Blocked => view()
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .mt(px(2.5))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .border_1()
+                                .items_center()
+                                .justify_center()
+                                .border_color(Hsla::from(warning()).opacity(0.75))
+                                .bg(Hsla::from(warning()).opacity(0.14))
+                                .child(
+                                    text("!")
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(warning()),
+                                ),
+                            TodoStatus::Cancelled => view()
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .mt(px(2.5))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .border_1()
+                                .items_center()
+                                .justify_center()
+                                .border_color(rgba(0xffffff26))
+                                .child(text("–").text_size(px(9.5)).text_color(faint())),
+                        };
+
+                        let mut label = text(item.text.clone())
+                            .text_size(px(13.5))
+                            .line_height(px(20.0))
+                            .text_color(match item.status {
+                                TodoStatus::InProgress => rgb(FG),
+                                TodoStatus::Pending => muted(),
+                                TodoStatus::Completed | TodoStatus::Cancelled => faint(),
+                                TodoStatus::Blocked => warning(),
+                            });
+                        if item.status == TodoStatus::Cancelled {
+                            label = label.line_through();
+                        }
+
+                        let mut label_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(label);
+                        if let Some(details) = item.details.as_ref() {
+                            label_col = label_col.child(
+                                text(details.clone())
+                                    .text_size(px(12.0))
+                                    .line_height(px(17.0))
+                                    .text_color(faint()),
+                            );
+                        }
+
+                        let row = view()
+                            .w_full()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(10.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(if item.status == TodoStatus::InProgress {
+                                rgba(0xffffff1a)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .child(indicator)
+                            .child(label_col);
+
+                        list = list.child(row);
+                    }
+
+                    section = section.child(list);
+                    sections = sections.child(section);
+                }
+
+                let mut body = view().w_full().p(px(16.0)).gap(px(14.0));
+                if let Some(note) = snap.summary_note.as_ref() {
+                    body = body.child(
+                        text(note.clone())
+                            .px(px(10.0))
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(faint()),
+                    );
+                }
+                body = body.child(sections).child(
+                    text(snap.footer_summary())
+                        .px(px(10.0))
+                        .pt(px(2.0))
+                        .text_size(px(11.0))
+                        .text_color(faint()),
+                );
+
+                Some(body.into_element())
+            }))
+        }));
+
+    if animate {
+        let progress = animated_value(0.0);
+        let offset_y = progress.interpolate(&[0.0, 1.0], &[TOOL_ENTER_OFFSET_Y, 0.0]);
+        let _ = progress.timing(1.0, TOOL_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+        cleanup(move || progress.stop());
+        card.bind_opacity(&progress).bind_translate_y(&offset_y)
+    } else {
+        card
+    }
+}
+
 fn tool_group_row(shell: Shell, cwd: String, group: ToolGroupSignals) -> AnyElement {
+    let item_cwd = cwd.clone();
     view()
         .w_full()
         .gap_2()
@@ -3691,13 +5859,14 @@ fn tool_group_row(shell: Shell, cwd: String, group: ToolGroupSignals) -> AnyElem
                 .child(each(
                     move || group.tools.get(),
                     |t| t.key,
-                    move |item, _| tool_item(item.get_untracked(), group.selected),
+                    move |item, _| tool_item(shell, item_cwd.clone(), item.get_untracked(), group.selected),
                 )),
         )
         .child(dynamic(move || {
             let sel_key = group.selected.get()?;
             let tool = group.tools.with_untracked(|list| list.iter().find(|t| t.key == sel_key).copied())?;
-            if tool_icon_of(tool).is_job() {
+            let ic = tool_icon_of(tool);
+            if ic.is_job() || ic.is_todo() {
                 return None;
             }
             Some(tool_detail_drawer(shell, cwd.clone(), tool, group.selected))
@@ -3705,15 +5874,395 @@ fn tool_group_row(shell: Shell, cwd: String, group: ToolGroupSignals) -> AnyElem
         .into_element()
 }
 
-fn tool_item(tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoElement {
-    let is_job = computed(move || tool_icon_of(tool).is_job());
+fn tool_item(shell: Shell, cwd: String, tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoElement {
+    let icon = computed(move || tool_icon_of(tool));
     dynamic(move || {
-        if is_job.get() {
+        let ic = icon.get();
+        if ic.is_subagent() {
+            tool_subagent_card(shell, cwd.clone(), tool).into_element()
+        } else if ic.is_todo() {
+            tool_todo_card(tool).into_element()
+        } else if ic.is_job() {
             tool_job_card(tool, selected).into_element()
         } else {
             tool_tile(tool, selected).into_element()
         }
     })
+}
+
+/// Dedicated card for delegated subagents and workflows, visually distinct from
+/// flat shell/eval execution cards via a tinted gradient surface, 3px left
+/// branch rail, circular bot avatar with orbital activity ring, identity/model
+/// metadata pills, proportional prose brief, collapsed reply preview, and
+/// native Markdown output drawer with clickable file links.
+fn tool_subagent_card(shell: Shell, cwd: String, tool: ToolSignals) -> impl IntoElement {
+    let is_expanded = move || tool.expanded.get();
+    let toggle = move || tool.expanded.update(|open| *open = !*open);
+
+    let summary = computed(move || {
+        let name = tool.name.get();
+        let title = tool.title.get();
+        tool.raw_input.with(|raw| describe_subagent(name.as_deref(), &title, raw.as_ref()))
+    });
+    let palette = computed(move || {
+        let vm = summary.get();
+        subagent_palette(&vm.badge, &vm.role)
+    });
+
+    let revealed_at = tool.animate_in.get_untracked();
+    if revealed_at.is_some() {
+        tool.animate_in.set(None);
+    }
+    let animate = should_animate_tool_tile(revealed_at, nsh_core::time::unix_ms(), reduce_motion());
+
+    let md_cwd = cwd.clone();
+    let click_cwd = cwd;
+
+    let card = view()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .rounded(px(RADIUS))
+        .overflow_hidden()
+        .border_1()
+        .border_color(move || {
+            let status = tool.status.get();
+            if status == ToolStatus::Failed {
+                Hsla::from(error_tone()).opacity(0.45)
+            } else {
+                let (primary, _, _) = palette.get();
+                let alpha = if job_is_running(status) {
+                    0.38
+                } else if is_expanded() {
+                    0.34
+                } else {
+                    0.22
+                };
+                Hsla::from(rgb(primary)).opacity(alpha)
+            }
+        })
+        .bg_linear_to_br()
+        .gradient_from(move || {
+            let base = theme::current().vars.bg_widget;
+            if tool.status.get() == ToolStatus::Failed {
+                Hsla::from(rgb(theme::mix(0xf87171, 0.14, base)))
+            } else {
+                let (primary, _, _) = palette.get();
+                let pct = if is_expanded() { 0.15 } else { 0.11 };
+                Hsla::from(rgb(theme::mix(primary, pct, base)))
+            }
+        })
+        .gradient_to(move || {
+            let base = theme::current().vars.bg_widget;
+            if tool.status.get() == ToolStatus::Failed {
+                Hsla::from(rgb(theme::mix(0xf87171, 0.05, base)))
+            } else {
+                let (_, secondary, _) = palette.get();
+                let pct = if is_expanded() { 0.06 } else { 0.04 };
+                Hsla::from(rgb(theme::mix(secondary, pct, base)))
+            }
+        })
+        // 3px left vertical branch rail signaling a delegated child agent thread.
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(3.0))
+                .bg(move || {
+                    let status = tool.status.get();
+                    if status == ToolStatus::Failed {
+                        Hsla::from(error_tone()).opacity(0.9)
+                    } else {
+                        let (primary, _, _) = palette.get();
+                        let alpha = if job_is_running(status) {
+                            0.95
+                        } else if status == ToolStatus::Cancelled {
+                            0.35
+                        } else {
+                            0.6
+                        };
+                        Hsla::from(rgb(primary)).opacity(alpha)
+                    }
+                }),
+        )
+        // Accent-tinted sweeping top bar while running.
+        .child(when(move || job_is_running(tool.status.get()), move || subagent_card_loader(palette)))
+        // Main clickable header: circular bot avatar + identity/pills/brief + status/chevron.
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .pl(px(14.0))
+                .pr_3()
+                .py(px(11.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff08)))
+                .on_press(toggle)
+                .child(subagent_avatar(palette, tool.status))
+                .child(
+                    view().flex_1().min_w(px(0.0)).child(dynamic(move || {
+                        let vm = summary.get();
+                        let (primary, _, label_hex) = palette.get();
+
+                        let mut id_row = view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                text(vm.role)
+                                    .number_of_lines(1)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(FG)),
+                            )
+                            .child(
+                                view()
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .bg(Hsla::from(rgb(primary)).opacity(0.22))
+                                    .child(
+                                        text(vm.badge)
+                                            .uppercase()
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Hsla::from(rgb(label_hex))),
+                                    ),
+                            );
+
+                        if let Some(model) = vm.model {
+                            id_row = id_row.child(
+                                view()
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .bg(rgba(0xffffff12))
+                                    .child(
+                                        text(model)
+                                            .font_family(terminals::font_family())
+                                            .text_size(px(9.5))
+                                            .text_color(muted()),
+                                    ),
+                            );
+                        }
+
+                        if let Some(workspace) = vm.workspace {
+                            id_row = id_row.child(
+                                view()
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .bg(rgba(0xffffff12))
+                                    .child(
+                                        text(workspace)
+                                            .font_family(terminals::font_family())
+                                            .text_size(px(9.5))
+                                            .text_color(faint()),
+                                    ),
+                            );
+                        }
+
+                        let mut col = view().w_full().min_w(px(0.0)).gap(px(4.0)).child(id_row);
+                        if let Some(brief) = vm.brief {
+                            col = col.child(
+                                text(brief)
+                                    .w_full()
+                                    .number_of_lines(2)
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.0))
+                                    .text_color(muted()),
+                            );
+                        }
+                        col
+                    })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .pt(px(2.0))
+                        .child(chip(
+                            move || SharedString::from(tool_glyph(tool.status.get())),
+                            move || SharedString::from(subagent_status_label(tool.status.get())),
+                            move || tool_tone(tool.status.get()),
+                        ))
+                        .child(
+                            text(move || if is_expanded() { "▾" } else { "▸" })
+                                .text_size(px(11.0))
+                                .text_color(faint()),
+                        ),
+                ),
+        )
+        // Collapsed 1-line reply preview strip when the subagent has emitted output.
+        .child(dynamic(move || {
+            if is_expanded() {
+                return None;
+            }
+            let preview = tool.output.with(|out| subagent_output_preview(out))?;
+            let (_, _, label_hex) = palette.get();
+            Some(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .border_t_1()
+                    .border_color(rgba(0xffffff12))
+                    .bg(rgba(0x00000024))
+                    .pl(px(14.0))
+                    .pr_3()
+                    .py(px(7.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0x00000038)))
+                    .on_press(toggle)
+                    .child(
+                        text("↳")
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(Hsla::from(rgb(label_hex)).opacity(0.85)),
+                    )
+                    .child(
+                        text(preview)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_size(px(11.0))
+                            .text_color(muted()),
+                    )
+                    .child(
+                        text("Read")
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(faint()),
+                    ),
+            )
+        }))
+        // Expanded drawer: optional full BRIEF well + native Markdown RESPONSE.
+        .child(when(is_expanded, move || {
+            let md_cwd = md_cwd.clone();
+            let click_cwd = click_cwd.clone();
+            let has_output = computed(move || !tool.output.with(String::is_empty));
+            view()
+                .w_full()
+                .child(dynamic(move || {
+                    let vm = summary.get();
+                    if !subagent_show_full_brief(&vm) {
+                        return None;
+                    }
+                    let full = vm.full_prompt?;
+                    Some(
+                        view()
+                            .w_full()
+                            .border_t_1()
+                            .border_color(rgba(0xffffff14))
+                            .bg(rgba(0x00000028))
+                            .pl(px(14.0))
+                            .pr_3()
+                            .py_2()
+                            .gap(px(4.0))
+                            .child(
+                                text("BRIEF")
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(faint()),
+                            )
+                            .child(
+                                scroll().max_h(px(130.0)).child(
+                                    text(full)
+                                        .w_full()
+                                        .text_size(px(11.0))
+                                        .line_height(px(17.0))
+                                        .text_color(muted()),
+                                ),
+                            ),
+                    )
+                }))
+                .child(dynamic(move || {
+                    if !has_output.get() {
+                        let empty_label = match tool.status.get() {
+                            ToolStatus::Pending => "Waiting for subagent to start…",
+                            ToolStatus::InProgress => "Subagent is working…",
+                            ToolStatus::Cancelled => "Subagent stopped",
+                            ToolStatus::Completed | ToolStatus::Failed => "No response returned",
+                        };
+                        Some(
+                            view()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(rgba(0xffffff14))
+                                .pl(px(14.0))
+                                .pr_3()
+                                .py_2()
+                                .child(text(empty_label).italic().text_size(px(11.0)).text_color(faint()))
+                                .into_element(),
+                        )
+                    } else {
+                        let link_cwd = md_cwd.clone();
+                        let press_cwd = click_cwd.clone();
+                        Some(
+                            view()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(rgba(0xffffff14))
+                                .bg(rgba(0x0000001c))
+                                .pl(px(14.0))
+                                .pr_3()
+                                .py_2()
+                                .gap(px(4.0))
+                                .child(
+                                    text("RESPONSE")
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(faint()),
+                                )
+                                .child(
+                                    scroll().max_h(px(320.0)).child(
+                                        text_view()
+                                            .w_full()
+                                            .markdown(move || {
+                                                Some(SharedString::from(linkify_files(&tool.output.get(), &link_cwd)))
+                                            })
+                                            .styles(move || subagent_markdown_styles(shell))
+                                            .options(move || MarkdownOptions {
+                                                streaming: job_is_running(tool.status.get()),
+                                                ..MarkdownOptions::default()
+                                            })
+                                            .selectable(true)
+                                            .code_block_actions(vec![
+                                                TextViewCodeAction::new("copy").with_label("Copy"),
+                                            ])
+                                            .on_link_press(move |ev: &TextViewLinkPressEvent| {
+                                                handle_link_press(shell, &press_cwd, ev.url.as_ref());
+                                            }),
+                                    ),
+                                )
+                                .into_element(),
+                        )
+                    }
+                }))
+        }));
+
+    if animate {
+        let progress = animated_value(0.0);
+        let offset_y = progress.interpolate(&[0.0, 1.0], &[TOOL_ENTER_OFFSET_Y, 0.0]);
+        let _ = progress.timing(1.0, TOOL_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+        cleanup(move || progress.stop());
+        card.bind_opacity(&progress).bind_translate_y(&offset_y)
+    } else {
+        card
+    }
 }
 
 fn tool_job_card(tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoElement {
@@ -5145,23 +7694,46 @@ fn question_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         let mut sections = view().w_full().gap(px(18.0));
         let mut flat = 0_usize;
 
+        if let Some(msg) = initial.message.as_ref().filter(|m| !m.is_empty()) {
+            sections = sections.child(
+                view().w_full().px(px(10.0)).child(
+                    text(msg.clone())
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .text_color(muted()),
+                ),
+            );
+        }
+
         for (q_idx, item) in initial.questions.iter().enumerate() {
             let mut section = view().w_full().gap(px(8.0));
-            if !item.prompt.is_empty() {
-                let mut heading = view().w_full().flex_row().items_baseline().gap_2().px(px(10.0));
-                heading = heading.child(
-                    text(item.prompt.clone())
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(FG)),
-                );
-                if item.multi_select {
-                    heading = heading.child(text("multi").text_size(px(11.0)).text_color(faint()));
+            if !item.prompt.is_empty() || item.description.is_some() {
+                let mut header = view().w_full().px(px(10.0)).gap(px(3.0));
+                if !item.prompt.is_empty() {
+                    let mut heading = view().w_full().flex_row().items_baseline().gap_2();
+                    heading = heading.child(
+                        text(item.prompt.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(FG)),
+                    );
+                    if item.multi_select {
+                        heading = heading.child(text("multi").text_size(px(11.0)).text_color(faint()));
+                    }
+                    header = header.child(heading);
                 }
-                section = section.child(heading);
+                if let Some(desc) = item.description.as_ref().filter(|d| !d.is_empty()) {
+                    header = header.child(
+                        text(desc.clone())
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(faint()),
+                    );
+                }
+                section = section.child(header);
             }
 
             let mut list = view().w_full().gap(px(6.0));
@@ -5528,11 +8100,303 @@ fn queued_prompt_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement
     )
 }
 
-/// Floating dark composer box + inline attachments + circular send/stop button
-/// + Bolt block caret matching `src/hub/palette/`.
-fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
-    let height = signal(44.0_f32);
-    let composer_h = signal(88.0_f32);
+fn composer_snapshot(live: &LiveAgent) -> Vec<ComposerPart> {
+    live.composer_segments.with_untracked(|segs| {
+        segs.iter()
+            .map(|seg| match &seg.kind {
+                ComposerSegmentKind::Text { text } => ComposerPart::Text(text.get_untracked()),
+                ComposerSegmentKind::Block { tag, content } => ComposerPart::Block {
+                    tag: tag.to_string(),
+                    content: content.get_untracked(),
+                },
+            })
+            .collect()
+    })
+}
+
+fn serialize_composer(live: &LiveAgent) -> String {
+    serialize_composer_parts(&composer_snapshot(live))
+}
+
+fn composer_is_empty_untracked(live: &LiveAgent) -> bool {
+    live.composer_segments.with_untracked(|segs| {
+        segs.len() == 1
+            && matches!(
+                &segs[0].kind,
+                ComposerSegmentKind::Text { text } if text.with_untracked(|t| t.trim().is_empty())
+            )
+    })
+}
+
+fn composer_has_draft(segments: Signal<Vec<ComposerSegment>>, attachments: Signal<Vec<Attachment>>) -> bool {
+    if !attachments.with(Vec::is_empty) {
+        return true;
+    }
+    segments.with(|segs| {
+        segs.iter().any(|seg| match &seg.kind {
+            ComposerSegmentKind::Text { text } => text.with(|t| !t.trim().is_empty()),
+            ComposerSegmentKind::Block { .. } => true,
+        })
+    })
+}
+
+fn composer_strictly_empty(segments: Signal<Vec<ComposerSegment>>) -> bool {
+    segments.with(|segs| {
+        segs.len() == 1
+            && matches!(
+                &segs[0].kind,
+                ComposerSegmentKind::Text { text } if text.with(String::is_empty)
+            )
+    })
+}
+
+fn composer_single_plain_text(live: &LiveAgent) -> Option<String> {
+    live.composer_segments.with_untracked(|segs| {
+        if segs.len() != 1 {
+            return None;
+        }
+        match &segs[0].kind {
+            ComposerSegmentKind::Text { text } => Some(text.get_untracked()),
+            ComposerSegmentKind::Block { .. } => None,
+        }
+    })
+}
+
+fn composer_contains_untracked(live: &LiveAgent, needle: &str) -> bool {
+    live.composer_segments.with_untracked(|segs| {
+        segs.iter()
+            .any(|seg| seg.text_signal().with_untracked(|t| t.contains(needle)))
+    })
+}
+
+fn composer_trailing_text_signal(live: &LiveAgent) -> Option<(u64, Signal<String>)> {
+    live.composer_segments.with_untracked(|segs| {
+        segs.iter().rev().find_map(|seg| match &seg.kind {
+            ComposerSegmentKind::Text { text } => Some((seg.id, *text)),
+            ComposerSegmentKind::Block { .. } => None,
+        })
+    })
+}
+
+fn request_segment_focus(live: &LiveAgent, seg_id: u64, offset: Option<u32>) {
+    live.pending_focus.set(Some((next_key(), seg_id, offset)));
+}
+
+fn clear_composer(live: &LiveAgent, focus: bool) {
+    let mut keep_id = None;
+    let owner = live.owner;
+    live.composer_segments.update(|segs| {
+        if let Some(last) = segs.pop() {
+            if let ComposerSegmentKind::Text { text } = last.kind {
+                text.set(String::new());
+                keep_id = Some(last.id);
+                segs.clear();
+                segs.push(last);
+                return;
+            }
+        }
+        segs.clear();
+        let fresh = ComposerSegment::new_text(owner, String::new());
+        keep_id = Some(fresh.id);
+        segs.push(fresh);
+    });
+    if focus {
+        if let Some(id) = keep_id {
+            request_segment_focus(live, id, Some(0));
+        }
+    }
+}
+
+fn set_composer_plain_text(live: &LiveAgent, text_val: String, focus_end: bool) {
+    let parts = parse_semantic_parts(&text_val, false);
+    let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
+    let owner = live.owner;
+    if has_blocks {
+        let mut next_segs = Vec::with_capacity(parts.len() + 1);
+        for part in parts {
+            match part {
+                ComposerPart::Text(t) => next_segs.push(ComposerSegment::new_text(owner, t)),
+                ComposerPart::Block { tag, content } => {
+                    next_segs.push(ComposerSegment::new_block(owner, tag, content));
+                }
+            }
+        }
+        if !matches!(next_segs.last(), Some(s) if matches!(s.kind, ComposerSegmentKind::Text { .. })) {
+            next_segs.push(ComposerSegment::new_text(owner, String::new()));
+        }
+        let focus_id = next_segs.last().map(|s| s.id);
+        if focus_end {
+            if let Some(id) = focus_id {
+                request_segment_focus(live, id, None);
+            }
+        }
+        live.composer_segments.set(next_segs);
+        return;
+    }
+    let end_u16 = utf16_of(&text_val, text_val.len());
+    let mut keep_id = None;
+    live.composer_segments.update(|segs| {
+        if let Some(last) = segs.pop() {
+            if let ComposerSegmentKind::Text { text } = last.kind {
+                text.set(text_val);
+                keep_id = Some(last.id);
+                segs.clear();
+                segs.push(last);
+                return;
+            }
+        }
+        segs.clear();
+        let fresh = ComposerSegment::new_text(owner, text_val);
+        keep_id = Some(fresh.id);
+        segs.push(fresh);
+    });
+    if focus_end {
+        if let Some(id) = keep_id {
+            request_segment_focus(live, id, Some(end_u16));
+        }
+    }
+}
+
+fn transform_text_to_semantic_block(live: &LiveAgent, seg_id: u64, trigger: SemanticTrigger) {
+    let block = ComposerSegment::new_block(live.owner, trigger.tag, String::new());
+    let block_id = block.id;
+    let owner = live.owner;
+    // Set pending_focus before mutating segments so mount-time auto_focus sees it
+    // regardless of whether `each` mounts synchronously or on flush.
+    request_segment_focus(live, block_id, Some(0));
+    let mut transformed = false;
+    live.composer_segments.update(|segs| {
+        let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
+            return;
+        };
+        let ComposerSegmentKind::Text { text } = segs[idx].kind else {
+            return;
+        };
+        transformed = true;
+        let is_last = idx + 1 == segs.len();
+        if !trigger.before.is_empty() {
+            text.set(trigger.before);
+            segs.insert(idx + 1, block);
+            if !trigger.after.is_empty() || is_last {
+                segs.insert(idx + 2, ComposerSegment::new_text(owner, trigger.after));
+            }
+        } else if !trigger.after.is_empty() || is_last {
+            text.set(trigger.after);
+            segs.insert(idx, block);
+        } else {
+            segs[idx] = block;
+        }
+    });
+    if !transformed {
+        live.pending_focus.set(None);
+    }
+}
+
+fn remove_semantic_block(live: &LiveAgent, block_id: u64) {
+    let mut focus_target: Option<(u64, Option<u32>)> = None;
+    live.composer_segments.update(|segs| {
+        let Some(idx) = segs.iter().position(|s| s.id == block_id) else {
+            return;
+        };
+        if !matches!(segs[idx].kind, ComposerSegmentKind::Block { .. }) {
+            return;
+        }
+        let prev_text = idx.checked_sub(1).and_then(|p| match &segs[p].kind {
+            ComposerSegmentKind::Text { text } => Some((segs[p].id, *text)),
+            ComposerSegmentKind::Block { .. } => None,
+        });
+        let next_text = segs.get(idx + 1).and_then(|s| match &s.kind {
+            ComposerSegmentKind::Text { text } => Some((s.id, *text)),
+            ComposerSegmentKind::Block { .. } => None,
+        });
+        match (prev_text, next_text) {
+            (Some((prev_id, prev_sig)), Some((_, next_sig))) => {
+                let left = prev_sig.get_untracked();
+                let right = next_sig.get_untracked();
+                let join_u16 = utf16_of(&left, left.len());
+                prev_sig.set(format!("{left}{right}"));
+                segs.drain(idx..=idx + 1);
+                focus_target = Some((prev_id, Some(join_u16)));
+            }
+            _ => {
+                segs.remove(idx);
+                if let Some(prev) = idx.checked_sub(1).and_then(|p| segs.get(p)) {
+                    focus_target = Some((prev.id, None));
+                } else if let Some(next) = segs.get(idx) {
+                    focus_target = Some((next.id, Some(0)));
+                }
+            }
+        }
+    });
+    if let Some((target_id, offset)) = focus_target {
+        request_segment_focus(live, target_id, offset);
+    }
+    prune_removed_tags(live);
+}
+
+fn prune_empty_text_segment(live: &LiveAgent, seg_id: u64) {
+    live.composer_segments.update(|segs| {
+        if segs.len() <= 1 {
+            return;
+        }
+        let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
+            return;
+        };
+        if idx + 1 >= segs.len() {
+            return;
+        }
+        if matches!(&segs[idx].kind, ComposerSegmentKind::Text { text } if text.with_untracked(String::is_empty)) {
+            segs.remove(idx);
+        }
+    });
+}
+
+fn focus_prev_from_empty_text(live: &LiveAgent, seg_id: u64) {
+    let mut target_id = None;
+    live.composer_segments.update(|segs| {
+        let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
+            return;
+        };
+        let Some(prev_idx) = idx.checked_sub(1) else {
+            return;
+        };
+        target_id = Some(segs[prev_idx].id);
+        if idx + 1 < segs.len() {
+            segs.remove(idx);
+        }
+    });
+    if let Some(prev_id) = target_id {
+        request_segment_focus(live, prev_id, None);
+    }
+}
+
+#[derive(Clone)]
+struct ComposerCtx {
+    shell: Shell,
+    id: u64,
+    live: LiveAgent,
+    focused_seg: Signal<Option<u64>>,
+    focused_selection: Signal<(usize, usize)>,
+    active_input: Rc<RefCell<Option<ActiveInput>>>,
+    open: Memo<Option<SlashMenu>>,
+    sel: Signal<usize>,
+    dismissed: Signal<Option<usize>>,
+    mode_menu_open: Signal<bool>,
+    question_keys_active: Memo<bool>,
+    send_submit: Rc<dyn Fn()>,
+    accept_slash: Rc<dyn Fn(&SlashSuggestion)>,
+    handle_escape: Rc<dyn Fn()>,
+    initial_focus_id: Option<u64>,
+}
+
+/// Editable ordinary text segment inside the composer, preserving inline
+/// `[Image #N]` / `[Note: ...]` pill rendering, Bolt block caret, and `$<tag> `
+/// semantic block trigger detection.
+fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>) -> AnyElement {
+    let segments = ctx.live.composer_segments;
+    let pending_focus = ctx.live.pending_focus;
+    let status = ctx.live.status;
+    let question = ctx.live.question;
     let focused = signal(false);
     let collapsed = signal(true);
     let selection = signal((0_usize, 0_usize));
@@ -5540,6 +8404,392 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let caret_at = signal((0.0_f32, 0.0_f32, 0.0_f32));
     let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
     let input_ref = element_ref();
+    let has_blocks = move || segments.with(|s| s.len() > 1);
+    let is_last = move || segments.with(|s| s.last().is_some_and(|last| last.id == seg_id));
+    let height = signal(if segments.with_untracked(|s| s.len() > 1) { 36.0_f32 } else { 44.0_f32 });
+
+    let last_focus_seq = Rc::new(Cell::new(0_u64));
+    let mount_focus = pending_focus.with_untracked(|p| match *p {
+        Some((seq, tid, offset)) if tid == seg_id => Some((seq, offset)),
+        _ => None,
+    });
+    let auto_focus = if let Some((seq, offset)) = mount_focus {
+        last_focus_seq.set(seq);
+        pending_focus.set(None);
+        let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|t| utf16_of(t, t.len())));
+        selection.set((pos as usize, pos as usize));
+        force_sel.set((pos, pos));
+        true
+    } else {
+        pending_focus.with_untracked(Option::is_none) && ctx.initial_focus_id == Some(seg_id)
+    };
+
+    {
+        let last_focus_seq = last_focus_seq.clone();
+        effect(move || {
+            let Some((seq, tid, offset)) = pending_focus.get() else {
+                return;
+            };
+            if tid != seg_id || seq == last_focus_seq.get() {
+                return;
+            }
+            last_focus_seq.set(seq);
+            pending_focus.set(None);
+            let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|t| utf16_of(t, t.len())));
+            selection.set((pos as usize, pos as usize));
+            force_sel.set((pos, pos));
+            input_ref.focus();
+        });
+    }
+
+    let live_change = ctx.live.clone();
+    let live_blur = ctx.live.clone();
+    let live_key = ctx.live.clone();
+    let live_submit = ctx.live.clone();
+    let active_on_focus = ctx.active_input.clone();
+    let active_on_blur = ctx.active_input.clone();
+    let send_submit = ctx.send_submit.clone();
+    let accept_slash = ctx.accept_slash.clone();
+    let handle_escape = ctx.handle_escape.clone();
+    let shell = ctx.shell;
+    let id = ctx.id;
+    let focused_seg = ctx.focused_seg;
+    let focused_selection = ctx.focused_selection;
+    let open = ctx.open;
+    let sel = ctx.sel;
+    let dismissed = ctx.dismissed;
+    let mode_menu_open = ctx.mode_menu_open;
+    let question_keys_active = ctx.question_keys_active;
+
+    view()
+        .relative()
+        .w_full()
+        .overflow_hidden()
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .px(px(10.0))
+                .py(px(8.0))
+                .pointer_events(PointerEvents::None)
+                .child(dynamic(move || {
+                    let v = text_sig.get();
+                    let sz = shell.font_size_tracked();
+                    if v.is_empty() {
+                        return view().into_element();
+                    }
+                    untracked(|| paint_tagged_text(&v, sz, None, None))
+                })),
+        )
+        .child(block_caret(shell, text_sig, caret, caret_at, focused, collapsed))
+        .child(
+            input()
+                .element_ref(&input_ref)
+                .multiline(true)
+                .submit_behavior(SubmitBehavior::Submit)
+                .value(move || text_sig.get())
+                .on_change(move |t: &str| {
+                    let prev = text_sig.get_untracked();
+                    let caret_before = byte_of(&prev, selection.get_untracked().0);
+                    dismissed.set(None);
+                    mode_menu_open.set(false);
+                    sel.set(0);
+                    if let Some(trigger) = detect_semantic_trigger(&prev, t, Some(caret_before)) {
+                        transform_text_to_semantic_block(&live_change, seg_id, trigger);
+                        prune_removed_tags(&live_change);
+                        return;
+                    }
+                    text_sig.set(t.to_owned());
+                    prune_removed_tags(&live_change);
+                })
+                .on_submit(move |_: &str| {
+                    if let Some(m) = open.get_untracked() {
+                        let item = m.items[sel.get_untracked().min(m.items.len() - 1)].clone();
+                        let v = text_sig.get_untracked();
+                        let at = byte_of(&v, caret.get_untracked()).min(v.len());
+                        let typed = v[m.from.min(at)..at].trim();
+                        let exact = format!("/{}", item.name);
+                        if typed != exact {
+                            accept_slash(&item);
+                            return;
+                        }
+                    }
+                    if question_keys_active.get_untracked() {
+                        activate_question_cursor(shell, id, &live_submit);
+                        return;
+                    }
+                    send_submit();
+                })
+                .on_focus(move || {
+                    focused.set(true);
+                    focused_seg.set(Some(seg_id));
+                    focused_selection.set(selection.get_untracked());
+                    *active_on_focus.borrow_mut() = Some(ActiveInput {
+                        seg_id,
+                        text: text_sig,
+                        selection,
+                        force_sel,
+                    });
+                })
+                .on_blur(move || {
+                    focused.set(false);
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_seg.set(None);
+                    }
+                    if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
+                        *active_on_blur.borrow_mut() = None;
+                    }
+                    prune_empty_text_segment(&live_blur, seg_id);
+                })
+                .on_selection_change(move |s: &Selection| {
+                    let range = (s.start as usize, s.end as usize);
+                    selection.set(range);
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_selection.set(range);
+                    }
+                    collapsed.set(s.start == s.end);
+                    sel.set(0);
+                })
+                .selected_range(move || force_sel.get())
+                .on_caret_move(move |c: &CaretEvent| {
+                    caret_at.set((c.bounds.origin.x.0, c.bounds.origin.y.0, c.bounds.size.height.0))
+                })
+                .on_key_press(move |key: &str| match key {
+                    "Escape" => handle_escape(),
+                    "Backspace" if text_sig.with_untracked(String::is_empty) => {
+                        focus_prev_from_empty_text(&live_key, seg_id);
+                    }
+                    _ => {}
+                })
+                .on_content_size_change(move |s: &Size<Points>| {
+                    let min_h = if segments.with_untracked(|segs| segs.len() > 1) { 36.0 } else { 44.0 };
+                    height.set((s.height.0 + 16.0).clamp(min_h, 160.0));
+                })
+                .auto_focus(auto_focus)
+                .auto_correct(false)
+                .auto_capitalize(AutoCapitalize::None)
+                .placeholder(move || {
+                    if has_blocks() {
+                        if !is_last() {
+                            return "";
+                        }
+                        return match status.get() {
+                            AgentStatus::Exited => "Session exited",
+                            _ => "Continue typing or $tag…",
+                        };
+                    }
+                    if let Some(is_elicit) = question.with(|q| q.as_ref().map(QuestionPrompt::is_elicitation)) {
+                        return if is_elicit {
+                            "Use ↑↓ and Enter above, or Esc to cancel…"
+                        } else {
+                            "Use ↑↓ and Enter above, or type a reply…"
+                        };
+                    }
+                    match status.get() {
+                        AgentStatus::Starting => "Starting… (type to queue)",
+                        AgentStatus::Idle => "Message…",
+                        AgentStatus::Running => "Queue a follow-up…",
+                        AgentStatus::Permission => "Type option number + Enter, or queue a follow-up…",
+                        AgentStatus::Exited => "Session exited",
+                    }
+                })
+                .placeholder_color(rgba(0xffffff80))
+                .caret_color(rgba(0xffffff00))
+                .selection_color(rgba(0xffffff40))
+                .text_color(rgba(0xffffff00))
+                .font_family(terminals::font_family())
+                .text_size(move || px(shell.font_size_tracked()))
+                .px(px(10.0))
+                .py(px(8.0))
+                .w_full()
+                .h(move || px(height.get())),
+        )
+        .into_element()
+}
+
+/// Editable semantic block card inside the composer (`$<tag> ` → card titled `<tag>`).
+/// Serialized client-side as `<tag>content</tag>` on prompt submission.
+fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, content: Signal<String>) -> AnyElement {
+    let pending_focus = ctx.live.pending_focus;
+    let selection = signal((0_usize, 0_usize));
+    let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+    let input_ref = element_ref();
+    let height = signal(34.0_f32);
+
+    let last_focus_seq = Rc::new(Cell::new(0_u64));
+    let mount_focus = pending_focus.with_untracked(|p| match *p {
+        Some((seq, tid, offset)) if tid == seg_id => Some((seq, offset)),
+        _ => None,
+    });
+    let auto_focus = if let Some((seq, offset)) = mount_focus {
+        last_focus_seq.set(seq);
+        pending_focus.set(None);
+        let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
+        selection.set((pos as usize, pos as usize));
+        force_sel.set((pos, pos));
+        true
+    } else {
+        false
+    };
+
+    {
+        let last_focus_seq = last_focus_seq.clone();
+        effect(move || {
+            let Some((seq, tid, offset)) = pending_focus.get() else {
+                return;
+            };
+            if tid != seg_id || seq == last_focus_seq.get() {
+                return;
+            }
+            last_focus_seq.set(seq);
+            pending_focus.set(None);
+            let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
+            selection.set((pos as usize, pos as usize));
+            force_sel.set((pos, pos));
+            input_ref.focus();
+        });
+    }
+
+    let live_change = ctx.live.clone();
+    let live_remove_btn = ctx.live.clone();
+    let live_remove_key = ctx.live.clone();
+    let active_on_focus = ctx.active_input.clone();
+    let active_on_blur = ctx.active_input.clone();
+    let send_submit = ctx.send_submit.clone();
+    let handle_escape = ctx.handle_escape.clone();
+    let shell = ctx.shell;
+    let focused_seg = ctx.focused_seg;
+    let focused_selection = ctx.focused_selection;
+    let mode_menu_open = ctx.mode_menu_open;
+    let placeholder = format!("Write {tag}…");
+
+    view()
+        .w_full()
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(rgb(SEMANTIC_CARD_BG))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px(px(10.0))
+                .pt(px(7.0))
+                .pb(px(2.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_press(move || input_ref.focus())
+                        .child(
+                            text(tag)
+                                .font_family(terminals::font_family())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .number_of_lines(1)
+                                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(4.0))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff1a)))
+                        .on_press(move || remove_semantic_block(&live_remove_btn, seg_id))
+                        .child(
+                            text("×")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(faint()),
+                        ),
+                ),
+        )
+        .child(
+            input()
+                .element_ref(&input_ref)
+                .multiline(true)
+                .submit_behavior(SubmitBehavior::Submit)
+                .value(move || content.get())
+                .on_change(move |t: &str| {
+                    content.set(t.to_owned());
+                    mode_menu_open.set(false);
+                    prune_removed_tags(&live_change);
+                })
+                .on_submit(move |_: &str| send_submit())
+                .on_focus(move || {
+                    focused_seg.set(Some(seg_id));
+                    focused_selection.set(selection.get_untracked());
+                    *active_on_focus.borrow_mut() = Some(ActiveInput {
+                        seg_id,
+                        text: content,
+                        selection,
+                        force_sel,
+                    });
+                })
+                .on_blur(move || {
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_seg.set(None);
+                    }
+                    if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
+                        *active_on_blur.borrow_mut() = None;
+                    }
+                })
+                .on_selection_change(move |s: &Selection| {
+                    let range = (s.start as usize, s.end as usize);
+                    selection.set(range);
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_selection.set(range);
+                    }
+                })
+                .selected_range(move || force_sel.get())
+                .on_key_press(move |key: &str| match key {
+                    "Escape" => handle_escape(),
+                    "Backspace" if content.with_untracked(String::is_empty) => {
+                        remove_semantic_block(&live_remove_key, seg_id);
+                    }
+                    _ => {}
+                })
+                .on_content_size_change(move |s: &Size<Points>| {
+                    height.set((s.height.0 + 12.0).clamp(34.0, 140.0));
+                })
+                .auto_focus(auto_focus)
+                .auto_correct(false)
+                .auto_capitalize(AutoCapitalize::None)
+                .placeholder(placeholder)
+                .placeholder_color(rgba(0xffffff55))
+                .text_color(rgb(FG))
+                .caret_color(rgb(FG))
+                .selection_color(rgba(0xffffff40))
+                .font_family(terminals::font_family())
+                .text_size(move || px(shell.font_size_tracked()))
+                .px(px(10.0))
+                .pt(px(2.0))
+                .pb(px(7.0))
+                .w_full()
+                .h(move || px(height.get())),
+        )
+        .into_element()
+}
+
+/// Floating dark composer box + semantic block cards + inline attachments
+/// + circular send/stop button + Bolt block caret matching `src/hub/palette/`.
+fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
+    let composer_h = signal(88.0_f32);
+    let focused_seg = signal(None::<u64>);
+    let focused_selection = signal((0_usize, 0_usize));
+    let active_input: Rc<RefCell<Option<ActiveInput>>> = Rc::new(RefCell::new(None));
     let sel = signal(0_usize);
     let dismissed = signal(None::<usize>);
 
@@ -5548,31 +8798,15 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let modes = live.modes;
     let usage = live.usage;
     let mode_menu_open = signal(false);
-    let draft = live.draft;
+    let segments = live.composer_segments;
     let attachments = live.attachments;
     let commands = live.commands;
     let status = live.status;
     let question = live.question;
     let submit_pulse = live.submit_pulse;
-    let focus_composer = live.focus_composer;
     let cwd_for_keys = live.cwd.clone();
     let hub_ctx = use_context::<crate::hub::Hub>();
-
-    // Focus the composer input when a queued prompt is pulled back for editing.
-    {
-        let last_focus = Rc::new(Cell::new(focus_composer.get_untracked()));
-        effect(move || {
-            let seq = focus_composer.get();
-            if seq == last_focus.get() {
-                return;
-            }
-            last_focus.set(seq);
-            let units = draft.with_untracked(|d| utf16_of(d, d.len()));
-            selection.set((units as usize, units as usize));
-            force_sel.set((units, units));
-            input_ref.focus();
-        });
-    }
+    let initial_focus_id = segments.with_untracked(|segs| segs.last().map(|s| s.id));
 
     // Tactile submit feedback: brief accent glow across the composer and a
     // crisp button scale pulse whenever a prompt is sent or queued.
@@ -5615,20 +8849,31 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         btn_scale.stop();
     });
 
+    let any_focused = computed(move || focused_seg.get().is_some());
+    let has_blocks = computed(move || segments.with(|segs| segs.len() > 1));
+
     let menu = computed(move || {
-        let v = draft.get();
-        let at = byte_of(&v, caret.get()).min(v.len());
+        let v = segments.with(|segs| {
+            if segs.len() != 1 {
+                return None;
+            }
+            match &segs[0].kind {
+                ComposerSegmentKind::Text { text } => Some(text.get()),
+                ComposerSegmentKind::Block { .. } => None,
+            }
+        })?;
+        let at = byte_of(&v, focused_selection.get().0).min(v.len());
         commands.with(|cmds| slash_suggestions(&v, at, cmds))
     });
     let open = computed(move || {
         let m = menu.get()?;
-        (focused.get() && !m.items.is_empty() && dismissed.get() != Some(m.from)).then_some(m)
+        (any_focused.get() && !m.items.is_empty() && dismissed.get() != Some(m.from)).then_some(m)
     });
     let question_keys_active = computed(move || {
         if !question.with(Option::is_some) || open.get().is_some() || mode_menu_open.get() {
             return false;
         }
-        if !draft.with(|d| d.is_empty()) {
+        if !composer_strictly_empty(segments) {
             return false;
         }
         if shell.panes_overlay.get() {
@@ -5640,59 +8885,151 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         shell.directory() == cwd_for_keys && shell.shown(&cwd_for_keys) == Some(id)
     });
 
-    let accept = move |item: &SlashSuggestion| {
-        let Some(m) = open.get_untracked() else {
-            return;
-        };
-        let v = draft.get_untracked();
-        let at = byte_of(&v, caret.get_untracked()).min(v.len());
-        let next = format!("{}{}{}", &v[..m.from], item.insert, &v[at..]);
-        let to = m.from + item.insert.len();
-        let units = utf16_of(&next, to);
-        draft.set(next);
-        selection.set((units as usize, units as usize));
-        force_sel.set((units, units));
-        dismissed.set(None);
-        sel.set(0);
-        input_ref.focus();
-    };
+    let accept_slash: Rc<dyn Fn(&SlashSuggestion)> = Rc::new({
+        let live = live.clone();
+        move |item: &SlashSuggestion| {
+            let Some(m) = open.get_untracked() else {
+                return;
+            };
+            let seg = segments.with_untracked(|segs| {
+                if segs.len() != 1 {
+                    return None;
+                }
+                match &segs[0].kind {
+                    ComposerSegmentKind::Text { text } => Some((segs[0].id, *text)),
+                    ComposerSegmentKind::Block { .. } => None,
+                }
+            });
+            let Some((seg_id, text_sig)) = seg else {
+                return;
+            };
+            let v = text_sig.get_untracked();
+            let at = byte_of(&v, focused_selection.get_untracked().0).min(v.len());
+            let next = format!("{}{}{}", &v[..m.from], item.insert, &v[at..]);
+            let to = m.from + item.insert.len();
+            let units = utf16_of(&next, to);
+            text_sig.set(next);
+            dismissed.set(None);
+            sel.set(0);
+            request_segment_focus(&live, seg_id, Some(units));
+        }
+    });
 
-    let send_submit = Rc::new({
+    let send_submit: Rc<dyn Fn()> = Rc::new({
         let live = live.clone();
         move || send_draft(shell, id, &live)
     });
+    let handle_escape: Rc<dyn Fn()> = Rc::new({
+        let esc_live = live.clone();
+        move || {
+            if mode_menu_open.get_untracked() {
+                mode_menu_open.set(false);
+            } else if let Some(m) = open.get_untracked() {
+                dismissed.set(Some(m.from));
+            } else if question.with_untracked(Option::is_some) {
+                dismiss_question(shell, id, &esc_live);
+            } else if matches!(status.get_untracked(), AgentStatus::Running | AgentStatus::Permission)
+                && (nsh_core::time::unix_ms() - esc_live.last_question_dismiss_ms.get()) > 150.0
+            {
+                cancel_turn(shell, id, &esc_live);
+            }
+        }
+    });
+
     let send_btn = send_submit.clone();
     let queue_btn = send_submit.clone();
-    let esc_live = live.clone();
+    let cmd_enter_submit = send_submit.clone();
+    let accept_for_keys = accept_slash.clone();
+    let accept_for_menu = accept_slash.clone();
     let q_down_live = live.clone();
     let q_up_live = live.clone();
     let q_enter_live = live.clone();
-    let q_submit_live = live.clone();
     let q_space_live = live.clone();
     let q_esc_live = live.clone();
     let paste_live = live.clone();
     let drop_live = live.clone();
     let remove_live = live.clone();
     let mode_pick_live = live.clone();
+    let tab_live = live.clone();
+    let shift_tab_live = live.clone();
+    let seg_ctx = ComposerCtx {
+        shell,
+        id,
+        live: live.clone(),
+        focused_seg,
+        focused_selection,
+        active_input: active_input.clone(),
+        open,
+        sel,
+        dismissed,
+        mode_menu_open,
+        question_keys_active,
+        send_submit: send_submit.clone(),
+        accept_slash,
+        handle_escape,
+        initial_focus_id,
+    };
     let stop_live = live;
 
-    let has_draft = move || !draft.with(|d| d.trim().is_empty()) || !attachments.with(Vec::is_empty);
+    let has_draft = move || composer_has_draft(segments, attachments);
     let can_submit = move || status.get() != AgentStatus::Exited && has_draft();
     let is_busy = move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission);
 
-    // Intercept Cmd+V while the composer has focus so pasted clipboard images
-    // attach cleanly with an inline tag + 40×40 preview, while plain text still pastes normally.
+    // Intercept Cmd+V and Cmd+Enter while any composer input has focus.
+    {
+        let active_paste = active_input.clone();
+        effect(move || {
+            if !any_focused.get() {
+                return;
+            }
+            let live = paste_live.clone();
+            let active_paste = active_paste.clone();
+            on_key_with("cmd+v", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                let live = live.clone();
+                let target = active_paste.borrow().clone();
+                spawn(async move {
+                    handle_paste(&live, target).await;
+                });
+            });
+            let submit = cmd_enter_submit.clone();
+            on_key_with("cmd+enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                submit();
+            });
+        });
+    }
+
+    // Tab / Shift+Tab cycle keyboard focus between composer segments when semantic blocks exist.
     effect(move || {
-        if !focused.get() {
+        if !any_focused.get() || !has_blocks.get() || open.get().is_some() || mode_menu_open.get() {
             return;
         }
-        let live = paste_live.clone();
-        on_key_with("cmd+v", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-            let live = live.clone();
-            let sel_range = selection.get_untracked();
-            spawn(async move {
-                handle_paste(&live, sel_range, selection).await;
+        let live_next = tab_live.clone();
+        on_key_with("tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            let cur = focused_seg.get_untracked();
+            let next_id = segments.with_untracked(|segs| {
+                if segs.len() < 2 {
+                    return None;
+                }
+                let pos = cur.and_then(|cid| segs.iter().position(|s| s.id == cid)).unwrap_or(0);
+                Some(segs[(pos + 1) % segs.len()].id)
             });
+            if let Some(target_id) = next_id {
+                request_segment_focus(&live_next, target_id, None);
+            }
+        });
+        let live_prev = shift_tab_live.clone();
+        on_key_with("shift+tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            let cur = focused_seg.get_untracked();
+            let prev_id = segments.with_untracked(|segs| {
+                if segs.len() < 2 {
+                    return None;
+                }
+                let pos = cur.and_then(|cid| segs.iter().position(|s| s.id == cid)).unwrap_or(0);
+                Some(segs[(pos + segs.len() - 1) % segs.len()].id)
+            });
+            if let Some(target_id) = prev_id {
+                request_segment_focus(&live_prev, target_id, None);
+            }
         });
     });
 
@@ -5709,10 +9046,11 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             let n = open.get_untracked().map_or(1, |m| m.items.len()).max(1);
             sel.update(|s| *s = (*s + n - 1) % n);
         });
+        let accept_key = accept_for_keys.clone();
         on_key_with("tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
             if let Some(m) = open.get_untracked() {
                 let item = m.items[sel.get_untracked().min(m.items.len() - 1)].clone();
-                accept(&item);
+                accept_key(&item);
             }
         });
         on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
@@ -5755,7 +9093,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                 toggle_question_cursor(&live_space);
             });
         }
-        if !focused.get() {
+        if !any_focused.get() {
             let live_enter = q_enter_live.clone();
             on_key_with("enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
                 activate_question_cursor(shell, id, &live_enter);
@@ -5763,6 +9101,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         }
     });
 
+    let active_drop = active_input;
     view()
         .relative()
         .gap_2()
@@ -5773,9 +9112,9 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         .bg(rgba(0x00000059))
         .on_layout(move |b: &Bounds<Points>| composer_h.set(b.size.height.0))
         .on_file_drop(move |ev: &FileDropEvent| {
-            let sel_range = selection.get_untracked();
+            let target = active_drop.borrow().clone();
             for uri in &ev.uris {
-                attach_image_file_uri(&drop_live, sel_range, uri);
+                attach_image_file_uri(&drop_live, target.as_ref(), uri);
             }
         })
         .child(
@@ -5901,6 +9240,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         }))
         .child(when(move || open.get().is_some(), move || {
             let items = move || open.get().map(|m| m.items).unwrap_or_default();
+            let accept_menu = accept_for_menu.clone();
             view()
                 .absolute()
                 .bottom(move || px(composer_h.get() + 6.0))
@@ -5916,6 +9256,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                     scroll()
                         .max_h(px(260.0))
                         .child(each(items, |s| s.name.clone(), move |item, i| {
+                            let accept_row = accept_menu.clone();
                             view()
                                 .flex_row()
                                 .items_center()
@@ -5924,7 +9265,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                                 .py(px(6.0))
                                 .bg(move || if sel.get() == i.get() { ui_theme().accent } else { ui_theme().popover.opacity(0.0) })
                                 .on_mouse_enter(move |_: &_| sel.set(i.get_untracked()))
-                                .on_press_down(move || accept(&item.get_untracked()))
+                                .on_press_down(move || accept_row(&item.get_untracked()))
                                 .child(
                                     text(move || format!("/{}", item.get().name))
                                         .font_family(terminals::font_family())
@@ -5957,120 +9298,28 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                 )
         }))
         .child(
-            view()
-                .relative()
+            scroll()
                 .w_full()
-                .overflow_hidden()
+                .max_h(px(340.0))
                 .child(
                     view()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .pointer_events(PointerEvents::None)
-                        .child(dynamic(move || {
-                            let v = draft.get();
-                            let sz = shell.font_size_tracked();
-                            if v.is_empty() {
-                                return view().into_element();
-                            }
-                            untracked(|| paint_tagged_text(&v, sz, None, None))
-                        })),
-                )
-                .child(block_caret(shell, draft, caret, caret_at, focused, collapsed))
-                .child(
-                    input()
-                        .element_ref(&input_ref)
-                        .multiline(true)
-                        .submit_behavior(SubmitBehavior::Submit)
-                        .value(move || draft.get())
-                        .on_change(move |t: &str| {
-                            draft.set(t.to_owned());
-                            dismissed.set(None);
-                            mode_menu_open.set(false);
-                            sel.set(0);
-                            prune_removed_tags(t, attachments);
-                        })
-                        .on_submit({
-                            let send_submit = send_submit.clone();
-                            let q_submit_live = q_submit_live.clone();
-                            move |_: &str| {
-                                if let Some(m) = open.get_untracked() {
-                                    let item = m.items[sel.get_untracked().min(m.items.len() - 1)].clone();
-                                    let v = draft.get_untracked();
-                                    let at = byte_of(&v, caret.get_untracked()).min(v.len());
-                                    let typed = v[m.from.min(at)..at].trim();
-                                    let exact = format!("/{}", item.name);
-                                    if typed != exact {
-                                        accept(&item);
-                                        return;
+                        .w_full()
+                        .gap(px(6.0))
+                        .child(each(
+                            move || segments.get(),
+                            |s| s.id,
+                            move |item, _| {
+                                let seg = item.get_untracked();
+                                match seg.kind {
+                                    ComposerSegmentKind::Text { text } => {
+                                        composer_text_segment(seg_ctx.clone(), seg.id, text)
+                                    }
+                                    ComposerSegmentKind::Block { tag, content } => {
+                                        composer_semantic_card(seg_ctx.clone(), seg.id, tag, content)
                                     }
                                 }
-                                if question_keys_active.get_untracked() {
-                                    activate_question_cursor(shell, id, &q_submit_live);
-                                    return;
-                                }
-                                send_submit();
-                            }
-                        })
-                        .on_focus(move || focused.set(true))
-                        .on_blur(move || focused.set(false))
-                        .on_selection_change(move |s: &Selection| {
-                            selection.set((s.start as usize, s.end as usize));
-                            collapsed.set(s.start == s.end);
-                            sel.set(0);
-                        })
-                        .selected_range(move || force_sel.get())
-                        .on_caret_move(move |c: &CaretEvent| {
-                            caret_at.set((c.bounds.origin.x.0, c.bounds.origin.y.0, c.bounds.size.height.0))
-                        })
-                        .on_key_press(move |key: &str| {
-                            if key == "Escape" {
-                                if mode_menu_open.get_untracked() {
-                                    mode_menu_open.set(false);
-                                } else if let Some(m) = open.get_untracked() {
-                                    dismissed.set(Some(m.from));
-                                } else if question.with_untracked(Option::is_some) {
-                                    dismiss_question(shell, id, &esc_live);
-                                } else if matches!(status.get_untracked(), AgentStatus::Running | AgentStatus::Permission)
-                                    && (nsh_core::time::unix_ms() - esc_live.last_question_dismiss_ms.get()) > 150.0
-                                {
-                                    cancel_turn(shell, id, &esc_live);
-                                }
-                            }
-                        })
-                        .on_content_size_change(move |s: &Size<Points>| height.set((s.height.0 + 16.0).clamp(44.0, 160.0)))
-                        .auto_focus(true)
-                        .auto_correct(false)
-                        .auto_capitalize(AutoCapitalize::None)
-                        .placeholder(move || {
-                            if let Some(is_elicit) = question.with(|q| q.as_ref().map(QuestionPrompt::is_elicitation)) {
-                                return if is_elicit {
-                                    "Use ↑↓ and Enter above, or Esc to cancel…"
-                                } else {
-                                    "Use ↑↓ and Enter above, or type a reply…"
-                                };
-                            }
-                            match status.get() {
-                                AgentStatus::Starting => "Starting… (type to queue)",
-                                AgentStatus::Idle => "Message…",
-                                AgentStatus::Running => "Queue a follow-up…",
-                                AgentStatus::Permission => "Type option number + Enter, or queue a follow-up…",
-                                AgentStatus::Exited => "Session exited",
-                            }
-                        })
-                        .placeholder_color(rgba(0xffffff80))
-                        .caret_color(rgba(0xffffff00))
-                        .selection_color(rgba(0xffffff40))
-                        .text_color(rgba(0xffffff00))
-                        .font_family(terminals::font_family())
-                        .text_size(move || px(shell.font_size_tracked()))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .w_full()
-                        .h(move || px(height.get())),
+                            },
+                        )),
                 ),
         )
         .child(when(
@@ -6344,6 +9593,19 @@ fn thought_markdown_styles(shell: Shell) -> TextViewStyles {
         .with(StyleKey::Color, PropertyValue::Color(Some(rgb(v.fg_muted).into())))
         .with(StyleKey::FontSize, PropertyValue::FontSize(Some(px(sz)), None))
         .with(StyleKey::FontStyle, PropertyValue::OptBool(Some(true)));
+    styles.root = Some(PartStyle(root));
+    styles
+}
+
+/// Compact Markdown styles for an expanded subagent card's response section.
+fn subagent_markdown_styles(shell: Shell) -> TextViewStyles {
+    let v = theme::current().vars;
+    let sz = (shell.font_size_tracked() - 1.0).max(11.0);
+    let mut styles = markdown_styles();
+    let root = ElementStyle::default()
+        .with(StyleKey::FontFamily, PropertyValue::FontFamily(Some(FontFamily::new(terminals::font_family()))))
+        .with(StyleKey::Color, PropertyValue::Color(Some(rgb(v.fg).into())))
+        .with(StyleKey::FontSize, PropertyValue::FontSize(Some(px(sz)), None));
     styles.root = Some(PartStyle(root));
     styles
 }
@@ -6762,17 +10024,17 @@ fn paint_tagged_text(body: &str, font_size: f32, line_height: Option<f32>, max_l
     out.into_element()
 }
 
-async fn handle_paste(live: &LiveAgent, sel: (usize, usize), selection: Signal<(usize, usize)>) {
+async fn handle_paste(live: &LiveAgent, active: Option<ActiveInput>) {
     if let Some(img) = clipboard_image().await {
         if let Some((mime, data)) = parse_data_uri(&img.url) {
-            attach_image(live, sel, selection, img.url, mime, data);
+            attach_image(live, active.as_ref(), img.url, mime, data);
             return;
         }
     }
     let files = clipboard_files().await;
     let mut attached_any = false;
     for uri in files {
-        if attach_image_file_uri(live, selection.get_untracked(), &uri) {
+        if attach_image_file_uri(live, active.as_ref(), &uri) {
             attached_any = true;
         }
     }
@@ -6781,14 +10043,18 @@ async fn handle_paste(live: &LiveAgent, sel: (usize, usize), selection: Signal<(
     }
     let pasted = clipboard_string().await;
     if !pasted.is_empty() {
-        insert_text_at_selection(live.draft, sel, selection, &pasted);
+        if let Some(inp) = active {
+            let sel = inp.selection.get_untracked();
+            insert_text_at_selection(inp.text, sel, inp.selection, inp.force_sel, &pasted);
+        } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+            trailing.update(|d| d.push_str(&pasted));
+        }
     }
 }
 
 fn attach_image(
     live: &LiveAgent,
-    sel: (usize, usize),
-    selection: Signal<(usize, usize)>,
+    active: Option<&ActiveInput>,
     preview_url: String,
     mime_type: String,
     data: String,
@@ -6804,10 +10070,15 @@ fn attach_image(
         });
     });
     let snippet = format!("{tag} ");
-    insert_text_at_selection(live.draft, sel, selection, &snippet);
+    if let Some(inp) = active {
+        let sel = inp.selection.get_untracked();
+        insert_text_at_selection(inp.text, sel, inp.selection, inp.force_sel, &snippet);
+    } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+        trailing.update(|d| insert_tag_at_end(d, &tag));
+    }
 }
 
-fn attach_image_file_uri(live: &LiveAgent, sel: (usize, usize), uri: &str) -> bool {
+fn attach_image_file_uri(live: &LiveAgent, active: Option<&ActiveInput>, uri: &str) -> bool {
     let path_str = uri.strip_prefix("file://").unwrap_or(uri);
     let decoded = percent_decode(path_str);
     let Ok(bytes) = std::fs::read(&decoded) else { return false };
@@ -6824,26 +10095,43 @@ fn attach_image_file_uri(live: &LiveAgent, sel: (usize, usize), uri: &str) -> bo
             kind: AttachmentKind::Image { preview_url, mime_type: mime_owned, data },
         });
     });
-    live.draft.update(|d| {
+    if let Some(inp) = active {
+        let sel = inp.selection.get_untracked();
         let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
-        let a = byte_of(d, start).min(d.len());
-        let b = byte_of(d, end).min(d.len());
-        let lead = if a > 0 && !d[..a].ends_with(char::is_whitespace) { " " } else { "" };
-        d.replace_range(a..b, &format!("{lead}{tag} "));
-    });
+        let mut new_pos = start;
+        inp.text.update(|d| {
+            let a = byte_of(d, start).min(d.len());
+            let b = byte_of(d, end).min(d.len());
+            let lead = if a > 0 && !d[..a].ends_with(char::is_whitespace) { " " } else { "" };
+            let insert = format!("{lead}{tag} ");
+            d.replace_range(a..b, &insert);
+            new_pos = start + insert.encode_utf16().count();
+        });
+        inp.selection.set((new_pos, new_pos));
+        inp.force_sel.set((new_pos as u32, new_pos as u32));
+    } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+        trailing.update(|d| insert_tag_at_end(d, &tag));
+    }
     true
 }
 
-fn insert_text_at_selection(draft: Signal<String>, sel: (usize, usize), selection: Signal<(usize, usize)>, insert: &str) {
+fn insert_text_at_selection(
+    target: Signal<String>,
+    sel: (usize, usize),
+    selection: Signal<(usize, usize)>,
+    force_sel: Signal<(u32, u32)>,
+    insert: &str,
+) {
     let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
     let mut new_pos = start;
-    draft.update(|d| {
+    target.update(|d| {
         let a = byte_of(d, start).min(d.len());
         let b = byte_of(d, end).min(d.len());
         d.replace_range(a..b, insert);
         new_pos = start + insert.encode_utf16().count();
     });
     selection.set((new_pos, new_pos));
+    force_sel.set((new_pos as u32, new_pos as u32));
 }
 
 fn insert_tag_at_end(draft: &mut String, tag: &str) {
@@ -6862,14 +10150,24 @@ fn remove_attachment(live: &LiveAgent, att_id: u64) {
         }
     });
     if let Some(tag) = removed_tag {
-        live.draft.update(|d| remove_tag_from_draft(d, &tag));
+        live.composer_segments.with_untracked(|segs| {
+            for seg in segs {
+                let sig = seg.text_signal();
+                if sig.with_untracked(|d| d.contains(&tag)) {
+                    sig.update(|d| remove_tag_from_draft(d, &tag));
+                }
+            }
+        });
     }
 }
 
-fn prune_removed_tags(text: &str, attachments: Signal<Vec<Attachment>>) {
-    let stale = attachments.with_untracked(|list| list.iter().any(|a| !text.contains(&a.tag)));
+fn prune_removed_tags(live: &LiveAgent) {
+    let stale = live
+        .attachments
+        .with_untracked(|list| list.iter().any(|a| !composer_contains_untracked(live, &a.tag)));
     if stale {
-        attachments.update(|list| list.retain(|a| text.contains(&a.tag)));
+        live.attachments
+            .update(|list| list.retain(|a| composer_contains_untracked(live, &a.tag)));
     }
 }
 
@@ -7617,6 +10915,77 @@ Which loader style do you want on the card?
                 "collapse": false
             })
         );
+        assert_eq!(prompt.message.as_deref(), Some("Pick options"));
+    }
+
+    #[test]
+    fn single_untitled_boolean_elicitation_promotes_message_over_raw_key() {
+        let req = crate::acp::ElicitationRequest {
+            request_id: serde_json::json!(7),
+            message: "Allow running the migration script?".into(),
+            fields: vec![crate::acp::ElicitationField {
+                key: "value".into(),
+                label: "".into(),
+                description: Some("Applies pending SQL migrations.".into()),
+                required: true,
+                kind: ElicitationFieldKind::Boolean,
+            }],
+        };
+        let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
+        assert_eq!(prompt.message, None);
+        assert_eq!(prompt.questions.len(), 1);
+        assert_eq!(prompt.questions[0].key, "value");
+        assert_eq!(prompt.questions[0].prompt, "Allow running the migration script?");
+        assert_eq!(prompt.questions[0].description.as_deref(), Some("Applies pending SQL migrations."));
+
+        // Also handles legacy daemon snapshots where `label` fell back to the raw key (`"value"`).
+        let legacy_req = crate::acp::ElicitationRequest {
+            request_id: serde_json::json!(8),
+            message: "Continue with deploy?".into(),
+            fields: vec![crate::acp::ElicitationField {
+                key: "value".into(),
+                label: "value".into(),
+                description: None,
+                required: true,
+                kind: ElicitationFieldKind::Boolean,
+            }],
+        };
+        let legacy_prompt = QuestionPrompt::from_elicitation(legacy_req).expect("prompt");
+        assert_eq!(legacy_prompt.message, None);
+        assert_eq!(legacy_prompt.questions[0].prompt, "Continue with deploy?");
+
+        // When message is empty, promotes field description over raw key.
+        let desc_only_req = crate::acp::ElicitationRequest {
+            request_id: serde_json::json!(9),
+            message: "".into(),
+            fields: vec![crate::acp::ElicitationField {
+                key: "value".into(),
+                label: "".into(),
+                description: Some("Delete temporary files?".into()),
+                required: true,
+                kind: ElicitationFieldKind::Boolean,
+            }],
+        };
+        let desc_prompt = QuestionPrompt::from_elicitation(desc_only_req).expect("prompt");
+        assert_eq!(desc_prompt.message, None);
+        assert_eq!(desc_prompt.questions[0].prompt, "Delete temporary files?");
+        assert_eq!(desc_prompt.questions[0].description, None);
+
+        // Deduplicates when top-level message matches the single field's explicit title.
+        let dup_req = crate::acp::ElicitationRequest {
+            request_id: serde_json::json!(10),
+            message: "Collapse when done?".into(),
+            fields: vec![crate::acp::ElicitationField {
+                key: "collapse".into(),
+                label: "Collapse when done?".into(),
+                description: None,
+                required: true,
+                kind: ElicitationFieldKind::Boolean,
+            }],
+        };
+        let dup_prompt = QuestionPrompt::from_elicitation(dup_req).expect("prompt");
+        assert_eq!(dup_prompt.message, None);
+        assert_eq!(dup_prompt.questions[0].prompt, "Collapse when done?");
     }
 
     #[test]
@@ -7701,6 +11070,76 @@ Which loader style do you want on the card?
                 headline_mono: true,
             }
         );
+    }
+
+    #[test]
+    fn describes_subagent_cards_with_identity_metadata_and_previews() {
+        // Antigravity invoke_subagent with explicit model and branch workspace.
+        let agy_raw = serde_json::json!({
+            "TypeName": "research",
+            "Role": "Codebase Researcher",
+            "Model": "flash",
+            "Workspace": "branch",
+            "Prompt": "Find all ACP tool rendering paths\nand inspect icons."
+        });
+        let agy = describe_subagent(Some("invoke_subagent"), "invoke_subagent", Some(&agy_raw));
+        assert_eq!(agy.role, "Codebase Researcher");
+        assert_eq!(agy.badge, "research");
+        assert_eq!(agy.model.as_deref(), Some("flash"));
+        assert_eq!(agy.workspace.as_deref(), Some("branch"));
+        assert_eq!(agy.brief.as_deref(), Some("Find all ACP tool rendering paths and inspect icons."));
+        assert!(subagent_show_full_brief(&agy));
+
+        // Inherit/default metadata values are omitted so pills stay signal-rich.
+        let claude_raw = serde_json::json!({
+            "subagent_type": "Explore",
+            "description": "Audit auth middleware",
+            "model": "inherit",
+            "isolation": "worktree",
+            "prompt": "Trace token verification"
+        });
+        let claude = describe_subagent(Some("Agent"), "Agent", Some(&claude_raw));
+        assert_eq!(claude.role, "Audit auth middleware");
+        assert_eq!(claude.badge, "Explore");
+        assert_eq!(claude.model, None);
+        assert_eq!(claude.workspace.as_deref(), Some("worktree"));
+        assert_eq!(claude.brief.as_deref(), Some("Trace token verification"));
+        assert!(!subagent_show_full_brief(&claude));
+
+        // Workflow tool gets workflow badge and clean fallback.
+        let wf_raw = serde_json::json!({ "Description": "Fan out lint fixes" });
+        let wf = describe_subagent(Some("run_workflow"), "run_workflow", Some(&wf_raw));
+        assert_eq!(wf.role, "Fan out lint fixes");
+        assert_eq!(wf.badge, "workflow");
+        assert_eq!(wf.brief, None);
+
+        // Title-only subagent strips prefix and defaults badge to subagent.
+        let titled = describe_subagent(Some("subagent"), "Subagent: Review PR diff", None);
+        assert_eq!(titled.role, "Review PR diff");
+        assert_eq!(titled.badge, "subagent");
+
+        // Output preview strips Markdown headings, fences, and emphasis.
+        let md = "```\nignored\n```\n## Summary\n- Found **3** files in `src/agent_tab.rs`\nMore detail";
+        assert_eq!(
+            subagent_output_preview(md).as_deref(),
+            Some("Summary · Found 3 files in src/agent_tab.rs")
+        );
+        assert_eq!(subagent_output_preview("   \n\n"), None);
+
+        // Distinct palettes across subagent specializations and agent-native status labels.
+        assert_ne!(
+            subagent_palette("research", "Codebase Researcher"),
+            subagent_palette("review", "Code Reviewer")
+        );
+        assert_ne!(
+            subagent_palette("plan", "Architect"),
+            subagent_palette("debug", "Bug Hunter")
+        );
+        assert_eq!(subagent_status_label(ToolStatus::Pending), "Queued");
+        assert_eq!(subagent_status_label(ToolStatus::InProgress), "Working");
+        assert_eq!(subagent_status_label(ToolStatus::Completed), "Done");
+        assert_eq!(subagent_status_label(ToolStatus::Failed), "Failed");
+        assert_eq!(subagent_status_label(ToolStatus::Cancelled), "Stopped");
     }
 
     #[test]
@@ -7791,6 +11230,7 @@ Which loader style do you want on the card?
                         settings_tab: signal(None),
                         columns: signal(HashMap::new()),
                         statuses: signal(HashMap::new()),
+                        pr_refresh: signal(HashMap::new()),
                         sidebar_open: signal(true),
                         collapse: signal(Collapse::default()),
                         collapse_tick: signal(0),
@@ -8013,6 +11453,7 @@ Which loader style do you want on the card?
                     settings_tab: signal(None),
                     columns: signal(HashMap::new()),
                     statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
                     sidebar_open: signal(true),
                     collapse: signal(Collapse::default()),
                     collapse_tick: signal(0),
@@ -8307,6 +11748,7 @@ Which loader style do you want on the card?
                         settings_tab: signal(None),
                         columns: signal(HashMap::new()),
                         statuses: signal(HashMap::new()),
+                        pr_refresh: signal(HashMap::new()),
                         sidebar_open: signal(true),
                         collapse: signal(Collapse::default()),
                         collapse_tick: signal(0),
@@ -8368,5 +11810,1178 @@ Which loader style do you want on the card?
                 app_owner.dispose();
             }),
         );
+    }
+
+    #[test]
+    fn detects_dynamic_semantic_tag_triggers_and_ignores_non_triggers() {
+        // Arbitrary dynamic tags: numeric, words, punctuation, Unicode.
+        assert_eq!(
+            detect_semantic_trigger("$1", "$1 ", Some(2)),
+            Some(SemanticTrigger {
+                before: String::new(),
+                tag: "1".into(),
+                after: String::new(),
+            })
+        );
+        assert_eq!(
+            detect_semantic_trigger("$orient", "$orient ", Some(7)),
+            Some(SemanticTrigger {
+                before: String::new(),
+                tag: "orient".into(),
+                after: String::new(),
+            })
+        );
+        assert_eq!(
+            detect_semantic_trigger("$role", "$role ", Some(5)),
+            Some(SemanticTrigger {
+                before: String::new(),
+                tag: "role".into(),
+                after: String::new(),
+            })
+        );
+        assert_eq!(
+            detect_semantic_trigger("$-foo", "$-foo ", Some(5)),
+            Some(SemanticTrigger {
+                before: String::new(),
+                tag: "-foo".into(),
+                after: String::new(),
+            })
+        );
+        assert_eq!(
+            detect_semantic_trigger("$_foo", "$_foo ", Some(5)),
+            Some(SemanticTrigger {
+                before: String::new(),
+                tag: "_foo".into(),
+                after: String::new(),
+            })
+        );
+        assert_eq!(
+            detect_semantic_trigger("$step.1", "$step.1 ", Some(7)),
+            Some(SemanticTrigger {
+                before: String::new(),
+                tag: "step.1".into(),
+                after: String::new(),
+            })
+        );
+
+        // Surrounding text and newlines.
+        assert_eq!(
+            detect_semantic_trigger("Intro\n$system-prompt_2\nOutro", "Intro\n$system-prompt_2 \nOutro", Some(22)),
+            Some(SemanticTrigger {
+                before: "Intro\n".into(),
+                tag: "system-prompt_2".into(),
+                after: "\nOutro".into(),
+            })
+        );
+
+        // Trigger after ordinary text and multi-byte UTF-8.
+        assert_eq!(
+            detect_semantic_trigger("café $contexté", "café $context é", Some(14)),
+            Some(SemanticTrigger {
+                before: "café ".into(),
+                tag: "context".into(),
+                after: "é".into(),
+            })
+        );
+
+        // Trigger when typing space right before an existing space (disambiguated by caret).
+        assert_eq!(
+            detect_semantic_trigger("Hello $orient world", "Hello $orient  world", Some(13)),
+            Some(SemanticTrigger {
+                before: "Hello ".into(),
+                tag: "orient".into(),
+                after: " world".into(),
+            })
+        );
+
+        // Non-triggers: bare dollar, no leading whitespace boundary, paste, backspace, extra space.
+        assert_eq!(detect_semantic_trigger("$", "$ ", Some(1)), None);
+        assert_eq!(detect_semantic_trigger("foo$orient", "foo$orient ", Some(10)), None);
+        assert_eq!(detect_semantic_trigger("foo$1", "foo$1 ", Some(5)), None);
+        assert_eq!(detect_semantic_trigger("", "echo $HOME is set", Some(0)), None);
+        assert_eq!(detect_semantic_trigger("$orient x", "$orient ", Some(9)), None);
+        assert_eq!(detect_semantic_trigger("$orient ", "$orient  ", Some(8)), None);
+    }
+
+    #[test]
+    fn serializes_semantic_blocks_preserving_position_and_multiline_content() {
+        // Example from spec: single role card.
+        assert_eq!(
+            serialize_composer_parts(&[
+                ComposerPart::Block {
+                    tag: "role".into(),
+                    content: "You are a senior engineer.".into(),
+                },
+                ComposerPart::Text(String::new()),
+            ]),
+            "<role>You are a senior engineer.</role>"
+        );
+
+        // Multiline block content + ordinary text before and after.
+        assert_eq!(
+            serialize_composer_parts(&[
+                ComposerPart::Text("Follow these instructions:\n".into()),
+                ComposerPart::Block {
+                    tag: "role".into(),
+                    content: "You are a senior engineer.\nBe concise.".into(),
+                },
+                ComposerPart::Text("Now review the diff.".into()),
+            ]),
+            "Follow these instructions:\n<role>You are a senior engineer.\nBe concise.</role>\nNow review the diff."
+        );
+
+        // Multiple blocks interleaved with ordinary text.
+        assert_eq!(
+            serialize_composer_parts(&[
+                ComposerPart::Block {
+                    tag: "role".into(),
+                    content: "Reviewer".into(),
+                },
+                ComposerPart::Block {
+                    tag: "context".into(),
+                    content: "Rust GUI".into(),
+                },
+                ComposerPart::Text(" and also ".into()),
+                ComposerPart::Block {
+                    tag: "task".into(),
+                    content: "Find edge cases".into(),
+                },
+                ComposerPart::Text(" please.".into()),
+            ]),
+            "<role>Reviewer</role>\n<context>Rust GUI</context> and also <task>Find edge cases</task> please."
+        );
+
+        // Inline surrounding text without trailing whitespace separates cleanly.
+        assert_eq!(
+            serialize_composer_parts(&[
+                ComposerPart::Text("Intro".into()),
+                ComposerPart::Block {
+                    tag: "focus".into(),
+                    content: "performance".into(),
+                },
+                ComposerPart::Text("Outro".into()),
+            ]),
+            "Intro\n<focus>performance</focus>\nOutro"
+        );
+
+        // Plain text only.
+        assert_eq!(
+            serialize_composer_parts(&[ComposerPart::Text("  hello world  ".into())]),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn parses_xml_semantic_cards_in_prompts_and_markdown_output() {
+        // Single card and arbitrary numeric/word tags.
+        assert_eq!(
+            parse_semantic_parts("<1>First step</1>\n<orient>Check layout</orient>", false),
+            vec![
+                ComposerPart::Block { tag: "1".into(), content: "First step".into() },
+                ComposerPart::Block { tag: "orient".into(), content: "Check layout".into() },
+            ]
+        );
+
+        // Strips single outer wrapper newlines inside tags and separator newlines around blocks.
+        assert_eq!(
+            parse_semantic_parts("Intro\n<orient>\nLine 1\nLine 2\n</orient>\nOutro", true),
+            vec![
+                ComposerPart::Text("Intro".into()),
+                ComposerPart::Block { tag: "orient".into(), content: "Line 1\nLine 2".into() },
+                ComposerPart::Text("Outro".into()),
+            ]
+        );
+
+        // Ignores tags inside inline backticks and fenced code blocks for Markdown output.
+        let md = "Use `<role>text</role>` or:\n```xml\n<1>inside fence</1>\n```\n<summary>Real card</summary>";
+        assert_eq!(
+            parse_semantic_parts(md, true),
+            vec![
+                ComposerPart::Text("Use `<role>text</role>` or:\n```xml\n<1>inside fence</1>\n```".into()),
+                ComposerPart::Block { tag: "summary".into(), content: "Real card".into() },
+            ]
+        );
+
+        // Leaves unclosed tags, generics, and HTML-with-attributes untouched.
+        assert_eq!(
+            parse_semantic_parts("Vec<String> and <div class=\"x\">ok</div> and <orient>streaming", true),
+            vec![ComposerPart::Text(
+                "Vec<String> and <div class=\"x\">ok</div> and <orient>streaming".into()
+            )]
+        );
+
+        // Nested same-name tags stay balanced.
+        assert_eq!(
+            parse_semantic_parts("<box>a <box>b</box> c</box>", false),
+            vec![ComposerPart::Block { tag: "box".into(), content: "a <box>b</box> c".into() }]
+        );
+    }
+
+    #[test]
+    fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        let run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+            let f = RefCell::new(Some(f));
+            let done = Rc::new(Cell::new(false));
+            let done_inner = done.clone();
+            core.apply(Op::Rust(RustOp {
+                call: 1,
+                run: RustCall::Op(Box::new(move |_| {
+                    (f.borrow_mut().take().unwrap())();
+                    done_inner.set(true);
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .expect("rust op executes cleanly");
+            assert!(done.get(), "closure panicked inside reactive runtime");
+        };
+        run_in_core(
+            &mut core,
+            Box::new(|| {
+                let (owner, (composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+                    create_root(|| {
+                        (
+                            signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                            signal(Vec::new()),
+                            signal(None),
+                        )
+                    })
+                });
+                let live = LiveAgent {
+                    owner,
+                    agent_name: owner.run(|| signal("Agent".into())),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: None,
+                    entries: owner.run(|| signal(Vec::new())),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: owner.run(|| signal(None)),
+                    question: owner.run(|| signal(None)),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: owner.run(|| signal(None)),
+                    composer_segments,
+                    attachments,
+                    queued_prompts: owner.run(|| signal(Vec::new())),
+                    submit_pulse: owner.run(|| signal((0, false))),
+                    pending_focus,
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: owner.run(|| signal(AgentStatus::Idle)),
+                    model: owner.run(|| signal(None)),
+                    modes: owner.run(|| signal(None)),
+                    usage: owner.run(|| signal(None)),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: owner.run(|| signal(Vec::new())),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                };
+
+                // 1. Typing `$role ` at start creates [Block(role), Text("")], focusing role.
+                let initial_id = live.composer_segments.with_untracked(|s| s[0].id);
+                let trig = detect_semantic_trigger("$role", "$role ", Some(5)).unwrap();
+                transform_text_to_semantic_block(&live, initial_id, trig);
+                let role_id = live.composer_segments.with_untracked(|s| {
+                    assert_eq!(s.len(), 2);
+                    assert!(matches!(&s[0].kind, ComposerSegmentKind::Block { tag, .. } if tag.as_ref() == "role"));
+                    assert!(matches!(&s[1].kind, ComposerSegmentKind::Text { .. }));
+                    s[0].id
+                });
+                assert_eq!(live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)), Some((role_id, Some(0))));
+                live.composer_segments.with_untracked(|s| s[0].text_signal().set("You are a senior engineer.".into()));
+                assert_eq!(serialize_composer(&live), "<role>You are a senior engineer.</role>");
+
+                // 2. Typing `Hello $task world` in the trailing text splits around the new block.
+                let trailing_id = live.composer_segments.with_untracked(|s| s[1].id);
+                let trig2 = detect_semantic_trigger("Hello $taskworld", "Hello $task world", Some(11)).unwrap();
+                transform_text_to_semantic_block(&live, trailing_id, trig2);
+                let task_id = live.composer_segments.with_untracked(|s| {
+                    assert_eq!(s.len(), 4);
+                    assert!(matches!(&s[1].kind, ComposerSegmentKind::Text { .. }));
+                    assert!(matches!(&s[2].kind, ComposerSegmentKind::Block { tag, .. } if tag.as_ref() == "task"));
+                    assert!(matches!(&s[3].kind, ComposerSegmentKind::Text { .. }));
+                    s[2].text_signal().set("Fix bug\nAdd test".into());
+                    s[2].id
+                });
+                assert_eq!(
+                    serialize_composer(&live),
+                    "<role>You are a senior engineer.</role>\nHello <task>Fix bug\nAdd test</task>\nworld"
+                );
+
+                // 3. Removing `task` merges `Hello ` and `world` back together and places caret at join.
+                remove_semantic_block(&live, task_id);
+                let merged_text_id = live.composer_segments.with_untracked(|s| {
+                    assert_eq!(s.len(), 2);
+                    assert_eq!(s[1].text_signal().get_untracked(), "Hello world");
+                    s[1].id
+                });
+                assert_eq!(
+                    live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)),
+                    Some((merged_text_id, Some(6)))
+                );
+
+                // 4. Pruning an empty non-trailing text segment removes it, while trailing stays.
+                let t0_id = live.composer_segments.with_untracked(|s| s[1].id);
+                let trig3 = detect_semantic_trigger("Hello world$notes", "Hello world$notes ", Some(17));
+                assert!(trig3.is_none());
+                let trig3 = detect_semantic_trigger("Hello $notes", "Hello $notes ", Some(12)).unwrap();
+                transform_text_to_semantic_block(&live, t0_id, trig3);
+                let (mid_text_id, notes_id, end_text_id) = live.composer_segments.with_untracked(|s| {
+                    assert_eq!(s.len(), 4);
+                    (s[1].id, s[2].id, s[3].id)
+                });
+                // Backspace in empty trailing text moves focus to preceding block without dropping trailing text.
+                focus_prev_from_empty_text(&live, end_text_id);
+                assert_eq!(live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)), Some((notes_id, None)));
+                assert_eq!(live.composer_segments.with_untracked(Vec::len), 4);
+
+                // Clearing middle text and blurring prunes the empty middle text segment.
+                live.composer_segments.with_untracked(|s| s[1].text_signal().set(String::new()));
+                prune_empty_text_segment(&live, mid_text_id);
+                assert_eq!(live.composer_segments.with_untracked(Vec::len), 3);
+                prune_empty_text_segment(&live, end_text_id);
+                assert_eq!(live.composer_segments.with_untracked(Vec::len), 3);
+
+                // 5. Removing blocks restores the single plain text segment.
+                remove_semantic_block(&live, notes_id);
+                remove_semantic_block(&live, role_id);
+                live.composer_segments.with_untracked(|s| {
+                    assert_eq!(s.len(), 1);
+                    assert_eq!(s[0].text_signal().get_untracked(), "");
+                });
+
+                // 6. Pulling back serialized semantic text restores editable cards, and clearing resets cleanly.
+                set_composer_plain_text(&live, "<1>First</1>\nHello".into(), true);
+                live.composer_segments.with_untracked(|s| {
+                    assert_eq!(s.len(), 2);
+                    assert!(matches!(&s[0].kind, ComposerSegmentKind::Block { tag, content } if tag.as_ref() == "1" && content.get_untracked() == "First"));
+                    assert_eq!(s[1].text_signal().get_untracked(), "Hello");
+                });
+                set_composer_plain_text(&live, "Hello world".into(), true);
+                assert_eq!(composer_single_plain_text(&live).as_deref(), Some("Hello world"));
+                clear_composer(&live, true);
+                assert!(composer_is_empty_untracked(&live));
+                assert_eq!(serialize_composer(&live), "");
+                owner.dispose();
+            }),
+        );
+    }
+
+    #[test]
+    fn acp_pr_creation_triggers_shell_pr_refresh() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        use crate::{collapse::Collapse, settings::Settings};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _rt_guard = rt.enter();
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        let call_id = Cell::new(0_u32);
+        let run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+            let next_id = call_id.get() + 1;
+            call_id.set(next_id);
+            let f = RefCell::new(Some(f));
+            let done = Rc::new(Cell::new(false));
+            let done_inner = done.clone();
+            core.apply(Op::Rust(RustOp {
+                call: next_id,
+                run: RustCall::Op(Box::new(move |_| {
+                    (f.borrow_mut().take().unwrap())();
+                    done_inner.set(true);
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .expect("rust op executes cleanly");
+            assert!(done.get(), "closure panicked inside reactive runtime");
+        };
+
+        let tab_id = 999_004;
+        let shell_cell = Rc::new(Cell::new(None::<Shell>));
+        let app_owner_cell = Rc::new(Cell::new(None::<Owner>));
+        let live_cell = Rc::new(RefCell::new(None::<LiveAgent>));
+
+        let wait_pr_seq = |core: &mut Core<ApproxTextEngine>, shell: Shell, expected: u64| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                core.run_component_tasks();
+                let seq = Rc::new(Cell::new(0_u64));
+                let seq_in = seq.clone();
+                run_in_core(
+                    core,
+                    Box::new(move || {
+                        seq_in.set(shell.pr_refresh.with_untracked(|m| m.get("/tmp").copied().unwrap_or(0)));
+                    }),
+                );
+                if seq.get() >= expected {
+                    return seq.get();
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for pr_refresh >= {expected}");
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        {
+            let (shell_cell, app_owner_cell, live_cell) = (shell_cell.clone(), app_owner_cell.clone(), live_cell.clone());
+            run_in_core(
+                &mut core,
+                Box::new(move || {
+                    let (app_owner, shell) = create_root(|| Shell {
+                        settings: signal(Settings {
+                            directory: "/tmp".into(),
+                            home: "/tmp".into(),
+                            tabs: Vec::new(),
+                            pinned: Vec::new(),
+                            groups: Vec::new(),
+                            group_ids: Default::default(),
+                            bookmarks: Default::default(),
+                            commands: Default::default(),
+                            extra: Default::default(),
+                        }),
+                        terms: signal(Vec::new()),
+                        docs: signal(Vec::new()),
+                        webs: signal(Vec::new()),
+                        agents: signal(Vec::new()),
+                        changes: signal(Vec::new()),
+                        settings_tab: signal(None),
+                        columns: signal(HashMap::new()),
+                        statuses: signal(HashMap::new()),
+                        pr_refresh: signal(HashMap::new()),
+                        sidebar_open: signal(true),
+                        collapse: signal(Collapse::default()),
+                        collapse_tick: signal(0),
+                        panes_overlay: signal(false),
+                        focus_pending: signal(false),
+                        key_terminal: signal(None),
+                        run_id: signal(0),
+                    });
+                    app_owner_cell.set(Some(app_owner));
+                    shell_cell.set(Some(shell));
+
+                    start(
+                        shell,
+                        tab_id,
+                        "/tmp".into(),
+                        "/bin/sh".into(),
+                        vec!["-c".into(), "cat >/dev/null".into()],
+                        "mock acp".into(),
+                        None,
+                    );
+                    let live = SESSIONS
+                        .with(|s| s.borrow().get(&tab_id).cloned())
+                        .expect("session registered");
+
+                    app_owner.run(|| {
+                        // 1. Replay while Starting must NOT trigger a PR refresh.
+                        apply_event(
+                            shell,
+                            tab_id,
+                            &live,
+                            AcpEvent::ToolCall(ToolCallData {
+                                id: "tc_replay".into(),
+                                title: "gh pr create --fill".into(),
+                                name: Some("bash".into()),
+                                kind: Some("execute".into()),
+                                status: ToolStatus::Completed,
+                                output: "https://github.com/acme/rivet/pull/1\n".into(),
+                                raw_input: Some(serde_json::json!({"command": "gh pr create --fill"})),
+                            }),
+                        );
+                        assert_eq!(shell.pr_refresh.with_untracked(|m| m.get("/tmp").copied().unwrap_or(0)), 0);
+
+                        // 2. Live session: in-progress `gh pr create` does not trigger until Completed.
+                        live.status.set(AgentStatus::Running);
+                        apply_event(
+                            shell,
+                            tab_id,
+                            &live,
+                            AcpEvent::ToolCall(ToolCallData {
+                                id: "tc_pr_1".into(),
+                                title: "Create PR".into(),
+                                name: Some("bash".into()),
+                                kind: Some("execute".into()),
+                                status: ToolStatus::InProgress,
+                                output: String::new(),
+                                raw_input: Some(serde_json::json!({"command": "gh pr create --fill"})),
+                            }),
+                        );
+                        assert!(!live.turn_pr_refreshed.get());
+
+                        // 3. Completing `gh pr create` triggers a PR refresh immediately.
+                        apply_event(
+                            shell,
+                            tab_id,
+                            &live,
+                            AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                                id: "tc_pr_1".into(),
+                                title: None,
+                                name: None,
+                                kind: None,
+                                status: Some(ToolStatus::Completed),
+                                output: Some("https://github.com/acme/rivet/pull/42\n".into()),
+                                raw_input: None,
+                            }),
+                        );
+                        assert!(live.turn_pr_refreshed.get());
+                    });
+                    *live_cell.borrow_mut() = Some(live);
+                }),
+            );
+        }
+
+        let shell = shell_cell.get().expect("shell created");
+        assert_eq!(wait_pr_seq(&mut core, shell, 1), 1);
+
+        // 4. Read tool printing a PR URL must not refresh, while assistant text
+        //    mentioning a PR URL on a new turn's TurnDone triggers a refresh.
+        {
+            let live = live_cell.borrow().clone().expect("live session");
+            let app_owner = app_owner_cell.get().expect("app owner");
+            run_in_core(
+                &mut core,
+                Box::new(move || {
+                    app_owner.run(|| {
+                        apply_event(
+                            shell,
+                            tab_id,
+                            &live,
+                            AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None },
+                        );
+                        live.status.set(AgentStatus::Running);
+                        append_user(&live, "open another PR".into());
+                        apply_event(
+                            shell,
+                            tab_id,
+                            &live,
+                            AcpEvent::ToolCall(ToolCallData {
+                                id: "tc_read".into(),
+                                title: "Read src/web.rs".into(),
+                                name: Some("read_file".into()),
+                                kind: Some("read".into()),
+                                status: ToolStatus::Completed,
+                                output: "https://github.com/acme/rivet/pull/42/files".into(),
+                                raw_input: None,
+                            }),
+                        );
+                        assert!(!live.turn_pr_refreshed.get());
+
+                        append_assistant(&live, "Opened PR https://github.com/acme/rivet/pull/43".into());
+                        apply_event(
+                            shell,
+                            tab_id,
+                            &live,
+                            AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None },
+                        );
+                    });
+                }),
+            );
+        }
+        assert_eq!(wait_pr_seq(&mut core, shell, 2), 2);
+
+        // Clean up.
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                close(tab_id);
+                if let Some(owner) = app_owner_cell.take() {
+                    owner.dispose();
+                }
+            }),
+        );
+    }
+
+    #[test]
+    fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
+        use nsh_base::{h_resizable, resizable_panel};
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, Op,
+            element::{Root, RustCall, RustOp, ToJs},
+        };
+        use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+        const TEST_TAB_ID: u64 = 999_891;
+
+        thread_local! {
+            static TEST_LIVE: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+            static TEST_FONT: Cell<f32> = const { Cell::new(0.0) };
+        }
+
+        #[component]
+        fn TestHost() -> impl IntoElement {
+            theme::provide();
+            let shell = Shell {
+                settings: signal(Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![AgentTab {
+                    id: TEST_TAB_ID,
+                    cwd: "/tmp".into(),
+                    program: "omp".into(),
+                    args: vec!["acp".into()],
+                    label: "omp".into(),
+                    command: "omp acp".into(),
+                    status: AgentStatus::Idle,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            };
+            provide_context(shell);
+            TEST_FONT.with(|f| f.set(shell.font_size_tracked()));
+
+            let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+                create_root(|| {
+                    let initial = vec![ThreadEntry {
+                        key: next_key(),
+                        kind: EntryKind::Assistant {
+                            text: signal("First reply with `alpha`".into()),
+                            streaming: signal(false),
+                        },
+                    }];
+                    (
+                        signal(initial),
+                        signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                        signal(Vec::new()),
+                        signal(None),
+                    )
+                })
+            });
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: None,
+                entries,
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                question: owner.run(|| signal(None)),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments,
+                attachments,
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus,
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Idle)),
+                model: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+            };
+            SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live.clone()));
+            TEST_LIVE.with(|c| *c.borrow_mut() = Some(live));
+
+            view().flex_1().child(
+                h_resizable().flex_1().child(
+                    resizable_panel()
+                        .min_size(px(300.0))
+                        .child(each(
+                            move || vec![TEST_TAB_ID],
+                            |id| *id,
+                            move |id, _| agent_view().tab(id.get_untracked() as u32).flex_1().into_element(),
+                        )),
+                ),
+            )
+        }
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<TestHost>(|| ()));
+        let batch1 = core.commit().expect("initial mount commits");
+
+        let base_font = TEST_FONT.with(Cell::get);
+        let expected_prose = base_font + 1.0;
+        let expected_code = base_font;
+
+        let find_text_sizes = |items: &[MountItem], needle: &str| -> (String, Vec<f32>) {
+            items
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Text { text, .. } if text.text.contains(needle) => {
+                        Some((text.text.clone(), text.spans.iter().map(|s| s.style.font_size.0).collect()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected mounted text containing {needle:?}"))
+        };
+
+        let (first_text, first_sizes) = find_text_sizes(&batch1.items, "First reply");
+        assert_eq!(first_sizes, vec![expected_prose, expected_code]);
+        assert!(first_text.contains('\u{fffc}'), "initial inline code should keep markdown_parts padding");
+
+        // Append a user turn and a brand-new live-streamed assistant reply after
+        // ResizablePanel has already rendered (so a new TextView component mounts).
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let live = TEST_LIVE.with(|c| c.borrow().clone().expect("live"));
+                append_user(&live, "follow up".into());
+                append_assistant(&live, "Second reply with `beta`".into());
+                assert_eq!(live.entries.get_untracked().len(), 3);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("append_assistant succeeds");
+        let batch2 = core.commit().expect("live reply commits");
+
+        let (second_text, second_sizes) = find_text_sizes(&batch2.items, "Second reply");
+        assert_eq!(
+            second_sizes,
+            vec![expected_prose, expected_code],
+            "live-streamed reply must inherit AgentView's markdown_parts instead of TextView's 15pt/13pt defaults"
+        );
+        assert!(
+            second_text.contains('\u{fffc}'),
+            "live-streamed inline code should keep markdown_parts padding"
+        );
+
+        // Clean up session state.
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 2,
+            run: RustCall::Op(Box::new(|_| {
+                close(TEST_TAB_ID);
+                TEST_LIVE.with(|c| c.borrow_mut().take());
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+    }
+
+    #[test]
+    fn parses_omp_phased_todo_output_without_duplicating_remaining_items() {
+        let output = "\
+Remaining items (3):
+  - Run pytest, ruff, pyright for ticket-to-gherkin, uat-restate, uat-telemetry [in_progress] (Verify & Push)
+  - Run repo checks (check-agent-docs, check-repo-guards, check-doc-drift, ripwire) [pending] (Verify & Push)
+  - Commit, push, and reply on thread #4761488187 [pending] (Verify & Push)
+Overall: 2/5 done, 3 open.
+Active phase 2/2 \"Verify & Push\" (0/3).
+  Implement:
+    - [X] Fetch `state` and `team.states` together on every `post.snapshot()` page (deleting `_state_selection`/`_next_state`/`_workflow_state`)
+    - [X] Add regression test for team move between comment pages and update page-2 snapshot test mocks
+  Verify & Push:
+    - [ ] Run pytest, ruff, pyright for ticket-to-gherkin, uat-restate, uat-telemetry
+    - [ ] Run repo checks (check-agent-docs, check-repo-guards, check-doc-drift, ripwire)
+    - [ ] Commit, push, and reply on thread #4761488187";
+
+        let snap = parse_todo_snapshot(output, None).expect("parsed OMP todo snapshot");
+        assert_eq!(snap.phases.len(), 2);
+        assert_eq!(snap.phases[0].title.as_deref(), Some("Implement"));
+        assert_eq!(snap.phases[0].items.len(), 2);
+        assert_eq!(snap.phases[0].items[0].status, TodoStatus::Completed);
+        assert_eq!(snap.phases[0].items[1].status, TodoStatus::Completed);
+
+        assert_eq!(snap.phases[1].title.as_deref(), Some("Verify & Push"));
+        assert_eq!(snap.phases[1].items.len(), 3);
+        // Cross-referenced `[in_progress]` from `Remaining items` upgrades `[ ]` -> `InProgress`.
+        assert_eq!(snap.phases[1].items[0].status, TodoStatus::InProgress);
+        assert_eq!(snap.phases[1].items[1].status, TodoStatus::Pending);
+        assert!(snap.phases[1].items[1].text.contains("(check-agent-docs, check-repo-guards, check-doc-drift, ripwire)"));
+        assert_eq!(snap.phases[1].items[2].status, TodoStatus::Pending);
+
+        assert_eq!(snap.active_phase_index, Some(1));
+        assert_eq!(snap.active_phase_title(), Some("Verify & Push"));
+        assert_eq!(snap.overall_done, 2);
+        assert_eq!(snap.overall_total, 5);
+        assert_eq!(snap.overall_open, 3);
+        assert_eq!(snap.footer_summary(), "2 of 5 done · 3 open · phase 2/2");
+
+        // Also backfills a trailing phase whose body was truncated before its items.
+        let truncated = "\
+Remaining items (2):
+  - Run pytest [in_progress] (Verify & Push)
+  - Commit and push [pending] (Verify & Push)
+Overall: 1/3 done, 2 open.
+Active phase 2/2 \"Verify & Push\" (0/2).
+  Implement:
+    - [X] Update snapshot fetch
+  Verify & Push:";
+        let snap_trunc = parse_todo_snapshot(truncated, None).expect("parsed truncated OMP todo");
+        assert_eq!(snap_trunc.phases.len(), 2);
+        assert_eq!(snap_trunc.phases[1].items.len(), 2);
+        assert_eq!(snap_trunc.phases[1].items[0].status, TodoStatus::InProgress);
+        assert_eq!(snap_trunc.phases[1].items[1].status, TodoStatus::Pending);
+    }
+
+    #[test]
+    fn parses_structured_json_todo_inputs_and_flat_checklists() {
+        // Claude Code `TodoWrite` rawInput when output is a plain confirmation string.
+        let claude_input = serde_json::json!({
+            "todos": [
+                { "content": "Inspect question card", "status": "completed" },
+                { "content": "Design todo card", "status": "in_progress", "notes": "Match 15px radio rings" },
+                { "content": "Run cargo test", "status": "pending" }
+            ]
+        });
+        let snap = parse_todo_snapshot("Todos have been modified successfully.", Some(&claude_input))
+            .expect("falls back to TodoWrite rawInput");
+        assert_eq!(snap.phases.len(), 1);
+        assert_eq!(snap.phases[0].title, None);
+        assert_eq!(snap.phases[0].items.len(), 3);
+        assert_eq!(snap.phases[0].items[0].status, TodoStatus::Completed);
+        assert_eq!(snap.phases[0].items[1].status, TodoStatus::InProgress);
+        assert_eq!(snap.phases[0].items[1].details.as_deref(), Some("Match 15px radio rings"));
+        assert_eq!(snap.overall_done, 1);
+        assert_eq!(snap.overall_total, 3);
+        assert_eq!(snap.overall_open, 2);
+        assert_eq!(snap.footer_summary(), "1 of 3 done · 2 open");
+
+        // Codex `update_plan` rawInput with explanation.
+        let codex_input = serde_json::json!({
+            "explanation": "Focusing on parser coverage next",
+            "plan": [
+                { "step": "Add parser", "status": "completed" },
+                { "step": "Add unit tests", "status": "completed" }
+            ]
+        });
+        let plan = parse_todo_snapshot("", Some(&codex_input)).expect("parses Codex plan");
+        assert!(plan.all_complete());
+        assert_eq!(plan.summary_note.as_deref(), Some("Focusing on parser coverage next"));
+        assert_eq!(plan.footer_summary(), "2 of 2 done · all complete");
+
+        // OMP `todo_write` replace ops rawInput while tool is still running.
+        let omp_ops = serde_json::json!({
+            "ops": [
+                {
+                    "op": "replace",
+                    "phases": [
+                        {
+                            "name": "Build",
+                            "tasks": [
+                                { "content": "Wire card", "status": "in_progress" },
+                                { "content": "Verify tests", "status": "pending" }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        let omp = parse_todo_snapshot("", Some(&omp_ops)).expect("parses OMP ops");
+        assert_eq!(omp.phases[0].title.as_deref(), Some("Build"));
+        assert_eq!(omp.active_item().map(|(_, i)| i.text.as_str()), Some("Wire card"));
+
+        // Plain markdown checklist with parenthetical status.
+        let md = "- [x] Done step\n- [ ] Active step (in_progress)\n- [-] Skipped step\n";
+        let flat = parse_todo_snapshot(md, None).expect("parses markdown checklist");
+        assert_eq!(flat.phases[0].items[0].status, TodoStatus::Completed);
+        assert_eq!(flat.phases[0].items[1].status, TodoStatus::InProgress);
+        assert_eq!(flat.phases[0].items[1].text, "Active step");
+        assert_eq!(flat.phases[0].items[2].status, TodoStatus::Cancelled);
+    }
+
+    #[test]
+    fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let owner = Owner::detached();
+                let live = LiveAgent {
+                    owner,
+                    agent_name: owner.run(|| signal("Agent".into())),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: None,
+                    entries: owner.run(|| signal(Vec::new())),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: owner.run(|| signal(None)),
+                    question: owner.run(|| signal(None)),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: owner.run(|| signal(None)),
+                    composer_segments: owner.run(|| signal(Vec::new())),
+                    attachments: owner.run(|| signal(Vec::new())),
+                    queued_prompts: owner.run(|| signal(Vec::new())),
+                    submit_pulse: owner.run(|| signal((0, false))),
+                    pending_focus: owner.run(|| signal(None)),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: owner.run(|| signal(AgentStatus::Running)),
+                    model: owner.run(|| signal(None)),
+                    modes: owner.run(|| signal(None)),
+                    usage: owner.run(|| signal(None)),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: owner.run(|| signal(Vec::new())),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                };
+
+                let mk_tool = |name: &str| {
+                    owner.run(|| ToolSignals {
+                        key: next_key(),
+                        title: signal(name.to_owned()),
+                        name: signal(Some(name.to_owned())),
+                        kind: signal(None),
+                        status: signal(ToolStatus::Completed),
+                        output: signal(String::new()),
+                        raw_input: signal(None),
+                        expanded: signal(false),
+                        animate_in: signal(None),
+                    })
+                };
+
+                let todo1 = mk_tool("todo");
+                live.tool_calls.borrow_mut().insert("tc_1".into(), todo1);
+                reveal_tool(&live, todo1, None);
+                assert!(todo1.expanded.get_untracked(), "first todo card opens expanded");
+
+                let subagent = mk_tool("task");
+                live.tool_calls.borrow_mut().insert("tc_2".into(), subagent);
+                reveal_tool(&live, subagent, None);
+                assert!(!subagent.expanded.get_untracked(), "non-todo cards keep default collapsed state");
+                assert!(todo1.expanded.get_untracked(), "non-todo tools do not collapse active todo card");
+
+                let todo2 = mk_tool("todo_write");
+                live.tool_calls.borrow_mut().insert("tc_3".into(), todo2);
+                reveal_tool(&live, todo2, None);
+                assert!(!todo1.expanded.get_untracked(), "older todo card auto-collapses on newer todo");
+                assert!(todo2.expanded.get_untracked(), "newest todo card opens expanded");
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("todo lifecycle test passes");
+    }
+
+    #[test]
+    fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let owner = Owner::detached();
+                let shell = owner.run(|| Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                let tab_id = 9901;
+                let live = LiveAgent {
+                    owner,
+                    agent_name: owner.run(|| signal("Agent".into())),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: None,
+                    entries: owner.run(|| signal(Vec::new())),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: owner.run(|| signal(None)),
+                    question: owner.run(|| signal(None)),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: owner.run(|| signal(None)),
+                    composer_segments: owner.run(|| signal(Vec::new())),
+                    attachments: owner.run(|| signal(Vec::new())),
+                    queued_prompts: owner.run(|| signal(Vec::new())),
+                    submit_pulse: owner.run(|| signal((0, false))),
+                    pending_focus: owner.run(|| signal(None)),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: owner.run(|| signal(AgentStatus::Running)),
+                    model: owner.run(|| signal(None)),
+                    modes: owner.run(|| signal(None)),
+                    usage: owner.run(|| signal(None)),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: owner.run(|| signal(Vec::new())),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                };
+
+                let raw_ask_input = serde_json::json!({
+                    "questions": [{
+                        "question": "Where should the TODO card live?",
+                        "options": ["Full-width card", "Detail drawer"]
+                    }]
+                });
+
+                // 1. Agent starts `ask` tool with rawInput.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCall(ToolCallData {
+                        id: "tc_ask_1".into(),
+                        title: "ask".into(),
+                        name: Some("ask".into()),
+                        kind: None,
+                        status: ToolStatus::InProgress,
+                        output: String::new(),
+                        raw_input: Some(raw_ask_input.clone()),
+                    }),
+                );
+
+                // 2. Agent sends interactive ACP elicitation -> question card appears once.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ElicitationRequest(crate::acp::ElicitationRequest {
+                        request_id: serde_json::json!(101),
+                        message: "Where should the TODO card live?".into(),
+                        fields: vec![crate::acp::ElicitationField {
+                            key: "placement".into(),
+                            label: "Where should the TODO card live?".into(),
+                            description: None,
+                            required: true,
+                            kind: ElicitationFieldKind::SingleSelect(vec![
+                                crate::acp::ElicitationOption {
+                                    value: "card".into(),
+                                    label: "Full-width card".into(),
+                                    description: None,
+                                },
+                                crate::acp::ElicitationOption {
+                                    value: "drawer".into(),
+                                    label: "Detail drawer".into(),
+                                    description: None,
+                                },
+                            ]),
+                        }],
+                    }),
+                );
+                assert!(live.question.with_untracked(Option::is_some));
+
+                // 3. User answers the elicitation card.
+                activate_question_option(shell, tab_id, &live, 0, 0);
+                assert!(live.question.with_untracked(Option::is_none));
+
+                // 4. Agent finishes `ask` tool call and echoes `rawInput` on completion.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                        id: "tc_ask_1".into(),
+                        title: None,
+                        name: Some("ask".into()),
+                        kind: None,
+                        status: Some(ToolStatus::Completed),
+                        output: Some("Answered: Full-width card".into()),
+                        raw_input: Some(raw_ask_input.clone()),
+                    }),
+                );
+
+                // 5. Agent emits a normal numbered summary and ends the turn.
+                append_assistant(&live, "Done! Summary:\n1. Added card\n2. Added tests".into());
+                apply_turn_done(shell, tab_id, &live, Some("end_turn".into()), None);
+                assert!(
+                    live.question.with_untracked(Option::is_none),
+                    "completed ask tool after answered elicitation must not reopen the question card"
+                );
+
+                // 6. On a subsequent turn WITHOUT elicitation, non-interactive `ask_question` still works.
+                live.status.set(AgentStatus::Running);
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCall(ToolCallData {
+                        id: "tc_ask_2".into(),
+                        title: "ask_question".into(),
+                        name: Some("ask_question".into()),
+                        kind: None,
+                        status: ToolStatus::Completed,
+                        output: String::new(),
+                        raw_input: Some(raw_ask_input),
+                    }),
+                );
+                apply_turn_done(shell, tab_id, &live, Some("end_turn".into()), None);
+                assert!(
+                    live.question.with_untracked(Option::is_some),
+                    "non-elicitation ask tool fallback still opens ReplyPrompt once"
+                );
+
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("elicitation deduplication test passes");
     }
 }

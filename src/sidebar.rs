@@ -52,7 +52,59 @@ struct Live {
 }
 
 impl Live {
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_pr(
+        self,
+        owner: Owner,
+        asking: Rc<RefCell<HashSet<String>>>,
+        reask: Rc<RefCell<HashMap<String, (String, bool)>>>,
+        path: String,
+        branch: String,
+        force: bool,
+        retry_once: bool,
+    ) {
+        if !asking.borrow_mut().insert(path.clone()) {
+            if force {
+                reask.borrow_mut().insert(path, (branch, retry_once));
+            }
+            return;
+        }
+        owner.run(|| {
+            spawn(async move {
+                let mut next = (branch, retry_once);
+                let mut retry_branch: Option<String> = None;
+                loop {
+                    let (branch, retry) = next;
+                    let dir = path.clone();
+                    let pr = git::off_thread(move || prs::fetch(&dir)).await;
+                    let found = pr.is_some();
+                    self.prs.update(|m| {
+                        m.insert(path.clone(), (branch.clone(), pr));
+                    });
+                    if let Some(again) = reask.borrow_mut().remove(&path) {
+                        retry_branch = None;
+                        next = again;
+                    } else {
+                        if !found && retry {
+                            retry_branch = Some(branch);
+                        }
+                        break;
+                    }
+                }
+                asking.borrow_mut().remove(&path);
+                if let Some(branch) = retry_branch {
+                    owner.run(|| {
+                        set_timeout(Duration::from_secs(2), move || {
+                            self.fetch_pr(owner, asking.clone(), reask.clone(), path.clone(), branch.clone(), false, false);
+                        });
+                    });
+                }
+            });
+        });
+    }
+
     fn start(shell: Shell) -> Live {
+        let owner = Owner::current();
         let live = Live { terms: signal(HashMap::new()), ports: signal(HashMap::new()), prs: signal(HashMap::new()) };
         let poll_terms = move || {
             let next: HashMap<u64, TermStatus> =
@@ -66,52 +118,65 @@ impl Live {
         live.scan_ports();
         set_interval(Duration::from_secs(30), move || live.scan_ports());
 
-        // Asked again when a branch moves (or first shows), and on timers.
+        // Asked again when a branch moves (or first shows), on explicit PR
+        // refresh signals (e.g. an ACP session creating a PR), and on timers.
         let asking: Rc<RefCell<HashSet<String>>> = Rc::default();
-        let ask = {
-            let asking = asking.clone();
-            move |path: String, branch: String| {
-                if !asking.borrow_mut().insert(path.clone()) {
-                    return;
-                }
-                let asking = asking.clone();
-                spawn(async move {
-                    let dir = path.clone();
-                    let pr = git::off_thread(move || prs::fetch(&dir)).await;
-                    asking.borrow_mut().remove(&path);
-                    live.prs.update(|m| {
-                        m.insert(path, (branch, pr));
-                    });
-                });
-            }
-        };
+        let reask: Rc<RefCell<HashMap<String, (String, bool)>>> = Rc::default();
         let remote = move || -> Vec<(String, String)> {
-            shell.statuses.with_untracked(|m| m.iter().filter(|(_, s)| s.has_remote).map(|(p, s)| (p.clone(), s.branch.clone())).collect())
+            shell.statuses.with_untracked(|m| {
+                m.iter()
+                    .filter(|(p, s)| s.has_remote || live.prs.with_untracked(|prs| prs.get(*p).is_some_and(|(_, pr)| pr.is_some())))
+                    .map(|(p, s)| (p.clone(), s.branch.clone()))
+                    .collect()
+            })
         };
         {
-            let ask = ask.clone();
+            let (asking, reask) = (asking.clone(), reask.clone());
+            let seen_pr: RefCell<HashMap<String, u64>> = RefCell::default();
             effect(move || {
                 shell.statuses.with(|_| ());
-                for (path, branch) in remote() {
-                    if live.prs.with_untracked(|m| m.get(&path).map(|(b, _)| b) != Some(&branch)) {
-                        ask(path, branch);
+                let forced_paths: Vec<String> = shell.pr_refresh.with(|m| {
+                    let mut seen = seen_pr.borrow_mut();
+                    let mut out = Vec::new();
+                    for (path, &seq) in m {
+                        if seen.get(path).copied().unwrap_or(0) != seq {
+                            seen.insert(path.clone(), seq);
+                            out.push(path.clone());
+                        }
                     }
-                }
+                    out
+                });
+                untracked(|| {
+                    let mut forced_set = HashSet::new();
+                    for path in forced_paths {
+                        if let Some(branch) = shell.statuses.with_untracked(|m| m.get(&path).map(|s| s.branch.clone())) {
+                            forced_set.insert(path.clone());
+                            live.fetch_pr(owner, asking.clone(), reask.clone(), path, branch, true, true);
+                        }
+                    }
+                    for (path, branch) in remote() {
+                        if !forced_set.contains(&path)
+                            && live.prs.with_untracked(|m| m.get(&path).map(|(b, _)| b) != Some(&branch))
+                        {
+                            live.fetch_pr(owner, asking.clone(), reask.clone(), path, branch, false, false);
+                        }
+                    }
+                });
             });
         }
         {
-            let ask = ask.clone();
+            let (asking, reask) = (asking.clone(), reask.clone());
             set_interval(Duration::from_secs(15), move || {
                 for (path, branch) in remote() {
                     if live.prs.with_untracked(|m| m.get(&path).is_some_and(|(_, pr)| pr.as_ref().is_some_and(Pr::running))) {
-                        ask(path, branch);
+                        live.fetch_pr(owner, asking.clone(), reask.clone(), path, branch, false, false);
                     }
                 }
             });
         }
         set_interval(Duration::from_secs(300), move || {
             for (path, branch) in remote() {
-                ask(path, branch);
+                live.fetch_pr(owner, asking.clone(), reask.clone(), path, branch, false, false);
             }
         });
         live

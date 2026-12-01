@@ -175,6 +175,9 @@ pub struct Shell {
     /// Each workspace's columns, by its path.
     pub columns: Signal<HashMap<String, Columns>>,
     pub statuses: Signal<HashMap<String, BranchStatus>>,
+    /// Per-workspace counter bumped whenever something (such as an ACP session
+    /// creating a PR) knows a workspace's PR state may have changed.
+    pub pr_refresh: Signal<HashMap<String, u64>>,
     pub sidebar_open: Signal<bool>,
     /// The strip's collapse state (Pinned, the groups, the ⌘0 cycle).
     pub collapse: Signal<Collapse>,
@@ -262,6 +265,7 @@ pub fn provide() -> Shell {
         settings_tab: signal(None),
         columns: signal(HashMap::new()),
         statuses: signal(HashMap::new()),
+        pr_refresh: signal(HashMap::new()),
         sidebar_open: signal(true),
         collapse: signal(Collapse::load()),
         collapse_tick: signal(0),
@@ -785,6 +789,30 @@ impl Shell {
                     m.remove(&key);
                 }),
             }
+        });
+    }
+
+    /// Refreshes `path`'s git state and prompts the PR bar and sidebar to
+    /// fetch `path`'s pull request right away (even if the branch name did not
+    /// change or no local upstream is configured yet).
+    pub fn refresh_pr(&self, path: String) {
+        let statuses = self.statuses;
+        let pr_refresh = self.pr_refresh;
+        spawn_root(async move {
+            let key = path.clone();
+            let dir = path.clone();
+            match git::off_thread(move || git::branch_status(&dir)).await {
+                Some(status) => statuses.update(|m| {
+                    m.insert(key, status);
+                }),
+                None => statuses.update(|m| {
+                    m.remove(&key);
+                }),
+            }
+            pr_refresh.update(|m| {
+                let n = m.entry(path).or_insert(0);
+                *n = n.wrapping_add(1);
+            });
         });
     }
 

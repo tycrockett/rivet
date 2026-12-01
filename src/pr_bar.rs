@@ -78,7 +78,7 @@ pub fn provide(shell: Shell) -> PrBar {
         if let Some(d) = merged.with(|m| m.as_ref().filter(|(p, _)| *p == dir).map(|(_, d)| d.clone())) {
             return Some((d, true));
         }
-        let branch = shell.statuses.with(|m| m.get(&dir).filter(|s| s.has_remote).map(|s| s.branch.clone()))?;
+        let branch = shell.statuses.with(|m| m.get(&dir).map(|s| s.branch.clone()))?;
         cache.with(|m| m.get(&dir).filter(|(b, _)| *b == branch).and_then(|(_, d)| d.clone())).map(|d| (d, false))
     });
     let bar = PrBar {
@@ -125,59 +125,131 @@ impl PrBar {
         }
     }
 
-    fn poll(self) {
-        let (shell, cache, asking, refresh) = (self.shell, self.cache, self.asking, self.refresh);
-        // The bar's owner, not the asking effect's: the effect runs again
-        // on every git state read, which would cancel a fetch in flight and
-        // leave its workspace in `asking` for good.
-        let owner = self.owner;
-        let ask = Rc::new(move |dir: String, branch: String| {
-            // An ask already out for a workspace swallows the next ones: the
-            // git state is read again in bursts.
-            if asking.with_untracked(|a| a.contains(&dir)) {
-                return;
+    fn fetch(
+        self,
+        reask: Rc<RefCell<HashMap<String, (String, bool)>>>,
+        dir: String,
+        branch: String,
+        force: bool,
+        retry_once: bool,
+    ) {
+        // An ask already out for a workspace swallows non-forced bursts, while
+        // forced refreshes (PR creation or the refresh button) queue one follow-up.
+        if self.asking.with_untracked(|a| a.contains(&dir)) {
+            if force {
+                reask.borrow_mut().insert(dir, (branch, retry_once));
             }
-            asking.update(|a| {
-                a.insert(dir.clone());
-            });
-            owner.run(|| spawn(async move {
-                let at = dir.clone();
-                let detail = git::off_thread(move || prs::fetch_detail(&at)).await;
-                asking.update(|a| {
+            return;
+        }
+        self.asking.update(|a| {
+            a.insert(dir.clone());
+        });
+        self.owner.run(|| {
+            spawn(async move {
+                let mut next = (branch, retry_once);
+                let mut retry_branch: Option<String> = None;
+                loop {
+                    let (branch, retry) = next;
+                    let at = dir.clone();
+                    let detail = git::off_thread(move || prs::fetch_detail(&at)).await;
+                    let found = detail.is_some();
+                    if found && self.merged.with_untracked(|m| m.as_ref().is_some_and(|(p, _)| *p == dir)) {
+                        self.merged.set(None);
+                    }
+                    self.cache.update(|m| {
+                        m.insert(dir.clone(), (branch.clone(), detail));
+                    });
+                    if let Some(again) = reask.borrow_mut().remove(&dir) {
+                        retry_branch = None;
+                        next = again;
+                    } else {
+                        if !found && retry {
+                            retry_branch = Some(branch);
+                        }
+                        break;
+                    }
+                }
+                self.asking.update(|a| {
                     a.remove(&dir);
                 });
-                cache.update(|m| {
-                    m.insert(dir, (branch, detail));
-                });
-            }));
+                if let Some(branch) = retry_branch {
+                    let reask = reask.clone();
+                    self.owner.run(|| {
+                        set_timeout(Duration::from_secs(2), move || {
+                            self.fetch(reask.clone(), dir.clone(), branch.clone(), false, false);
+                        });
+                    });
+                }
+            })
         });
+    }
+
+    fn poll(self) {
+        let (shell, cache, refresh) = (self.shell, self.cache, self.refresh);
+        let reask: Rc<RefCell<HashMap<String, (String, bool)>>> = Rc::default();
         let current = move || {
             let dir = shell.directory();
-            shell.statuses.with(|m| m.get(&dir).filter(|s| s.has_remote).map(|s| (dir.clone(), s.branch.clone())))
+            let has_cached = cache.with_untracked(|m| m.get(&dir).is_some_and(|(_, d)| d.is_some()));
+            shell
+                .statuses
+                .with(|m| m.get(&dir).filter(|s| s.has_remote || has_cached).map(|s| (dir.clone(), s.branch.clone())))
         };
         {
-            let ask = ask.clone();
-            // Every read of the git state, the current workspace's or not,
-            // and each press of the refresh button.
+            let reask = reask.clone();
+            let last_refresh = RefCell::new(0_u64);
+            let seen_pr: RefCell<HashMap<String, u64>> = RefCell::default();
+            // Every read of the git state, each press of the refresh button,
+            // and explicit PR refreshes (e.g. an ACP session creating a PR).
             effect(move || {
-                refresh.get();
-                if let Some((dir, branch)) = current() {
-                    untracked(|| ask(dir, branch));
-                }
+                let tick = refresh.get();
+                let manual = {
+                    let mut prev = last_refresh.borrow_mut();
+                    let changed = tick != *prev;
+                    *prev = tick;
+                    changed
+                };
+                let forced_paths: Vec<String> = shell.pr_refresh.with(|m| {
+                    let mut seen = seen_pr.borrow_mut();
+                    let mut out = Vec::new();
+                    for (path, &seq) in m {
+                        if seen.get(path).copied().unwrap_or(0) != seq {
+                            seen.insert(path.clone(), seq);
+                            out.push(path.clone());
+                        }
+                    }
+                    out
+                });
+                let cur = current();
+                untracked(|| {
+                    let mut fetched_current = false;
+                    for dir in forced_paths {
+                        if let Some(branch) = shell.statuses.with_untracked(|m| m.get(&dir).map(|s| s.branch.clone())) {
+                            if cur.as_ref().is_some_and(|(d, _)| *d == dir) {
+                                fetched_current = true;
+                            }
+                            self.fetch(reask.clone(), dir, branch, true, true);
+                        }
+                    }
+                    if !fetched_current {
+                        if let Some((dir, branch)) = cur {
+                            self.fetch(reask.clone(), dir, branch, manual, false);
+                        }
+                    }
+                });
             });
         }
         {
-            let ask = ask.clone();
+            let reask = reask.clone();
             set_interval(Duration::from_secs(15), move || {
                 let running = self.shown.with_untracked(|s| s.as_ref().is_some_and(|(d, merged)| !merged && d.pr.running()));
                 if let Some((dir, branch)) = untracked(current).filter(|_| running) {
-                    ask(dir, branch);
+                    self.fetch(reask.clone(), dir, branch, false, false);
                 }
             });
         }
         set_interval(Duration::from_secs(60), move || {
             if let Some((dir, branch)) = untracked(current) {
-                ask(dir, branch);
+                self.fetch(reask.clone(), dir, branch, false, false);
             }
         });
     }
