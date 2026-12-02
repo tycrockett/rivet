@@ -233,6 +233,15 @@ pub enum AcpEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attachments: Option<Value>,
     },
+    /// Outcome of a mid-turn steering request (`_session/steering` or `rho` `steer`).
+    /// When `prompt_required` is `true`, the previous turn had already settled before
+    /// the steer arrived, so the caller should dispatch the prompt via `session/prompt`.
+    SteerCompleted {
+        #[serde(default)]
+        prompt_required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     Error(String),
     Exited {
         code: Option<i32>,
@@ -246,6 +255,7 @@ enum PendingMethod {
     SessionNew,
     SessionLoad(String),
     SessionPrompt,
+    SessionSteering,
     SessionSetMode(String),
     SessionSetConfigOption(String),
 }
@@ -684,6 +694,15 @@ impl McpServerConfig {
     }
 }
 
+/// Strategy when force-pushing a queued prompt during an active turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueForceMode {
+    /// Non-destructive mid-turn injection (`_session/steering` / `rho` `steer`).
+    Steer,
+    /// Cancel/abort the active turn and dispatch the queued prompt immediately on settle.
+    Interrupt,
+}
+
 /// One content block sent inside ACP `session/prompt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptBlock {
@@ -713,6 +732,7 @@ struct LocalClient {
     pending: Arc<Mutex<HashMap<u64, PendingMethod>>>,
     session_id: Arc<Mutex<Option<String>>>,
     supports_images: AtomicBool,
+    supports_steering: AtomicBool,
     resolved_harness: String,
     protocol: Protocol,
     cancel_requested: AtomicBool,
@@ -740,6 +760,23 @@ impl AcpClient {
 
     pub fn is_daemon(&self) -> bool {
         matches!(self.inner, ClientInner::Daemon(_))
+    }
+
+    /// Whether the underlying harness supports non-destructive mid-turn steering
+    /// (`_session/steering` in ACP or `steer` in `rho --mode rpc`).
+    pub fn supports_steering(&self) -> bool {
+        match &self.inner {
+            ClientInner::Local(c) => c.supports_steering(),
+            ClientInner::Daemon(d) => d.supports_steering(),
+        }
+    }
+
+    /// Refreshes cached steering capability from `acpd` after `initialize` completes.
+    pub fn refresh_supports_steering(&self) -> bool {
+        match &self.inner {
+            ClientInner::Local(c) => c.supports_steering(),
+            ClientInner::Daemon(d) => d.refresh_supports_steering(),
+        }
     }
 
     /// Spawns `program` with `args` in `cwd` directly as a child of the current
@@ -821,6 +858,24 @@ impl AcpClient {
     pub fn remove_queued_prompt(&self, queued_id: u64) {
         if let ClientInner::Daemon(d) = &self.inner {
             d.remove_queued(queued_id);
+        }
+    }
+
+    /// Injects a mid-turn steering prompt (`_session/steering` for supporting ACP
+    /// servers, or `steer` for `rho --mode rpc`) without cancelling the active turn.
+    pub fn steer_prompt_blocks(&self, blocks: &[PromptBlock]) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.steer_prompt_blocks(blocks),
+            ClientInner::Daemon(_) => Err("Use force_queued_prompt on daemon-backed sessions".into()),
+        }
+    }
+
+    /// Forces immediate dispatch of a queued prompt in `acpd` using either
+    /// non-destructive mid-turn steering (`Steer`) or cancel-and-dispatch (`Interrupt`).
+    pub fn force_queued_prompt(&self, queued_id: u64, mode: QueueForceMode) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(_) => Err("force_queued_prompt requires a daemon-backed session".into()),
+            ClientInner::Daemon(d) => d.force_queued(queued_id, mode),
         }
     }
 
@@ -929,6 +984,7 @@ impl LocalClient {
             pending: Arc::new(Mutex::new(HashMap::new())),
             session_id: Arc::new(Mutex::new(None)),
             supports_images: AtomicBool::new(false),
+            supports_steering: AtomicBool::new(protocol == Protocol::RhoRpc),
             resolved_harness,
             protocol,
             cancel_requested: AtomicBool::new(false),
@@ -1069,6 +1125,73 @@ impl LocalClient {
             json!({
                 "sessionId": session_id,
                 "prompt": prompt,
+            }),
+        )
+    }
+
+    pub fn supports_steering(&self) -> bool {
+        self.supports_steering.load(Ordering::Relaxed)
+    }
+
+    /// Injects a mid-turn steering prompt into a running session without cancelling it:
+    /// `_session/steering` for ACP servers advertising `_meta.steering.supported`, or
+    /// `{"type": "steer"}` for `rho --mode rpc`.
+    pub fn steer_prompt_blocks(&self, blocks: &[PromptBlock]) -> Result<(), String> {
+        let session_id = self
+            .session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "Session is not ready yet".to_owned())?;
+        if self.protocol == Protocol::RhoRpc {
+            let text = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    PromptBlock::Text(t) if !t.is_empty() => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if text.is_empty() {
+                return Err("Prompt has no sendable content".into());
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            return self.send_json(&json!({
+                "id": id.to_string(),
+                "type": "steer",
+                "message": text,
+            }));
+        }
+        if !self.supports_steering.load(Ordering::Relaxed) {
+            return Err("Agent does not support mid-turn steering".into());
+        }
+        let allow_images = self.supports_images.load(Ordering::Relaxed);
+        let prompt: Vec<Value> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                PromptBlock::Text(t) => (!t.is_empty()).then(|| json!({ "type": "text", "text": t })),
+                PromptBlock::Image { mime_type, data } if allow_images => Some(json!({
+                    "type": "image",
+                    "mimeType": mime_type,
+                    "data": data,
+                })),
+                PromptBlock::Image { .. } => None,
+            })
+            .collect();
+        if prompt.is_empty() {
+            return Err("Prompt has no sendable content".into());
+        }
+        self.send_request(
+            PendingMethod::SessionSteering,
+            "_session/steering",
+            json!({
+                "sessionId": session_id,
+                "prompt": prompt,
+                "_meta": {
+                    "steering": {
+                        "idleBehavior": "promptRequired"
+                    }
+                }
             }),
         )
     }
@@ -1506,6 +1629,26 @@ fn handle_rho_rpc_message(
                 }
                 return;
             }
+            if command == "steer" {
+                if success {
+                    let _ = tx.send(AcpEvent::SteerCompleted {
+                        prompt_required: !state.turn_active,
+                        error: None,
+                    });
+                } else {
+                    let message = msg
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Rho RPC steer failed")
+                        .to_owned();
+                    let _ = tx.send(AcpEvent::SteerCompleted {
+                        prompt_required: false,
+                        error: Some(message),
+                    });
+                }
+                return;
+            }
             if !success {
                 let message = msg
                     .get("error")
@@ -1721,6 +1864,12 @@ fn handle_message(
                 let stop_reason = cancelled.then(|| "cancelled".to_owned());
                 let _ = tx.send(AcpEvent::TurnDone { stop_reason, error: Some(message) });
             }
+            PendingMethod::SessionSteering => {
+                let _ = tx.send(AcpEvent::SteerCompleted {
+                    prompt_required: false,
+                    error: Some(message),
+                });
+            }
             PendingMethod::SessionLoad(_) => {
                 // Stored session may no longer exist on disk; fall back to a fresh session.
                 let server = state.supports_http_mcp.then_some(mcp_server).flatten();
@@ -1763,6 +1912,14 @@ fn handle_message(
                 .and_then(Value::as_bool)
                 == Some(true);
             client.supports_images.store(supports_images, Ordering::Relaxed);
+            let supports_steering = result
+                .get("_meta")
+                .or_else(|| caps.and_then(|c| c.get("_meta")))
+                .and_then(|m| m.get("steering"))
+                .and_then(|s| s.get("supported"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            client.supports_steering.store(supports_steering, Ordering::Relaxed);
             let supports_load = caps.and_then(|c| c.get("loadSession")).and_then(Value::as_bool) == Some(true);
             let server = state.supports_http_mcp.then_some(mcp_server).flatten();
             let start = if supports_load {
@@ -1821,6 +1978,36 @@ fn handle_message(
                 result.get("stopReason").and_then(Value::as_str).map(str::to_owned)
             };
             let _ = tx.send(AcpEvent::TurnDone { stop_reason, error: None });
+        }
+        PendingMethod::SessionSteering => {
+            let outcome = result.get("outcome").and_then(Value::as_str).unwrap_or("");
+            match outcome {
+                "promptRequired" => {
+                    let _ = tx.send(AcpEvent::SteerCompleted {
+                        prompt_required: true,
+                        error: None,
+                    });
+                }
+                "failed" => {
+                    let msg = result
+                        .get("message")
+                        .or_else(|| result.get("error"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Mid-turn steering failed")
+                        .to_owned();
+                    let _ = tx.send(AcpEvent::SteerCompleted {
+                        prompt_required: false,
+                        error: Some(msg),
+                    });
+                }
+                _ => {
+                    let _ = tx.send(AcpEvent::SteerCompleted {
+                        prompt_required: false,
+                        error: None,
+                    });
+                }
+            }
         }
         PendingMethod::SessionSetMode(mode_id) => {
             let _ = tx.send(AcpEvent::CurrentMode(mode_id));
@@ -4160,5 +4347,127 @@ done
             Some(&json!({"command": "git push -u origin feat"})),
             "remote: Create a pull request for 'feat' on GitHub by visiting:\nremote:   https://github.com/acme/rivet/pull/new/feat\n",
         ));
+    }
+
+    fn next_steer_event(rx: &mut UnboundedReceiver<AcpEvent>) -> AcpEvent {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => return ev,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("timed out waiting for ACP event: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn acp_steering_detects_capability_and_handles_injected_and_prompt_required() {
+        let script = r#"
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"omp","version":"19.4.1"},"agentCapabilities":{"loadSession":true},"_meta":{"steering":{"supported":true}}}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_steer"}}'
+                        ;;
+                    *'"method":"_session/steering"'*'"text":"steer now"'*)
+                        req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        case "$line" in
+                            *'"idleBehavior":"promptRequired"'*)
+                                printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"injected","queue":"steering"}}\n' "$req_id"
+                                ;;
+                            *)
+                                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"missing idleBehavior"}}\n' "$req_id"
+                                ;;
+                        esac
+                        ;;
+                    *'"method":"_session/steering"'*'"text":"late steer"'*)
+                        req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"promptRequired","queue":"steering"}}\n' "$req_id"
+                        ;;
+                esac
+            done
+        "#;
+
+        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], None, None)
+            .expect("spawn mock steering ACP");
+        assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_steer"));
+        assert!(client.supports_steering());
+
+        client
+            .steer_prompt_blocks(&[PromptBlock::Text("steer now".into())])
+            .expect("send steer");
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::SteerCompleted { prompt_required: false, error: None });
+
+        client
+            .steer_prompt_blocks(&[PromptBlock::Text("late steer".into())])
+            .expect("send late steer");
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::SteerCompleted { prompt_required: true, error: None });
+
+        client.close();
+    }
+
+    #[test]
+    fn rho_rpc_supports_steering_and_signals_prompt_required_when_idle() {
+        let dir = std::env::temp_dir().join(format!("rivet-rho-steer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("rho");
+        let body = r#"#!/bin/sh
+printf '%s\n' '{"type":"session_start","session_id":"rho_steer_1","model":"m1"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prompt"'*)
+      printf '%s\n' '{"type":"turn_start"}'
+      printf '%s\n' '{"type":"status_changed","status":"busy"}'
+      ;;
+    *'"type":"steer"'*'"message":"mid-turn"'*)
+      printf '%s\n' '{"id":"2","type":"response","command":"steer","success":true}'
+      printf '%s\n' '{"type":"turn_end","stop_reason":"end_turn"}'
+      printf '%s\n' '{"type":"status_changed","status":"idle"}'
+      ;;
+    *'"type":"steer"'*'"message":"when-idle"'*)
+      printf '%s\n' '{"id":"3","type":"response","command":"steer","success":true}'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let (client, mut rx) = AcpClient::spawn(
+            dir.to_str().unwrap(),
+            script.to_str().unwrap(),
+            &["--mode".into(), "rpc".into()],
+            None,
+            None,
+        )
+        .expect("spawn mock rho");
+        assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "rho_steer_1"));
+        assert!(client.supports_steering());
+
+        client
+            .send_prompt_blocks(&[PromptBlock::Text("start".into())])
+            .expect("send prompt");
+        client
+            .steer_prompt_blocks(&[PromptBlock::Text("mid-turn".into())])
+            .expect("send steer mid-turn");
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::SteerCompleted { prompt_required: false, error: None });
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
+
+        client
+            .steer_prompt_blocks(&[PromptBlock::Text("when-idle".into())])
+            .expect("send steer when idle");
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::SteerCompleted { prompt_required: true, error: None });
+
+        client.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

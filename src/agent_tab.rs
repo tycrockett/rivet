@@ -40,7 +40,8 @@ use nsh_core::{
 use crate::{
     acp::{
         AcpClient, AcpEvent, ContextUsage, ElicitationFieldKind, ElicitationRequest, PermissionDiff,
-        PermissionOption, PermissionRequest, PromptBlock, SessionModes, SlashCommand, ToolCallData, ToolStatus,
+        PermissionOption, PermissionRequest, PromptBlock, QueueForceMode, SessionModes, SlashCommand, ToolCallData,
+        ToolStatus,
     },
     acpd::{AttachedSession, DaemonQueuedPrompt, DaemonStatus, ReplayItem},
     icons::{self, ToolIcon},
@@ -934,6 +935,19 @@ struct LiveAgent {
     /// Prompts queued while a turn (or startup) is in progress; dispatched FIFO
     /// when the session returns to `AgentStatus::Idle`.
     queued_prompts: Signal<Vec<QueuedPrompt>>,
+    /// Keyboard focus state on the queued prompt bar: `Some(action_idx)` when the
+    /// user moved up from the composer into the queue controls (Left/Right selects
+    /// Steer / Force / Cancel, Enter executes, Down/Esc returns to the composer).
+    queue_nav: Signal<Option<usize>>,
+    /// Whether the underlying harness advertises non-destructive mid-turn steering
+    /// (`_session/steering` in ACP or `steer` in `rho --mode rpc`).
+    supports_steering: Signal<bool>,
+    /// Local-client fallback flag: when true, the next `TurnDone` (even if cancelled)
+    /// dispatches the front queued prompt instead of pausing the queue.
+    force_dispatch_on_cancel: Rc<Cell<bool>>,
+    /// Local-client in-flight steered prompts awaiting `SteerCompleted` (used if a
+    /// turn settles right before a steer arrives and returns `prompt_required`).
+    local_steering_in_flight: Rc<RefCell<VecDeque<QueuedPrompt>>>,
     /// Monotonic counter incremented whenever the user submits a prompt (sent
     /// immediately or added to the queue) to drive composer submit animations.
     /// The boolean marks whether it was sent directly (`true`) vs queued (`false`).
@@ -1456,6 +1470,7 @@ pub fn start(
             }
             let harness = client.resolved_harness().to_owned();
             let agent_name = owner.run(|| signal(friendly_agent_name(None, &harness)));
+            let supports_steering = owner.run(|| signal(client.supports_steering()));
             let live = LiveAgent {
                 owner,
                 agent_name,
@@ -1477,6 +1492,10 @@ pub fn start(
                 composer_segments,
                 attachments,
                 queued_prompts,
+                queue_nav: owner.run(|| signal(None)),
+                supports_steering,
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse,
                 pending_focus,
                 next_image_num,
@@ -1523,6 +1542,10 @@ pub fn start(
                         composer_segments,
                         attachments,
                         queued_prompts,
+                        queue_nav: owner.run(|| signal(None)),
+                        supports_steering: owner.run(|| signal(false)),
+                        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                         submit_pulse,
                         pending_focus,
                         next_image_num,
@@ -1613,6 +1636,10 @@ pub fn attach(
         composer_segments,
         attachments,
         queued_prompts,
+        queue_nav: owner.run(|| signal(None)),
+        supports_steering: owner.run(|| signal(snapshot.supports_steering)),
+        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
         submit_pulse,
         pending_focus,
         status,
@@ -1868,8 +1895,95 @@ fn enqueue_prompt(live: &LiveAgent, text: String, attachments: Vec<Attachment>) 
 
 fn remove_queued_prompt(live: &LiveAgent, queued_id: u64) {
     live.queued_prompts.update(|q| q.retain(|item| item.id != queued_id));
+    if live.queued_prompts.with_untracked(Vec::is_empty) {
+        live.queue_nav.set(None);
+    }
     if let Some(client) = live.client.as_ref() {
         client.remove_queued_prompt(queued_id);
+    }
+}
+
+/// Action selectable on the queued prompt bar (via click or Left/Right + Enter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueAction {
+    /// Non-destructive mid-turn steer (`_session/steering` or `rho` `steer`).
+    Steer,
+    /// Cancel/interrupt the running turn and dispatch this queued prompt immediately.
+    Force,
+    /// Dispatch immediately while Idle.
+    Send,
+    /// Remove the queued prompt from the queue.
+    Cancel,
+}
+
+fn queue_actions_for(status: AgentStatus, supports_steering: bool) -> &'static [QueueAction] {
+    match status {
+        AgentStatus::Idle => &[QueueAction::Send, QueueAction::Cancel],
+        AgentStatus::Running if supports_steering => &[QueueAction::Steer, QueueAction::Force, QueueAction::Cancel],
+        AgentStatus::Running | AgentStatus::Permission => &[QueueAction::Force, QueueAction::Cancel],
+        AgentStatus::Starting => &[QueueAction::Cancel],
+        AgentStatus::Exited => &[],
+    }
+}
+
+fn selected_queue_action(nav: Option<usize>, status: AgentStatus, supports_steering: bool) -> Option<QueueAction> {
+    let idx = nav?;
+    let actions = queue_actions_for(status, supports_steering);
+    actions.get(idx).or_else(|| actions.first()).copied()
+}
+
+fn move_queue_action(live: &LiveAgent, delta: isize) {
+    let actions = queue_actions_for(live.status.get_untracked(), live.supports_steering.get_untracked());
+    if actions.is_empty() || live.queued_prompts.with_untracked(Vec::is_empty) {
+        live.queue_nav.set(None);
+        return;
+    }
+    let n = actions.len();
+    live.queue_nav.update(|nav| {
+        let cur = nav.unwrap_or(0).min(n - 1);
+        let next = if delta >= 0 {
+            (cur + delta as usize) % n
+        } else {
+            (cur + n - ((-delta) as usize % n)) % n
+        };
+        *nav = Some(next);
+    });
+}
+
+fn activate_queue_action(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(action) = selected_queue_action(
+        live.queue_nav.get_untracked(),
+        live.status.get_untracked(),
+        live.supports_steering.get_untracked(),
+    ) else {
+        live.queue_nav.set(None);
+        return;
+    };
+    let Some(front_id) = live.queued_prompts.with_untracked(|q| q.first().map(|item| item.id)) else {
+        live.queue_nav.set(None);
+        return;
+    };
+    match action {
+        QueueAction::Steer => {
+            force_dispatch_queued(shell, id, live, front_id, QueueForceMode::Steer);
+            live.queue_nav.set(None);
+        }
+        QueueAction::Force => {
+            force_dispatch_queued(shell, id, live, front_id, QueueForceMode::Interrupt);
+            live.queue_nav.set(None);
+        }
+        QueueAction::Send => {
+            dispatch_next_queued(shell, id, live);
+            live.queue_nav.set(None);
+        }
+        QueueAction::Cancel => {
+            remove_queued_prompt(live, front_id);
+            if live.queued_prompts.with_untracked(Vec::is_empty) {
+                live.queue_nav.set(None);
+            } else {
+                live.queue_nav.set(Some(0));
+            }
+        }
     }
 }
 
@@ -1923,6 +2037,115 @@ fn dispatch_next_queued(shell: Shell, id: u64, live: &LiveAgent) -> bool {
         client.remove_queued_prompt(item.id);
     }
     send_prompt_with_attachments(shell, id, &item.text, item.attachments).is_ok()
+}
+
+/// Immediately pushes a queued prompt using the requested `mode`:
+/// - `Idle`: dispatches it as a normal prompt.
+/// - `QueueForceMode::Steer` while `Running` on a steering-capable harness (`omp acp`, `rho --mode rpc`):
+///   injects it mid-turn via `_session/steering` / `steer` without aborting the turn.
+/// - `QueueForceMode::Interrupt` (or `Permission` / non-steering harness like `agy acp`):
+///   cancels the active turn / pending prompt and dispatches the queued prompt as
+///   soon as the turn settles.
+fn force_dispatch_queued(shell: Shell, id: u64, live: &LiveAgent, queued_id: u64, mode: QueueForceMode) {
+    let status = live.status.get_untracked();
+    if matches!(status, AgentStatus::Starting | AgentStatus::Exited) {
+        return;
+    }
+    let Some(client) = live.client.as_ref() else {
+        return;
+    };
+    if client.is_daemon() {
+        let is_steer =
+            mode == QueueForceMode::Steer && status == AgentStatus::Running && live.supports_steering.get_untracked();
+        if !is_steer && matches!(status, AgentStatus::Running | AgentStatus::Permission) {
+            settle_running_tools(live, ToolStatus::Cancelled);
+            live.permission.set(None);
+            live.question.set(None);
+        }
+        if let Err(e) = client.force_queued_prompt(queued_id, mode) {
+            live.error.set(Some(e));
+        }
+        return;
+    }
+
+    // Local-client fallback (direct subprocess or tests).
+    match status {
+        AgentStatus::Idle => {
+            let mut target = None;
+            live.queued_prompts.update(|q| {
+                let pos = if queued_id == 0 {
+                    (!q.is_empty()).then_some(0)
+                } else {
+                    q.iter().position(|item| item.id == queued_id)
+                };
+                if let Some(pos) = pos {
+                    target = Some(q.remove(pos));
+                }
+            });
+            if live.queued_prompts.with_untracked(Vec::is_empty) {
+                live.queue_nav.set(None);
+            }
+            if let Some(item) = target {
+                let _ = send_prompt_with_attachments(shell, id, &item.text, item.attachments);
+            }
+        }
+        AgentStatus::Running if mode == QueueForceMode::Steer && client.supports_steering() => {
+            let mut target = None;
+            live.queued_prompts.update(|q| {
+                let pos = if queued_id == 0 {
+                    (!q.is_empty()).then_some(0)
+                } else {
+                    q.iter().position(|item| item.id == queued_id)
+                };
+                if let Some(pos) = pos {
+                    target = Some(q.remove(pos));
+                }
+            });
+            if live.queued_prompts.with_untracked(Vec::is_empty) {
+                live.queue_nav.set(None);
+            }
+            let Some(item) = target else { return };
+            let blocks = build_prompt_blocks(&item.text, &item.attachments);
+            live.error.set(None);
+            live.follow_tail.set(true);
+            finish_assistant(live);
+            let preview = prompt_preview(&item.text);
+            let (body, attached, animate_in) = live.owner.run(|| {
+                (
+                    signal(item.text.clone()),
+                    signal(item.attachments.clone()),
+                    signal(Some(nsh_core::time::unix_ms())),
+                )
+            });
+            live.entries.update(|list| {
+                list.push(ThreadEntry {
+                    key: next_key(),
+                    kind: EntryKind::User { text: body, attachments: attached, animate_in },
+                });
+            });
+            if let Some(p) = preview {
+                shell.update_agent(id, |a| a.prompt = Some(p));
+            }
+            live.local_steering_in_flight.borrow_mut().push_back(item);
+            if let Err(e) = client.steer_prompt_blocks(&blocks) {
+                live.local_steering_in_flight.borrow_mut().pop_back();
+                live.error.set(Some(e));
+            }
+        }
+        AgentStatus::Running | AgentStatus::Permission => {
+            live.queued_prompts.update(|q| {
+                if let Some(pos) = q.iter().position(|item| item.id == queued_id) {
+                    if pos != 0 {
+                        let moved = q.remove(pos);
+                        q.insert(0, moved);
+                    }
+                }
+            });
+            live.force_dispatch_on_cancel.set(true);
+            cancel_turn_inner(shell, id, live, true);
+        }
+        AgentStatus::Starting | AgentStatus::Exited => {}
+    }
 }
 
 fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: Vec<Attachment>) -> Result<(), String> {
@@ -1996,7 +2219,10 @@ fn ingest_event(shell: Shell, id: u64, live: &LiveAgent, batcher: &StreamBatcher
         AcpEvent::UserChunk(chunk) => batcher.push_user(chunk),
         AcpEvent::ToolCall(tc) => batcher.push_tool(tc),
         AcpEvent::TurnDone { stop_reason, error } => batcher.push_turn_done(stop_reason, error),
-        other @ (AcpEvent::Ready { .. } | AcpEvent::Exited { .. } | AcpEvent::QueuedPromptDispatched { .. }) => {
+        other @ (AcpEvent::Ready { .. }
+        | AcpEvent::Exited { .. }
+        | AcpEvent::QueuedPromptDispatched { .. }
+        | AcpEvent::SteerCompleted { .. }) => {
             batcher.flush_all();
             apply_event(shell, id, live, other);
         }
@@ -2160,7 +2386,11 @@ fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<
     if live.status.get_untracked() != AgentStatus::Exited {
         live.status.set(AgentStatus::Idle);
         shell.update_agent(id, |a| a.status = AgentStatus::Idle);
-        if !had_error && !cancelled && !live.client.as_ref().is_some_and(|c| c.is_daemon()) {
+        let force = live.force_dispatch_on_cancel.replace(false);
+        if (force || (!had_error && !cancelled))
+            && live.local_steering_in_flight.borrow().is_empty()
+            && !live.client.as_ref().is_some_and(|c| c.is_daemon())
+        {
             dispatch_next_queued(shell, id, live);
         }
     }
@@ -2245,6 +2475,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             live.turn_pr_refreshed.set(false);
             *live.pending_ask_input.borrow_mut() = None;
             live.status.set(AgentStatus::Idle);
+            if let Some(client) = live.client.as_ref() {
+                live.supports_steering.set(client.refresh_supports_steering());
+            }
             live.model.set(model.clone());
             live.modes.set(modes.clone());
             live.agent_name.set(friendly_agent_name(agent_name.as_deref(), &live.harness));
@@ -2439,6 +2672,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
         }
         AcpEvent::QueuedPromptDispatched { queued_id, text, attachments } => {
             live.queued_prompts.update(|q| q.retain(|item| item.id != queued_id));
+            if live.queued_prompts.with_untracked(Vec::is_empty) {
+                live.queue_nav.set(None);
+            }
             live.error.set(None);
             live.question.set(None);
             live.turn_had_ask_tool.set(false);
@@ -2472,6 +2708,30 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
         }
         AcpEvent::Error(msg) => {
             live.error.set(Some(msg));
+        }
+        AcpEvent::SteerCompleted { prompt_required, error } => {
+            let local_item = live.local_steering_in_flight.borrow_mut().pop_front();
+            if let Some(msg) = error {
+                live.error.set(Some(msg));
+            } else if prompt_required {
+                if let Some(client) = live.client.as_ref() {
+                    if client.is_daemon() {
+                        if live.status.get_untracked() == AgentStatus::Idle {
+                            live.status.set(AgentStatus::Running);
+                            shell.update_agent(id, |a| a.status = AgentStatus::Running);
+                        }
+                    } else if let Some(item) = local_item {
+                        let blocks = build_prompt_blocks(&item.text, &item.attachments);
+                        live.status.set(AgentStatus::Running);
+                        shell.update_agent(id, |a| a.status = AgentStatus::Running);
+                        if let Err(e) = client.send_prompt_blocks(&blocks) {
+                            live.status.set(AgentStatus::Idle);
+                            shell.update_agent(id, |a| a.status = AgentStatus::Idle);
+                            live.error.set(Some(e));
+                        }
+                    }
+                }
+            }
         }
         AcpEvent::Exited { code, stderr } => {
             let was_starting = live.status.get_untracked() == AgentStatus::Starting;
@@ -2536,6 +2796,13 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
 }
 
 fn cancel_turn(shell: Shell, id: u64, live: &LiveAgent) {
+    cancel_turn_inner(shell, id, live, false);
+}
+
+fn cancel_turn_inner(shell: Shell, id: u64, live: &LiveAgent, preserve_force: bool) {
+    if !preserve_force {
+        live.force_dispatch_on_cancel.set(false);
+    }
     settle_running_tools(live, ToolStatus::Cancelled);
     if let Some(client) = live.client.as_ref() {
         if let Some(req) = live.permission.get_untracked() {
@@ -7844,14 +8111,19 @@ fn error_bar(error: Signal<Option<String>>) -> impl IntoElement {
 /// turn (or startup) is running, matching the composer's width, radius, and background.
 fn queued_prompt_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let queued = live.queued_prompts;
+    let queue_nav = live.queue_nav;
     let status = live.status;
+    let supports_steering = live.supports_steering;
 
     when(
         move || !queued.with(Vec::is_empty),
         move || {
             let live_edit = live.clone();
             let live_send = live.clone();
+            let live_steer = live.clone();
+            let live_force = live.clone();
             let live_remove = live.clone();
+            let selected = move || selected_queue_action(queue_nav.get(), status.get(), supports_steering.get());
 
             let first_at = queued.with_untracked(|q| q.first().map(|item| item.queued_at_ms));
             let animate = should_animate_prompt(first_at, nsh_core::time::unix_ms(), reduce_motion());
@@ -7882,6 +8154,14 @@ fn queued_prompt_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement
                 .px_3()
                 .py(px(8.0))
                 .bg(rgba(0x00000059))
+                .border_1()
+                .border_color(move || {
+                    if queue_nav.get().is_some() {
+                        Hsla::from(rgb(theme::current().vars.accent)).opacity(0.65)
+                    } else {
+                        rgba(0x00000000).into()
+                    }
+                })
                 .overflow_hidden()
                 .child(
                     view()
@@ -7903,6 +8183,7 @@ fn queued_prompt_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement
                         .gap_2()
                         .cursor_pointer()
                         .on_press(move || {
+                            queue_nav.set(None);
                             if let Some(front_id) = queued.with_untracked(|q| q.first().map(|item| item.id)) {
                                 pull_queued_prompt_to_draft(&live_edit, front_id);
                             }
@@ -7965,46 +8246,218 @@ fn queued_prompt_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement
                             move || status.get() == AgentStatus::Idle,
                             move || {
                                 let live_send = live_send.clone();
+                                let is_sel = move || selected() == Some(QueueAction::Send);
                                 view()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
+                                    .flex_row()
                                     .items_center()
                                     .justify_center()
+                                    .gap_1()
+                                    .h(px(22.0))
+                                    .px(move || if queue_nav.get().is_some() { px(8.0) } else { px(0.0) })
+                                    .min_w(px(22.0))
                                     .rounded_full()
-                                    .bg(rgb(FG))
+                                    .bg(move || {
+                                        if is_sel() {
+                                            Hsla::from(rgb(theme::current().vars.accent))
+                                        } else {
+                                            Hsla::from(rgb(FG))
+                                        }
+                                    })
                                     .cursor_pointer()
                                     .on_press(move || {
+                                        queue_nav.set(None);
                                         dispatch_next_queued(shell, id, &live_send);
                                     })
                                     .child(
-                                        text("↑")
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(move || rgb(theme::current().xterm.background)),
+                                        text(move || {
+                                            if queue_nav.get().is_some() {
+                                                SharedString::from("↑ Send")
+                                            } else {
+                                                SharedString::from("↑")
+                                            }
+                                        })
+                                        .number_of_lines(1)
+                                        .text_size(move || if queue_nav.get().is_some() { px(10.0) } else { px(12.0) })
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || rgb(theme::current().xterm.background)),
                                     )
                             },
                         ))
-                        .child(
+                        .child(when(
+                            move || status.get() == AgentStatus::Running && supports_steering.get(),
+                            move || {
+                                let live_steer = live_steer.clone();
+                                let is_sel = move || selected() == Some(QueueAction::Steer);
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(22.0))
+                                    .px_2()
+                                    .rounded_full()
+                                    .bg(move || {
+                                        if is_sel() {
+                                            Hsla::from(rgb(theme::current().vars.accent))
+                                        } else {
+                                            Hsla::from(rgb(theme::current().vars.accent)).opacity(0.20)
+                                        }
+                                    })
+                                    .hover(move |s| {
+                                        if is_sel() {
+                                            s.bg(Hsla::from(rgb(theme::current().vars.accent)))
+                                        } else {
+                                            s.bg(Hsla::from(rgb(theme::current().vars.accent)).opacity(0.34))
+                                        }
+                                    })
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        queue_nav.set(None);
+                                        if let Some(front_id) = queued.with_untracked(|q| q.first().map(|item| item.id)) {
+                                            force_dispatch_queued(shell, id, &live_steer, front_id, QueueForceMode::Steer);
+                                        }
+                                    })
+                                    .child(
+                                        text("↑")
+                                            .flex_shrink_0()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(theme::current().xterm.background))
+                                                } else {
+                                                    Hsla::from(rgb(theme::current().vars.accent))
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        text("Steer")
+                                            .number_of_lines(1)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(theme::current().xterm.background))
+                                                } else {
+                                                    Hsla::from(rgb(FG))
+                                                }
+                                            }),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission),
+                            move || {
+                                let live_force = live_force.clone();
+                                let is_sel = move || selected() == Some(QueueAction::Force);
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(22.0))
+                                    .px_2()
+                                    .rounded_full()
+                                    .bg(move || {
+                                        if is_sel() {
+                                            Hsla::from(rgb(FG))
+                                        } else {
+                                            rgba(0xffffff1f).into()
+                                        }
+                                    })
+                                    .hover(move |s| {
+                                        if is_sel() {
+                                            s.bg(rgb(FG))
+                                        } else {
+                                            s.bg(rgba(0xffffff33))
+                                        }
+                                    })
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        queue_nav.set(None);
+                                        if let Some(front_id) = queued.with_untracked(|q| q.first().map(|item| item.id)) {
+                                            force_dispatch_queued(shell, id, &live_force, front_id, QueueForceMode::Interrupt);
+                                        }
+                                    })
+                                    .child(
+                                        text("↑")
+                                            .flex_shrink_0()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(theme::current().xterm.background))
+                                                } else {
+                                                    Hsla::from(rgb(FG))
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        text("Force")
+                                            .number_of_lines(1)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(theme::current().xterm.background))
+                                                } else {
+                                                    Hsla::from(rgb(FG))
+                                                }
+                                            }),
+                                    )
+                            },
+                        ))
+                        .child({
+                            let is_sel = move || selected() == Some(QueueAction::Cancel);
                             view()
-                                .w(px(22.0))
-                                .h(px(22.0))
+                                .flex_row()
                                 .items_center()
                                 .justify_center()
+                                .gap_1()
+                                .h(px(22.0))
+                                .min_w(px(22.0))
+                                .px(move || if queue_nav.get().is_some() { px(8.0) } else { px(0.0) })
                                 .rounded_full()
+                                .bg(move || {
+                                    if is_sel() {
+                                        error_tone()
+                                    } else if queue_nav.get().is_some() {
+                                        rgba(0xffffff14).into()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    }
+                                })
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgba(0xffffff1f)))
+                                .hover(move |s| {
+                                    if is_sel() {
+                                        s.bg(error_tone())
+                                    } else {
+                                        s.bg(rgba(0xffffff1f))
+                                    }
+                                })
                                 .on_press(move || {
                                     if let Some(front_id) = queued.with_untracked(|q| q.first().map(|item| item.id)) {
                                         remove_queued_prompt(&live_remove, front_id);
                                     }
                                 })
                                 .child(
-                                    text("×")
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(muted()),
-                                ),
-                        ),
+                                    text(move || {
+                                        if queue_nav.get().is_some() {
+                                            SharedString::from("× Cancel")
+                                        } else {
+                                            SharedString::from("×")
+                                        }
+                                    })
+                                    .number_of_lines(1)
+                                    .text_size(move || if queue_nav.get().is_some() { px(10.0) } else { px(13.0) })
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if is_sel() {
+                                            Hsla::from(rgb(FG))
+                                        } else {
+                                            muted().into()
+                                        }
+                                    }),
+                                )
+                        }),
                 );
 
             if animate {
@@ -8293,6 +8746,101 @@ fn focus_prev_from_empty_text(live: &LiveAgent, seg_id: u64) {
     }
 }
 
+/// Returns `(at_top, at_bottom)` for a composer segment's current text, UTF-16 selection,
+/// and optional visual caret geometry `(caret_y, caret_h, content_h, top_pad)`.
+fn caret_at_segment_edges(
+    text: &str,
+    selection: (usize, usize),
+    visual: Option<(f32, f32, f32, f32)>,
+) -> (bool, bool) {
+    if selection.0 != selection.1 {
+        return (false, false);
+    }
+    let caret_byte = byte_of(text, selection.0).min(text.len());
+    let mut at_top = !text[..caret_byte].contains('\n');
+    let mut at_bottom = !text[caret_byte..].contains('\n');
+    if let Some((caret_y, caret_h, content_h, top_pad)) = visual {
+        if caret_h > 0.0 && content_h > caret_h * 1.5 {
+            if caret_y > top_pad + caret_h * 0.5 {
+                at_top = false;
+            }
+            if (caret_y - top_pad) + caret_h < content_h - caret_h * 0.5 {
+                at_bottom = false;
+            }
+        }
+    }
+    (at_top, at_bottom)
+}
+
+/// Handles pressing Up from the top line of composer segment `focused_seg_id`:
+/// - Moves to the end of the previous segment when `idx > 0`.
+/// - Moves keyboard focus into the queued prompt bar when at segment 0 and queued
+///   prompts are present.
+/// - Otherwise, if segment 0 is a semantic block, inserts a leading empty text
+///   segment above it and focuses it so the user can leave the block upward.
+fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let seg_info = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
+        let prev_id = idx.checked_sub(1).map(|p| segs[p].id);
+        let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
+        Some((idx, prev_id, is_block))
+    });
+    let Some((idx, prev_id, is_block)) = seg_info else {
+        return false;
+    };
+    if let Some(prev_id) = prev_id {
+        request_segment_focus(live, prev_id, None);
+        return true;
+    }
+    debug_assert_eq!(idx, 0);
+    if !live.queued_prompts.with_untracked(Vec::is_empty)
+        && !queue_actions_for(live.status.get_untracked(), live.supports_steering.get_untracked()).is_empty()
+    {
+        live.queue_nav.set(Some(0));
+        return true;
+    }
+    if is_block {
+        let leading = ComposerSegment::new_text(live.owner, String::new());
+        let leading_id = leading.id;
+        request_segment_focus(live, leading_id, Some(0));
+        live.composer_segments.update(|segs| {
+            segs.insert(0, leading);
+        });
+        return true;
+    }
+    false
+}
+
+/// Handles pressing Down from the bottom line of composer segment `focused_seg_id`:
+/// - Moves to the start of the next segment when `idx + 1 < len`.
+/// - If the last segment is a semantic block with no trailing text segment, appends
+///   a fresh text segment below it and focuses it so the user can leave the block downward.
+fn navigate_composer_down(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let seg_info = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
+        let next_id = segs.get(idx + 1).map(|s| s.id);
+        let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
+        Some((next_id, is_block))
+    });
+    let Some((next_id, is_block)) = seg_info else {
+        return false;
+    };
+    if let Some(next_id) = next_id {
+        request_segment_focus(live, next_id, Some(0));
+        return true;
+    }
+    if is_block {
+        let trailing = ComposerSegment::new_text(live.owner, String::new());
+        let trailing_id = trailing.id;
+        request_segment_focus(live, trailing_id, Some(0));
+        live.composer_segments.update(|segs| {
+            segs.push(trailing);
+        });
+        return true;
+    }
+    false
+}
+
 #[derive(Clone)]
 struct ComposerCtx {
     shell: Shell,
@@ -8300,6 +8848,7 @@ struct ComposerCtx {
     live: LiveAgent,
     focused_seg: Signal<Option<u64>>,
     focused_selection: Signal<(usize, usize)>,
+    focused_visual: Signal<Option<(f32, f32, f32, f32)>>,
     active_input: Rc<RefCell<Option<ActiveInput>>>,
     open: Memo<Option<SlashMenu>>,
     sel: Signal<usize>,
@@ -8318,13 +8867,16 @@ struct ComposerCtx {
 fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>) -> AnyElement {
     let segments = ctx.live.composer_segments;
     let pending_focus = ctx.live.pending_focus;
+    let queue_nav = ctx.live.queue_nav;
     let status = ctx.live.status;
     let question = ctx.live.question;
     let focused = signal(false);
+    let caret_focused = computed(move || focused.get() && queue_nav.get().is_none());
     let collapsed = signal(true);
     let selection = signal((0_usize, 0_usize));
     let caret = computed(move || selection.get().0);
     let caret_at = signal((0.0_f32, 0.0_f32, 0.0_f32));
+    let content_h = signal(0.0_f32);
     let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
     let input_ref = element_ref();
     let has_blocks = move || segments.with(|s| s.len() > 1);
@@ -8378,6 +8930,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
     let id = ctx.id;
     let focused_seg = ctx.focused_seg;
     let focused_selection = ctx.focused_selection;
+    let focused_visual = ctx.focused_visual;
     let open = ctx.open;
     let sel = ctx.sel;
     let dismissed = ctx.dismissed;
@@ -8406,7 +8959,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                     untracked(|| paint_tagged_text(&v, sz, None, None))
                 })),
         )
-        .child(block_caret(shell, text_sig, caret, caret_at, focused, collapsed))
+        .child(block_caret(shell, text_sig, caret, caret_at, caret_focused, collapsed))
         .child(
             input()
                 .element_ref(&input_ref)
@@ -8414,6 +8967,9 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                 .submit_behavior(SubmitBehavior::Submit)
                 .value(move || text_sig.get())
                 .on_change(move |t: &str| {
+                    if queue_nav.get_untracked().is_some() {
+                        queue_nav.set(None);
+                    }
                     let prev = text_sig.get_untracked();
                     let caret_before = byte_of(&prev, selection.get_untracked().0);
                     dismissed.set(None);
@@ -8428,6 +8984,10 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                     prune_removed_tags(&live_change);
                 })
                 .on_submit(move |_: &str| {
+                    if queue_nav.get_untracked().is_some() {
+                        activate_queue_action(shell, id, &live_submit);
+                        return;
+                    }
                     if let Some(m) = open.get_untracked() {
                         let item = m.items[sel.get_untracked().min(m.items.len() - 1)].clone();
                         let v = text_sig.get_untracked();
@@ -8447,8 +9007,12 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                 })
                 .on_focus(move || {
                     focused.set(true);
+                    if queue_nav.get_untracked().is_some() {
+                        queue_nav.set(None);
+                    }
                     focused_seg.set(Some(seg_id));
                     focused_selection.set(selection.get_untracked());
+                    focused_visual.set(None);
                     *active_on_focus.borrow_mut() = Some(ActiveInput {
                         seg_id,
                         text: text_sig,
@@ -8460,6 +9024,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                     focused.set(false);
                     if focused_seg.get_untracked() == Some(seg_id) {
                         focused_seg.set(None);
+                        focused_visual.set(None);
                     }
                     if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
                         *active_on_blur.borrow_mut() = None;
@@ -8469,6 +9034,9 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                 .on_selection_change(move |s: &Selection| {
                     let range = (s.start as usize, s.end as usize);
                     selection.set(range);
+                    if queue_nav.get_untracked().is_some() {
+                        queue_nav.set(None);
+                    }
                     if focused_seg.get_untracked() == Some(seg_id) {
                         focused_selection.set(range);
                     }
@@ -8477,7 +9045,12 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                 })
                 .selected_range(move || force_sel.get())
                 .on_caret_move(move |c: &CaretEvent| {
-                    caret_at.set((c.bounds.origin.x.0, c.bounds.origin.y.0, c.bounds.size.height.0))
+                    let y = c.bounds.origin.y.0;
+                    let h = c.bounds.size.height.0;
+                    caret_at.set((c.bounds.origin.x.0, y, h));
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_visual.set(Some((y, h, content_h.get_untracked(), 8.0)));
+                    }
                 })
                 .on_key_press(move |key: &str| match key {
                     "Escape" => handle_escape(),
@@ -8487,6 +9060,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                     _ => {}
                 })
                 .on_content_size_change(move |s: &Size<Points>| {
+                    content_h.set(s.height.0);
                     let min_h = if segments.with_untracked(|segs| segs.len() > 1) { 36.0 } else { 44.0 };
                     height.set((s.height.0 + 16.0).clamp(min_h, 160.0));
                 })
@@ -8536,9 +9110,11 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
 /// Serialized client-side as `<tag>content</tag>` on prompt submission.
 fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, content: Signal<String>) -> AnyElement {
     let pending_focus = ctx.live.pending_focus;
+    let queue_nav = ctx.live.queue_nav;
     let selection = signal((0_usize, 0_usize));
     let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
     let input_ref = element_ref();
+    let content_h = signal(0.0_f32);
     let height = signal(34.0_f32);
 
     let last_focus_seq = Rc::new(Cell::new(0_u64));
@@ -8578,13 +9154,16 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
     let live_change = ctx.live.clone();
     let live_remove_btn = ctx.live.clone();
     let live_remove_key = ctx.live.clone();
+    let live_submit = ctx.live.clone();
     let active_on_focus = ctx.active_input.clone();
     let active_on_blur = ctx.active_input.clone();
     let send_submit = ctx.send_submit.clone();
     let handle_escape = ctx.handle_escape.clone();
     let shell = ctx.shell;
+    let id = ctx.id;
     let focused_seg = ctx.focused_seg;
     let focused_selection = ctx.focused_selection;
+    let focused_visual = ctx.focused_visual;
     let mode_menu_open = ctx.mode_menu_open;
     let placeholder = format!("Write {tag}…");
 
@@ -8646,14 +9225,27 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
                 .submit_behavior(SubmitBehavior::Submit)
                 .value(move || content.get())
                 .on_change(move |t: &str| {
+                    if queue_nav.get_untracked().is_some() {
+                        queue_nav.set(None);
+                    }
                     content.set(t.to_owned());
                     mode_menu_open.set(false);
                     prune_removed_tags(&live_change);
                 })
-                .on_submit(move |_: &str| send_submit())
+                .on_submit(move |_: &str| {
+                    if queue_nav.get_untracked().is_some() {
+                        activate_queue_action(shell, id, &live_submit);
+                        return;
+                    }
+                    send_submit();
+                })
                 .on_focus(move || {
+                    if queue_nav.get_untracked().is_some() {
+                        queue_nav.set(None);
+                    }
                     focused_seg.set(Some(seg_id));
                     focused_selection.set(selection.get_untracked());
+                    focused_visual.set(None);
                     *active_on_focus.borrow_mut() = Some(ActiveInput {
                         seg_id,
                         text: content,
@@ -8664,6 +9256,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
                 .on_blur(move || {
                     if focused_seg.get_untracked() == Some(seg_id) {
                         focused_seg.set(None);
+                        focused_visual.set(None);
                     }
                     if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
                         *active_on_blur.borrow_mut() = None;
@@ -8672,11 +9265,19 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
                 .on_selection_change(move |s: &Selection| {
                     let range = (s.start as usize, s.end as usize);
                     selection.set(range);
+                    if queue_nav.get_untracked().is_some() {
+                        queue_nav.set(None);
+                    }
                     if focused_seg.get_untracked() == Some(seg_id) {
                         focused_selection.set(range);
                     }
                 })
                 .selected_range(move || force_sel.get())
+                .on_caret_move(move |c: &CaretEvent| {
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_visual.set(Some((c.bounds.origin.y.0, c.bounds.size.height.0, content_h.get_untracked(), 2.0)));
+                    }
+                })
                 .on_key_press(move |key: &str| match key {
                     "Escape" => handle_escape(),
                     "Backspace" if content.with_untracked(String::is_empty) => {
@@ -8685,6 +9286,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
                     _ => {}
                 })
                 .on_content_size_change(move |s: &Size<Points>| {
+                    content_h.set(s.height.0);
                     height.set((s.height.0 + 12.0).clamp(34.0, 140.0));
                 })
                 .auto_focus(auto_focus)
@@ -8712,6 +9314,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let composer_h = signal(88.0_f32);
     let focused_seg = signal(None::<u64>);
     let focused_selection = signal((0_usize, 0_usize));
+    let focused_visual = signal(None::<(f32, f32, f32, f32)>);
     let active_input: Rc<RefCell<Option<ActiveInput>>> = Rc::new(RefCell::new(None));
     let sel = signal(0_usize);
     let dismissed = signal(None::<usize>);
@@ -8723,11 +9326,15 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let mode_menu_open = signal(false);
     let segments = live.composer_segments;
     let attachments = live.attachments;
+    let queued = live.queued_prompts;
+    let queue_nav = live.queue_nav;
+    let supports_steering = live.supports_steering;
     let commands = live.commands;
     let status = live.status;
     let question = live.question;
     let submit_pulse = live.submit_pulse;
     let cwd_for_keys = live.cwd.clone();
+    let cwd_for_queue_keys = live.cwd.clone();
     let hub_ctx = use_context::<crate::hub::Hub>();
     let initial_focus_id = segments.with_untracked(|segs| segs.last().map(|s| s.id));
 
@@ -8793,7 +9400,8 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         (any_focused.get() && !m.items.is_empty() && dismissed.get() != Some(m.from)).then_some(m)
     });
     let question_keys_active = computed(move || {
-        if !question.with(Option::is_some) || open.get().is_some() || mode_menu_open.get() {
+        if !question.with(Option::is_some) || open.get().is_some() || mode_menu_open.get() || queue_nav.get().is_some()
+        {
             return false;
         }
         if !composer_strictly_empty(segments) {
@@ -8806,6 +9414,65 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             return false;
         }
         shell.directory() == cwd_for_keys && shell.shown(&cwd_for_keys) == Some(id)
+    });
+    let queue_keys_active = computed(move || {
+        if queue_nav.get().is_none() || queued.with(Vec::is_empty) || open.get().is_some() || mode_menu_open.get() {
+            return false;
+        }
+        if shell.panes_overlay.get() {
+            return false;
+        }
+        if hub_ctx.is_some_and(|h| h.palette_focused.get()) {
+            return false;
+        }
+        shell.directory() == cwd_for_queue_keys && shell.shown(&cwd_for_queue_keys) == Some(id)
+    });
+    let segment_edges = computed(move || {
+        let cid = focused_seg.get()?;
+        let selection = focused_selection.get();
+        let visual = focused_visual.get();
+        segments.with(|segs| {
+            let idx = segs.iter().position(|s| s.id == cid)?;
+            let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
+            let (at_top, at_bottom) = segs[idx].text_signal().with(|t| caret_at_segment_edges(t, selection, visual));
+            Some((idx, segs.len(), is_block, at_top, at_bottom))
+        })
+    });
+    let can_up_from_composer = computed(move || {
+        if !any_focused.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || question_keys_active.get()
+            || queue_nav.get().is_some()
+        {
+            return false;
+        }
+        let Some((idx, _, is_block, at_top, _)) = segment_edges.get() else {
+            return false;
+        };
+        if !at_top {
+            return false;
+        }
+        if idx > 0 {
+            return true;
+        }
+        let has_queue =
+            !queued.with(Vec::is_empty) && !queue_actions_for(status.get(), supports_steering.get()).is_empty();
+        has_queue || is_block
+    });
+    let can_down_from_composer = computed(move || {
+        if !any_focused.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || question_keys_active.get()
+            || queue_nav.get().is_some()
+        {
+            return false;
+        }
+        let Some((idx, len, is_block, _, at_bottom)) = segment_edges.get() else {
+            return false;
+        };
+        at_bottom && (idx + 1 < len || is_block)
     });
 
     let accept_slash: Rc<dyn Fn(&SlashSuggestion)> = Rc::new({
@@ -8845,7 +9512,10 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let handle_escape: Rc<dyn Fn()> = Rc::new({
         let esc_live = live.clone();
         move || {
-            if mode_menu_open.get_untracked() {
+            if esc_live.queue_nav.get_untracked().is_some() {
+                esc_live.queue_nav.set(None);
+                esc_live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+            } else if mode_menu_open.get_untracked() {
                 mode_menu_open.set(false);
             } else if let Some(m) = open.get_untracked() {
                 dismissed.set(Some(m.from));
@@ -8875,12 +9545,20 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let mode_pick_live = live.clone();
     let tab_live = live.clone();
     let shift_tab_live = live.clone();
+    let nav_up_live = live.clone();
+    let nav_down_live = live.clone();
+    let qn_left_live = live.clone();
+    let qn_right_live = live.clone();
+    let qn_down_live = live.clone();
+    let qn_esc_live = live.clone();
+    let qn_enter_live = live.clone();
     let seg_ctx = ComposerCtx {
         shell,
         id,
         live: live.clone(),
         focused_seg,
         focused_selection,
+        focused_visual,
         active_input: active_input.clone(),
         open,
         sel,
@@ -8923,7 +9601,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
 
     // Tab / Shift+Tab cycle keyboard focus between composer segments when semantic blocks exist.
     effect(move || {
-        if !any_focused.get() || !has_blocks.get() || open.get().is_some() || mode_menu_open.get() {
+        if !any_focused.get() || !has_blocks.get() || open.get().is_some() || mode_menu_open.get() || queue_nav.get().is_some() {
             return;
         }
         let live_next = tab_live.clone();
@@ -8954,6 +9632,66 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                 request_segment_focus(&live_prev, target_id, None);
             }
         });
+    });
+
+    // Up / Down arrows move across semantic blocks and up from the chat composer into the queued prompt bar.
+    effect(move || {
+        if !can_up_from_composer.get() {
+            return;
+        }
+        let live_up = nav_up_live.clone();
+        on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if let Some(cid) = focused_seg.get_untracked() {
+                navigate_composer_up(&live_up, cid);
+            }
+        });
+    });
+    effect(move || {
+        if !can_down_from_composer.get() {
+            return;
+        }
+        let live_down = nav_down_live.clone();
+        on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if let Some(cid) = focused_seg.get_untracked() {
+                navigate_composer_down(&live_down, cid);
+            }
+        });
+    });
+
+    // Keyboard navigation while focused in the queued prompt bar (Left/Right select Steer/Force/Cancel, Enter runs, Down/Esc returns to chat).
+    effect(move || {
+        if !queue_keys_active.get() {
+            return;
+        }
+        let live_left = qn_left_live.clone();
+        on_key_with("left", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            move_queue_action(&live_left, -1);
+        });
+        let live_right = qn_right_live.clone();
+        on_key_with("right", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            move_queue_action(&live_right, 1);
+        });
+        on_key_with("up", KeyOptions { when: When::Always, ..Default::default() }, move |_| {});
+        let live_down = qn_down_live.clone();
+        on_key_with("down", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            live_down.queue_nav.set(None);
+            if !any_focused.get_untracked() {
+                if let Some(first_id) = segments.with_untracked(|segs| segs.first().map(|s| s.id)) {
+                    request_segment_focus(&live_down, first_id, Some(0));
+                }
+            }
+        });
+        let live_esc = qn_esc_live.clone();
+        on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            live_esc.queue_nav.set(None);
+            live_esc.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+        });
+        if !any_focused.get() {
+            let live_enter = qn_enter_live.clone();
+            on_key_with("enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                activate_queue_action(shell, id, &live_enter);
+            });
+        }
     });
 
     // Slash-command autocomplete navigation (Up, Down, Tab, Escape) while the popup is open.
@@ -9399,7 +10137,7 @@ fn block_caret(
     value: Signal<String>,
     caret: Memo<usize>,
     caret_at: Signal<(f32, f32, f32)>,
-    focused: Signal<bool>,
+    focused: Memo<bool>,
     collapsed: Signal<bool>,
 ) -> impl IntoElement {
     let under = move || {
@@ -11607,6 +12345,7 @@ Which loader style do you want on the card?
                 }],
             }),
             pending_elicitation: None,
+            supports_steering: false,
             queued_prompts: vec![DaemonQueuedPrompt {
                 id: 501,
                 text: "follow up".into(),
@@ -11995,6 +12734,10 @@ Which loader style do you want on the card?
                     composer_segments,
                     attachments,
                     queued_prompts: owner.run(|| signal(Vec::new())),
+                    queue_nav: owner.run(|| signal(None)),
+                    supports_steering: owner.run(|| signal(false)),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: owner.run(|| signal((0, false))),
                     pending_focus,
                     next_image_num: Rc::new(Cell::new(1)),
@@ -12429,6 +13172,10 @@ Which loader style do you want on the card?
                 composer_segments,
                 attachments,
                 queued_prompts: owner.run(|| signal(Vec::new())),
+                queue_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse: owner.run(|| signal((0, false))),
                 pending_focus,
                 next_image_num: Rc::new(Cell::new(1)),
@@ -12673,6 +13420,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     composer_segments: owner.run(|| signal(Vec::new())),
                     attachments: owner.run(|| signal(Vec::new())),
                     queued_prompts: owner.run(|| signal(Vec::new())),
+                    queue_nav: owner.run(|| signal(None)),
+                    supports_steering: owner.run(|| signal(false)),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: owner.run(|| signal((0, false))),
                     pending_focus: owner.run(|| signal(None)),
                     next_image_num: Rc::new(Cell::new(1)),
@@ -12785,6 +13536,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     composer_segments: owner.run(|| signal(Vec::new())),
                     attachments: owner.run(|| signal(Vec::new())),
                     queued_prompts: owner.run(|| signal(Vec::new())),
+                    queue_nav: owner.run(|| signal(None)),
+                    supports_steering: owner.run(|| signal(false)),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: owner.run(|| signal((0, false))),
                     pending_focus: owner.run(|| signal(None)),
                     next_image_num: Rc::new(Cell::new(1)),
@@ -12907,4 +13662,186 @@ Active phase 2/2 \"Verify & Push\" (0/2).
         }))
         .expect("elicitation deduplication test passes");
     }
+
+    #[test]
+    fn caret_edge_detection_handles_newlines_selection_and_soft_wrap() {
+        assert_eq!(caret_at_segment_edges("", (0, 0), None), (true, true));
+        assert_eq!(caret_at_segment_edges("hello", (2, 2), None), (true, true));
+        assert_eq!(caret_at_segment_edges("hello", (1, 4), None), (false, false));
+        assert_eq!(caret_at_segment_edges("line1\nline2\nline3", (3, 3), None), (true, false));
+        assert_eq!(caret_at_segment_edges("line1\nline2\nline3", (8, 8), None), (false, false));
+        assert_eq!(caret_at_segment_edges("line1\nline2\nline3", (14, 14), None), (false, true));
+        // Soft-wrapped 2-line single paragraph (content_h = 36, line_h = 18, top_pad = 8):
+        // visual line 0 (y = 8) is top-only; visual line 1 (y = 26) is bottom-only.
+        assert_eq!(caret_at_segment_edges("wrapped text", (2, 2), Some((8.0, 18.0, 36.0, 8.0))), (true, false));
+        assert_eq!(caret_at_segment_edges("wrapped text", (10, 10), Some((26.0, 18.0, 36.0, 8.0))), (false, true));
+    }
+
+    #[test]
+    fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let owner = Owner::detached();
+                let shell = owner.run(|| Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                let live = owner.run(|| {
+                    let text0 = ComposerSegment::new_text(owner, "intro".into());
+                    let block = ComposerSegment::new_block(owner, SharedString::from("role"), "reviewer".into());
+                    let text1 = ComposerSegment::new_text(owner, String::new());
+                    LiveAgent {
+                        owner,
+                        agent_name: signal("omp".into()),
+                        harness: "omp".into(),
+                        cwd: "/tmp".into(),
+                        client: None,
+                        entries: signal(Vec::new()),
+                        tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                        permission: signal(None),
+                        question: signal(None),
+                        pending_ask_input: Rc::new(RefCell::new(None)),
+                        turn_had_ask_tool: Rc::new(Cell::new(false)),
+                        turn_had_elicitation: Rc::new(Cell::new(false)),
+                        answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                        pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                        turn_pr_refreshed: Rc::new(Cell::new(false)),
+                        last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                        error: signal(None),
+                        composer_segments: signal(vec![text0, block, text1]),
+                        attachments: signal(Vec::new()),
+                        queued_prompts: signal(Vec::new()),
+                        queue_nav: signal(None),
+                        supports_steering: signal(true),
+                        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                        submit_pulse: signal((0, false)),
+                        pending_focus: signal(None),
+                        next_image_num: Rc::new(Cell::new(1)),
+                        status: signal(AgentStatus::Running),
+                        model: signal(None),
+                        modes: signal(None),
+                        usage: signal(None),
+                        applied_default_mode: Rc::new(Cell::new(false)),
+                        commands: signal(Vec::new()),
+                        follow_tail: Rc::new(Cell::new(true)),
+                        started_at_ms: 0.0,
+                        wave_played: Rc::new(Cell::new(true)),
+                    }
+                });
+
+                let (id0, id1, id2) = live
+                    .composer_segments
+                    .with_untracked(|s| (s[0].id, s[1].id, s[2].id));
+
+                // 1. Down from intro text moves INTO semantic block (caret at start).
+                assert!(navigate_composer_down(&live, id0));
+                assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, Some(0))) if tid == id1));
+
+                // 2. Down from semantic block leaves block into trailing text (caret at start).
+                assert!(navigate_composer_down(&live, id1));
+                assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, Some(0))) if tid == id2));
+
+                // 3. Up from trailing text moves back INTO semantic block (caret at end).
+                assert!(navigate_composer_up(&live, id2));
+                assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, None)) if tid == id1));
+
+                // 4. Up from semantic block leaves block into intro text (caret at end).
+                assert!(navigate_composer_up(&live, id1));
+                assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, None)) if tid == id0));
+
+                // 5. Up from segment 0 with no queued prompts does nothing.
+                assert!(!navigate_composer_up(&live, id0));
+                assert_eq!(live.queue_nav.get_untracked(), None);
+
+                // 6. Enqueue two prompts; Up from segment 0 enters queue nav at Steer (index 0).
+                enqueue_prompt(&live, "first queued".into(), Vec::new());
+                enqueue_prompt(&live, "second queued".into(), Vec::new());
+                assert!(navigate_composer_up(&live, id0));
+                assert_eq!(live.queue_nav.get_untracked(), Some(0));
+                assert_eq!(
+                    selected_queue_action(live.queue_nav.get_untracked(), AgentStatus::Running, true),
+                    Some(QueueAction::Steer)
+                );
+
+                // 7. Right cycles Steer -> Force -> Cancel -> Steer; Left reverses.
+                move_queue_action(&live, 1);
+                assert_eq!(
+                    selected_queue_action(live.queue_nav.get_untracked(), AgentStatus::Running, true),
+                    Some(QueueAction::Force)
+                );
+                move_queue_action(&live, 1);
+                assert_eq!(
+                    selected_queue_action(live.queue_nav.get_untracked(), AgentStatus::Running, true),
+                    Some(QueueAction::Cancel)
+                );
+                move_queue_action(&live, -1);
+                assert_eq!(
+                    selected_queue_action(live.queue_nav.get_untracked(), AgentStatus::Running, true),
+                    Some(QueueAction::Force)
+                );
+
+                // 8. Without steering (e.g. agy), actions are [Force, Cancel].
+                assert_eq!(queue_actions_for(AgentStatus::Running, false), &[QueueAction::Force, QueueAction::Cancel]);
+                assert_eq!(queue_actions_for(AgentStatus::Idle, true), &[QueueAction::Send, QueueAction::Cancel]);
+
+                // 9. Activating Cancel removes the front queued item and keeps queue_nav on the remaining item;
+                //    cancelling the last item clears queue_nav back to None.
+                move_queue_action(&live, 1); // back to Cancel
+                activate_queue_action(shell, 1, &live);
+                assert_eq!(live.queued_prompts.with_untracked(Vec::len), 1);
+                assert_eq!(live.queue_nav.get_untracked(), Some(0));
+                move_queue_action(&live, -1); // wraps to Cancel
+                activate_queue_action(shell, 1, &live);
+                assert!(live.queued_prompts.with_untracked(Vec::is_empty));
+                assert_eq!(live.queue_nav.get_untracked(), None);
+
+                // 10. Semantic block at index 0 with no queue inserts a leading text segment on Up.
+                live.composer_segments.update(|s| {
+                    s.remove(0);
+                });
+                assert!(navigate_composer_up(&live, id1));
+                assert_eq!(live.composer_segments.with_untracked(Vec::len), 3);
+                assert!(matches!(
+                    live.composer_segments.with_untracked(|s| s[0].kind.clone()),
+                    ComposerSegmentKind::Text { .. }
+                ));
+
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("keyboard navigation test passes");
+    }
+
 }

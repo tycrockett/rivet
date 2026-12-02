@@ -39,7 +39,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::{
     acp::{
         AcpClient, AcpEvent, ContextUsage, ElicitationRequest, McpServerConfig, PermissionRequest,
-        PromptBlock, SessionModes, SlashCommand, ToolCallData, ToolCallPatch,
+        PromptBlock, QueueForceMode, SessionModes, SlashCommand, ToolCallData, ToolCallPatch,
     },
     ptyd::{encode, read_frame, unix_ms},
     settings::data_dir,
@@ -47,7 +47,7 @@ use crate::{
 
 /// Bumped when the wire changes: a client that finds another version replaces
 /// the daemon, which ends its sessions.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Idle shutdown: no live session and no client for this long.
 /// `RIVET_ACPD_IDLE_MS` shortens it, for tests.
@@ -339,6 +339,8 @@ pub struct AttachedSession {
     pub exit_stderr: String,
     pub pending_permission: Option<PermissionRequest>,
     pub pending_elicitation: Option<ElicitationRequest>,
+    #[serde(default)]
+    pub supports_steering: bool,
     pub queued_prompts: Vec<DaemonQueuedPrompt>,
     pub replay: Vec<ReplayItem>,
 }
@@ -364,6 +366,9 @@ struct DaemonSession {
     pending_permission: Option<PermissionRequest>,
     pending_elicitation: Option<ElicitationRequest>,
     queued_prompts: Vec<DaemonQueuedPrompt>,
+    force_dispatch_on_cancel: bool,
+    steering_in_flight: VecDeque<DaemonQueuedPrompt>,
+    pending_steer_fallback: Option<DaemonQueuedPrompt>,
     replay: ReplayLog,
     client: Arc<AcpClient>,
     subscribers: HashSet<u64>,
@@ -408,6 +413,7 @@ impl DaemonSession {
             exit_stderr: self.exit_stderr.clone(),
             pending_permission: self.pending_permission.clone(),
             pending_elicitation: self.pending_elicitation.clone(),
+            supports_steering: self.client.supports_steering(),
             queued_prompts: self.queued_prompts.clone(),
             replay: self.replay.snapshot(),
         }
@@ -622,6 +628,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             match AcpClient::spawn(&cwd, &program, &args, enriched_mcp, resume_session.clone()) {
                 Ok((acp_client, rx)) => {
                     let resolved_harness = acp_client.resolved_harness().to_owned();
+                    let supports_steering = acp_client.supports_steering();
                     let session = DaemonSession {
                         daemon_id: daemon_id.clone(),
                         cwd: cwd.clone(),
@@ -643,6 +650,9 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         pending_permission: None,
                         pending_elicitation: None,
                         queued_prompts: Vec::new(),
+                        force_dispatch_on_cancel: false,
+                        steering_in_flight: VecDeque::new(),
+                        pending_steer_fallback: None,
                         replay: ReplayLog::new(REPLAY_MAX_BYTES),
                         client: acp_client,
                         subscribers: HashSet::from([client]),
@@ -658,6 +668,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         Ok(json!({
                             "daemon_id": daemon_id,
                             "resolved_harness": resolved_harness,
+                            "supports_steering": supports_steering,
                         })),
                     );
                     drop(st);
@@ -806,6 +817,127 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let queued_id = msg.get("queued_id").and_then(Value::as_u64).unwrap_or(0);
             if let Some(s) = lock(shared).sessions.get_mut(daemon_id) {
                 s.queued_prompts.retain(|q| q.id != queued_id);
+                if s.queued_prompts.is_empty() {
+                    s.force_dispatch_on_cancel = false;
+                }
+            }
+        }
+        "session_caps" => {
+            let daemon_id = text("daemon_id").unwrap_or_default();
+            let res = match lock(shared).sessions.get(daemon_id) {
+                Some(s) => Ok(json!({ "supports_steering": s.client.supports_steering() })),
+                None => Err("Agent session is closed".into()),
+            };
+            lock(shared).reply(client, id, res);
+        }
+        "force_queued" => {
+            enum ForcePlan {
+                SendNow,
+                Steer { acp_client: Arc<AcpClient>, item: DaemonQueuedPrompt },
+                CancelAndDispatch {
+                    acp_client: Arc<AcpClient>,
+                    pending_permission: Option<PermissionRequest>,
+                    pending_elicitation: Option<ElicitationRequest>,
+                },
+            }
+            let daemon_id = text("daemon_id").unwrap_or_default().to_owned();
+            let queued_id = msg.get("queued_id").and_then(Value::as_u64).unwrap_or(0);
+            let mode = text("mode").unwrap_or("auto");
+            let plan = {
+                let mut st = lock(shared);
+                match st.sessions.get_mut(&daemon_id) {
+                    None => Err("Agent session is closed".to_owned()),
+                    Some(s) => match s.status {
+                        DaemonStatus::Exited => Err("Agent session has exited".into()),
+                        DaemonStatus::Starting => Err("Agent session is still starting".into()),
+                        status => {
+                            let pos = if queued_id == 0 {
+                                (!s.queued_prompts.is_empty()).then_some(0)
+                            } else {
+                                s.queued_prompts.iter().position(|q| q.id == queued_id)
+                            };
+                            let Some(pos) = pos else {
+                                st.reply(client, id, Err("Queued prompt not found".into()));
+                                return;
+                            };
+                            if pos != 0 {
+                                let moved = s.queued_prompts.remove(pos);
+                                s.queued_prompts.insert(0, moved);
+                            }
+                            let want_steer = match mode {
+                                "steer" => true,
+                                "interrupt" => false,
+                                _ => s.client.supports_steering(),
+                            };
+                            match status {
+                                DaemonStatus::Idle => Ok(ForcePlan::SendNow),
+                                DaemonStatus::Running if want_steer && s.client.supports_steering() => {
+                                    let item = s.queued_prompts.remove(0);
+                                    s.steering_in_flight.push_back(item.clone());
+                                    s.last_error = None;
+                                    s.replay.push_user_prompt(item.text.clone(), item.attachments.clone());
+                                    let acp_client = s.client.clone();
+                                    st.broadcast_event(
+                                        &daemon_id,
+                                        &AcpEvent::QueuedPromptDispatched {
+                                            queued_id: item.id,
+                                            text: item.text.clone(),
+                                            attachments: item.attachments.clone(),
+                                        },
+                                    );
+                                    Ok(ForcePlan::Steer { acp_client, item })
+                                }
+                                DaemonStatus::Running if mode == "steer" => {
+                                    Err("Agent does not support mid-turn steering".into())
+                                }
+                                DaemonStatus::Running | DaemonStatus::Permission => {
+                                    s.force_dispatch_on_cancel = true;
+                                    let pending_permission = s.pending_permission.take();
+                                    let pending_elicitation = s.pending_elicitation.take();
+                                    if s.status == DaemonStatus::Permission {
+                                        s.status = DaemonStatus::Running;
+                                    }
+                                    Ok(ForcePlan::CancelAndDispatch {
+                                        acp_client: s.client.clone(),
+                                        pending_permission,
+                                        pending_elicitation,
+                                    })
+                                }
+                                DaemonStatus::Starting | DaemonStatus::Exited => unreachable!(),
+                            }
+                        }
+                    },
+                }
+            };
+            match plan {
+                Err(e) => lock(shared).reply(client, id, Err(e)),
+                Ok(ForcePlan::SendNow) => {
+                    lock(shared).reply(client, id, Ok(json!({ "mode": "send" })));
+                    dispatch_next_queued(shared, &daemon_id);
+                }
+                Ok(ForcePlan::Steer { acp_client, item }) => match acp_client.steer_prompt_blocks(&item.blocks) {
+                    Ok(()) => lock(shared).reply(client, id, Ok(json!({ "mode": "steer" }))),
+                    Err(e) => {
+                        let mut st = lock(shared);
+                        if let Some(s) = st.sessions.get_mut(&daemon_id) {
+                            if let Some(idx) = s.steering_in_flight.iter().position(|q| q.id == item.id) {
+                                s.steering_in_flight.remove(idx);
+                            }
+                            s.last_error = Some(e.clone());
+                        }
+                        st.reply(client, id, Err(e));
+                    }
+                },
+                Ok(ForcePlan::CancelAndDispatch { acp_client, pending_permission, pending_elicitation }) => {
+                    lock(shared).reply(client, id, Ok(json!({ "mode": "cancel_and_dispatch" })));
+                    if let Some(req) = pending_permission {
+                        acp_client.respond_permission(req.request_id, None);
+                    }
+                    if let Some(req) = pending_elicitation {
+                        acp_client.respond_elicitation(req.request_id, "cancel", None);
+                    }
+                    acp_client.cancel();
+                }
             }
         }
         "cancel" => {
@@ -813,6 +945,8 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let acp_client = {
                 let mut st = lock(shared);
                 st.sessions.get_mut(daemon_id).map(|s| {
+                    s.force_dispatch_on_cancel = false;
+                    s.pending_steer_fallback = None;
                     s.pending_permission = None;
                     s.pending_elicitation = None;
                     if s.status == DaemonStatus::Permission {
@@ -878,29 +1012,37 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
     }
 }
 
+enum PumpAction {
+    None,
+    DispatchNextQueued,
+    DispatchSteerFallback(DaemonQueuedPrompt),
+}
+
 fn spawn_event_pump(shared: Shared, daemon_id: String, mut rx: UnboundedReceiver<AcpEvent>) {
     let _ = thread::Builder::new().name("acpd-pump".into()).spawn(move || {
         while let Some(event) = rx.blocking_recv() {
-            let should_dispatch = {
+            let action = {
                 let mut st = lock(&shared);
                 let Some(s) = st.sessions.get_mut(&daemon_id) else {
                     break;
                 };
-                let dispatch = apply_daemon_event(s, &event);
+                let action = apply_daemon_event(s, &event);
                 st.broadcast_event(&daemon_id, &event);
-                dispatch
+                action
             };
-            if should_dispatch {
-                dispatch_next_queued(&shared, &daemon_id);
+            match action {
+                PumpAction::None => {}
+                PumpAction::DispatchNextQueued => dispatch_next_queued(&shared, &daemon_id),
+                PumpAction::DispatchSteerFallback(item) => dispatch_steer_fallback(&shared, &daemon_id, item),
             }
         }
     });
 }
 
 /// Applies `event` to the daemon's session state and replay log.
-/// Returns `true` when the session just became `Idle` and has queued prompts
-/// eligible to auto-dispatch.
-fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> bool {
+/// Returns the follow-up dispatch action when a session becomes eligible to send
+/// the next queued prompt or fall back from a turn-end steer race.
+fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
     match event {
         AcpEvent::Ready { session_id, agent_name, model, modes } => {
             s.acp_session_id = Some(session_id.clone());
@@ -917,70 +1059,72 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> bool {
             s.pending_elicitation = None;
             if s.status != DaemonStatus::Exited {
                 s.status = DaemonStatus::Idle;
-                return !s.queued_prompts.is_empty();
+                if !s.queued_prompts.is_empty() {
+                    return PumpAction::DispatchNextQueued;
+                }
             }
-            false
+            PumpAction::None
         }
         AcpEvent::Title(title) => {
             s.title = Some(title.clone());
-            false
+            PumpAction::None
         }
         AcpEvent::Model(m) => {
             s.model = Some(m.clone());
-            false
+            PumpAction::None
         }
         AcpEvent::Modes(m) => {
             s.modes = Some(m.clone());
-            false
+            PumpAction::None
         }
         AcpEvent::CurrentMode(mode_id) => {
             if let Some(m) = s.modes.as_mut() {
                 m.current_id = mode_id.clone();
             }
-            false
+            PumpAction::None
         }
         AcpEvent::AvailableCommands(cmds) => {
             s.commands = cmds.clone();
-            false
+            PumpAction::None
         }
         AcpEvent::Usage(next) => {
             let prev_size = s.usage.and_then(|u| u.size);
             s.usage = Some(ContextUsage { used: next.used, size: next.size.or(prev_size) });
-            false
+            PumpAction::None
         }
         AcpEvent::UserChunk(chunk) => {
             s.replay.push_user_chunk(chunk);
-            false
+            PumpAction::None
         }
         AcpEvent::TextChunk(chunk) => {
             s.replay.push_assistant(chunk);
-            false
+            PumpAction::None
         }
         AcpEvent::ThoughtChunk(chunk) => {
             s.replay.push_thought(chunk);
-            false
+            PumpAction::None
         }
         AcpEvent::ToolCall(tc) => {
             s.replay.push_tool_call(tc.clone());
-            false
+            PumpAction::None
         }
         AcpEvent::ToolCallUpdate(patch) => {
             s.replay.apply_tool_patch(patch);
-            false
+            PumpAction::None
         }
         AcpEvent::PermissionRequest(req) => {
             s.pending_permission = Some(req.clone());
             if s.status != DaemonStatus::Exited {
                 s.status = DaemonStatus::Permission;
             }
-            false
+            PumpAction::None
         }
         AcpEvent::ElicitationRequest(req) => {
             s.pending_elicitation = Some(req.clone());
             if s.status != DaemonStatus::Exited {
                 s.status = DaemonStatus::Permission;
             }
-            false
+            PumpAction::None
         }
         AcpEvent::TurnDone { stop_reason, error } => {
             s.replay.push_turn_done(stop_reason.clone(), error.clone());
@@ -993,13 +1137,44 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> bool {
             let had_error = error.is_some();
             if s.status != DaemonStatus::Exited {
                 s.status = DaemonStatus::Idle;
-                return !had_error && !cancelled && !s.queued_prompts.is_empty();
+                if let Some(fallback) = s.pending_steer_fallback.take() {
+                    return PumpAction::DispatchSteerFallback(fallback);
+                }
+                if !s.steering_in_flight.is_empty() {
+                    return PumpAction::None;
+                }
+                let force = std::mem::take(&mut s.force_dispatch_on_cancel);
+                if (force || (!had_error && !cancelled)) && !s.queued_prompts.is_empty() {
+                    return PumpAction::DispatchNextQueued;
+                }
             }
-            false
+            PumpAction::None
+        }
+        AcpEvent::SteerCompleted { prompt_required, error } => {
+            let item = s.steering_in_flight.pop_front();
+            if let Some(err) = error {
+                s.last_error = Some(err.clone());
+                return PumpAction::None;
+            }
+            if *prompt_required {
+                if let Some(item) = item {
+                    if s.status == DaemonStatus::Idle {
+                        return PumpAction::DispatchSteerFallback(item);
+                    }
+                    if s.status != DaemonStatus::Exited {
+                        s.pending_steer_fallback = Some(item);
+                    }
+                }
+                return PumpAction::None;
+            }
+            if s.status == DaemonStatus::Idle && s.steering_in_flight.is_empty() && !s.queued_prompts.is_empty() {
+                return PumpAction::DispatchNextQueued;
+            }
+            PumpAction::None
         }
         AcpEvent::Error(msg) => {
             s.last_error = Some(msg.clone());
-            false
+            PumpAction::None
         }
         AcpEvent::Exited { code, stderr } => {
             s.status = DaemonStatus::Exited;
@@ -1008,9 +1183,37 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> bool {
             s.pending_permission = None;
             s.pending_elicitation = None;
             s.queued_prompts.clear();
-            false
+            s.force_dispatch_on_cancel = false;
+            s.steering_in_flight.clear();
+            s.pending_steer_fallback = None;
+            PumpAction::None
         }
-        AcpEvent::QueuedPromptDispatched { .. } => false,
+        AcpEvent::QueuedPromptDispatched { .. } => PumpAction::None,
+    }
+}
+
+fn dispatch_steer_fallback(shared: &Shared, daemon_id: &str, item: DaemonQueuedPrompt) {
+    let acp_client = {
+        let mut st = lock(shared);
+        let Some(s) = st.sessions.get_mut(daemon_id) else { return };
+        if s.status != DaemonStatus::Idle {
+            return;
+        }
+        s.status = DaemonStatus::Running;
+        s.last_error = None;
+        s.pending_permission = None;
+        s.pending_elicitation = None;
+        s.client.clone()
+    };
+    if let Err(e) = acp_client.send_prompt_blocks(&item.blocks) {
+        let mut st = lock(shared);
+        if let Some(s) = st.sessions.get_mut(daemon_id) {
+            if s.status == DaemonStatus::Running {
+                s.status = DaemonStatus::Idle;
+            }
+            s.last_error = Some(e.clone());
+        }
+        st.broadcast_event(daemon_id, &AcpEvent::TurnDone { stop_reason: None, error: Some(e) });
     }
 }
 
@@ -1259,6 +1462,7 @@ pub struct DaemonHandle {
     conn: Arc<Conn>,
     daemon_id: String,
     resolved_harness: String,
+    supports_steering: AtomicBool,
     killed: AtomicBool,
 }
 
@@ -1299,7 +1503,17 @@ impl DaemonHandle {
         )?;
         let daemon_id = reply["daemon_id"].as_str().ok_or("acpd spawn returned no daemon_id")?.to_owned();
         let resolved_harness = reply["resolved_harness"].as_str().unwrap_or_default().to_owned();
-        Ok((Self { conn, daemon_id, resolved_harness, killed: AtomicBool::new(false) }, rx))
+        let supports_steering = reply["supports_steering"].as_bool().unwrap_or(false);
+        Ok((
+            Self {
+                conn,
+                daemon_id,
+                resolved_harness,
+                supports_steering: AtomicBool::new(supports_steering),
+                killed: AtomicBool::new(false),
+            },
+            rx,
+        ))
     }
 
     pub fn attach(daemon_id: &str) -> Result<(Self, AttachedSession, UnboundedReceiver<AcpEvent>), String> {
@@ -1319,6 +1533,7 @@ impl DaemonHandle {
             conn,
             daemon_id: snapshot.daemon_id.clone(),
             resolved_harness: snapshot.resolved_harness.clone(),
+            supports_steering: AtomicBool::new(snapshot.supports_steering),
             killed: AtomicBool::new(false),
         };
         Ok((handle, snapshot, rx))
@@ -1330,6 +1545,25 @@ impl DaemonHandle {
 
     pub fn resolved_harness(&self) -> &str {
         &self.resolved_harness
+    }
+
+    pub fn supports_steering(&self) -> bool {
+        self.supports_steering.load(Ordering::Relaxed)
+    }
+
+    pub fn refresh_supports_steering(&self) -> bool {
+        if let Ok(reply) = self.conn.request(
+            json!({
+                "type": "session_caps",
+                "daemon_id": self.daemon_id,
+            }),
+            None,
+        ) {
+            let v = reply["supports_steering"].as_bool().unwrap_or(false);
+            self.supports_steering.store(v, Ordering::Relaxed);
+            return v;
+        }
+        self.supports_steering.load(Ordering::Relaxed)
     }
 
     pub fn send_prompt(
@@ -1371,6 +1605,24 @@ impl DaemonHandle {
             "daemon_id": self.daemon_id,
             "queued_id": queued_id,
         }));
+    }
+
+    pub fn force_queued(&self, queued_id: u64, mode: QueueForceMode) -> Result<(), String> {
+        let mode_str = match mode {
+            QueueForceMode::Steer => "steer",
+            QueueForceMode::Interrupt => "interrupt",
+        };
+        self.conn
+            .request(
+                json!({
+                    "type": "force_queued",
+                    "daemon_id": self.daemon_id,
+                    "queued_id": queued_id,
+                    "mode": mode_str,
+                }),
+                None,
+            )
+            .map(|_| ())
     }
 
     pub fn cancel(&self) {
@@ -1852,4 +2104,264 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn force_queued_uses_native_steering_when_supported_and_falls_back_on_prompt_required() {
+        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let conn = connect_in_memory(&shared);
+
+        // Mock omp-like ACP server advertising `_meta.steering.supported: true`.
+        // Turn 1 holds open until `_session/steering` arrives, injects it mid-turn, then completes.
+        // Turn 2 finishes before `_session/steering` responds with `promptRequired`, verifying fallback.
+        let mock_script = r#"
+            turn1_id=""
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"omp"},"_meta":{"steering":{"supported":true}}}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_omp_steer"}}'
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"turn 1"'*)
+                        turn1_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"working on turn 1"}}}}'
+                        ;;
+                    *'"method":"_session/steering"'*'"text":"pivot now"'*)
+                        req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"injected","queue":"steering"}}\n' "$req_id"
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pivoted mid-turn"}}}}'
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$turn1_id"
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"turn 2"'*)
+                        turn2_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"turn 2"}}}}'
+                        ;;
+                    *'"method":"_session/steering"'*'"text":"race steer"'*)
+                        req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        # Turn 2 finishes right before steering lands -> promptRequired!
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$turn2_id"
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"promptRequired","queue":"steering"}}\n' "$req_id"
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"race steer"'*)
+                        req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fallback prompt ran"}}}}'
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+                        ;;
+                esac
+            done
+        "#;
+
+        let (handle, mut rx) = DaemonHandle::spawn_on(
+            conn.clone(),
+            "/tmp",
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "omp acp",
+            None,
+            None,
+        )
+        .expect("spawn omp-like session");
+        assert!(matches!(next_ev(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_omp_steer"));
+        assert!(handle.refresh_supports_steering());
+
+        // 1. Mid-turn steer: injects without cancelling turn 1.
+        handle
+            .send_prompt("turn 1", None, &[PromptBlock::Text("turn 1".into())])
+            .expect("send turn 1");
+        assert_eq!(next_ev(&mut rx), AcpEvent::ThoughtChunk("working on turn 1".into()));
+        handle
+            .enqueue_prompt(&DaemonQueuedPrompt {
+                id: 101,
+                text: "pivot now".into(),
+                attachments: None,
+                blocks: vec![PromptBlock::Text("pivot now".into())],
+                queued_at_ms: 1.0,
+            })
+            .expect("enqueue pivot");
+        handle.force_queued(101, QueueForceMode::Steer).expect("force steer");
+
+        assert!(matches!(
+            next_ev(&mut rx),
+            AcpEvent::QueuedPromptDispatched { queued_id: 101, ref text, .. } if text == "pivot now"
+        ));
+        assert_eq!(next_ev(&mut rx), AcpEvent::SteerCompleted { prompt_required: false, error: None });
+        assert_eq!(next_ev(&mut rx), AcpEvent::TextChunk("pivoted mid-turn".into()));
+        assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
+
+        // 2. Turn-end race (`promptRequired`): daemon automatically dispatches as a normal prompt.
+        handle
+            .send_prompt("turn 2", None, &[PromptBlock::Text("turn 2".into())])
+            .expect("send turn 2");
+        assert_eq!(next_ev(&mut rx), AcpEvent::ThoughtChunk("turn 2".into()));
+        handle
+            .enqueue_prompt(&DaemonQueuedPrompt {
+                id: 102,
+                text: "race steer".into(),
+                attachments: None,
+                blocks: vec![PromptBlock::Text("race steer".into())],
+                queued_at_ms: 2.0,
+            })
+            .expect("enqueue race steer");
+        handle.force_queued(102, QueueForceMode::Steer).expect("force race steer");
+
+        assert!(matches!(
+            next_ev(&mut rx),
+            AcpEvent::QueuedPromptDispatched { queued_id: 102, ref text, .. } if text == "race steer"
+        ));
+        assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
+        assert_eq!(next_ev(&mut rx), AcpEvent::SteerCompleted { prompt_required: true, error: None });
+        assert_eq!(next_ev(&mut rx), AcpEvent::TextChunk("fallback prompt ran".into()));
+        assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
+
+        handle.kill();
+    }
+
+    #[test]
+    fn force_queued_cancels_and_dispatches_when_steering_unsupported() {
+        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let conn = connect_in_memory(&shared);
+
+        // Mock agy-like ACP server without `_meta.steering`.
+        let mock_script = r#"
+            active_id=""
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server"}}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_agy"}}'
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"slow work"'*)
+                        active_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"running slow"}}}}'
+                        ;;
+                    *'"method":"session/cancel"'*)
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$active_id"
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"urgent fix"'*)
+                        req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixed immediately"}}}}'
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+                        ;;
+                esac
+            done
+        "#;
+
+        let (handle, mut rx) = DaemonHandle::spawn_on(
+            conn.clone(),
+            "/tmp",
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "agy acp",
+            None,
+            None,
+        )
+        .expect("spawn agy-like session");
+        assert!(matches!(next_ev(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_agy"));
+        assert!(!handle.refresh_supports_steering());
+
+        handle
+            .send_prompt("slow work", None, &[PromptBlock::Text("slow work".into())])
+            .expect("send slow work");
+        assert_eq!(next_ev(&mut rx), AcpEvent::ThoughtChunk("running slow".into()));
+
+        handle
+            .enqueue_prompt(&DaemonQueuedPrompt {
+                id: 201,
+                text: "urgent fix".into(),
+                attachments: None,
+                blocks: vec![PromptBlock::Text("urgent fix".into())],
+                queued_at_ms: 1.0,
+            })
+            .expect("enqueue urgent fix");
+
+        // Force-pushing cancels the active turn and immediately dispatches the queued prompt.
+        handle.force_queued(201, QueueForceMode::Interrupt).expect("force cancel+dispatch");
+
+        assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("cancelled".into()), error: None });
+        assert!(matches!(
+            next_ev(&mut rx),
+            AcpEvent::QueuedPromptDispatched { queued_id: 201, ref text, .. } if text == "urgent fix"
+        ));
+        assert_eq!(next_ev(&mut rx), AcpEvent::TextChunk("fixed immediately".into()));
+        assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
+
+        handle.kill();
+    }
+
+    #[test]
+    fn force_queued_interrupt_cancels_even_when_steering_is_supported() {
+        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let conn = connect_in_memory(&shared);
+
+        let mock_script = r#"
+            active_id=""
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"omp"},"_meta":{"steering":{"supported":true}}}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_omp_force"}}'
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"long task"'*)
+                        active_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"working"}}}}'
+                        ;;
+                    *'"method":"session/cancel"'*)
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$active_id"
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"abort and run this"'*)
+                        req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"forced turn ran"}}}}'
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+                        ;;
+                esac
+            done
+        "#;
+
+        let (handle, mut rx) = DaemonHandle::spawn_on(
+            conn.clone(),
+            "/tmp",
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "omp acp",
+            None,
+            None,
+        )
+        .expect("spawn omp-like session");
+        assert!(matches!(next_ev(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_omp_force"));
+        assert!(handle.refresh_supports_steering());
+
+        handle
+            .send_prompt("long task", None, &[PromptBlock::Text("long task".into())])
+            .expect("send long task");
+        assert_eq!(next_ev(&mut rx), AcpEvent::ThoughtChunk("working".into()));
+
+        handle
+            .enqueue_prompt(&DaemonQueuedPrompt {
+                id: 301,
+                text: "abort and run this".into(),
+                attachments: None,
+                blocks: vec![PromptBlock::Text("abort and run this".into())],
+                queued_at_ms: 1.0,
+            })
+            .expect("enqueue forced prompt");
+
+        // Explicitly choosing Interrupt cancels turn 1 instead of steering.
+        handle.force_queued(301, QueueForceMode::Interrupt).expect("explicit interrupt");
+
+        assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("cancelled".into()), error: None });
+        assert!(matches!(
+            next_ev(&mut rx),
+            AcpEvent::QueuedPromptDispatched { queued_id: 301, ref text, .. } if text == "abort and run this"
+        ));
+        assert_eq!(next_ev(&mut rx), AcpEvent::TextChunk("forced turn ran".into()));
+        assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
+
+        handle.kill();
+    }
+
 }
