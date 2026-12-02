@@ -1599,7 +1599,7 @@ pub fn start(
                 started_at_ms,
                 wave_played: Rc::new(Cell::new(false)),
                 active_todo: owner.run(|| signal(None)),
-                active_todo_expanded: owner.run(|| signal(false)),
+                active_todo_expanded: owner.run(|| signal(true)),
                 superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
@@ -1662,7 +1662,7 @@ pub fn start(
                         started_at_ms,
                         wave_played: Rc::new(Cell::new(true)),
                         active_todo: owner.run(|| signal(None)),
-                        active_todo_expanded: owner.run(|| signal(false)),
+                        active_todo_expanded: owner.run(|| signal(true)),
                         superseded_todos: owner.run(|| signal(HashSet::new())),
                         parked_walk: owner.run(|| signal(None)),
                         parked_overlay: owner.run(|| signal(None)),
@@ -1768,7 +1768,7 @@ pub fn attach(
         started_at_ms: nsh_core::time::unix_ms(),
         wave_played: Rc::new(Cell::new(true)),
         active_todo: owner.run(|| signal(None)),
-        active_todo_expanded: owner.run(|| signal(false)),
+        active_todo_expanded: owner.run(|| signal(true)),
         superseded_todos: owner.run(|| signal(HashSet::new())),
         parked_walk: owner.run(|| signal(None)),
         parked_overlay: owner.run(|| signal(None)),
@@ -2460,15 +2460,21 @@ fn focus_latest_todo_card(live: &LiveAgent, latest: ToolSignals) {
         return;
     }
 
-    if let Some(prev) = live.active_todo.get_untracked() {
-        if prev.key != latest.key {
+    let starting_fresh = match live.active_todo.get_untracked() {
+        None => true,
+        Some(prev) if prev.key != latest.key => {
             let prev_complete = todo_tool_snapshot_untracked(prev).is_some_and(|s| s.all_complete());
             if !prev_complete {
                 live.superseded_todos.update(|set| {
                     set.insert(prev.key);
                 });
             }
+            prev_complete
         }
+        Some(_) => false,
+    };
+    if starting_fresh {
+        live.active_todo_expanded.set(true);
     }
     live.active_todo.set(Some(latest));
 }
@@ -3285,7 +3291,7 @@ fn clear_transcript_for_reload(live: &LiveAgent) {
     live.answered_ask_tools.borrow_mut().clear();
     live.pr_refreshed_tools.borrow_mut().clear();
     live.active_todo.set(None);
-    live.active_todo_expanded.set(false);
+    live.active_todo_expanded.set(true);
     live.superseded_todos.set(HashSet::new());
 }
 
@@ -11539,7 +11545,7 @@ fn active_todo_header(live: LiveAgent) -> impl IntoElement {
                     .cursor_pointer()
                     .on_press(move || {
                         active_sig.set(None);
-                        expanded_sig.set(false);
+                        expanded_sig.set(true);
                     })
                     .child(text("×").text_size(px(12.0)).text_color(faint())),
             );
@@ -15714,7 +15720,7 @@ Which loader style do you want on the card?
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: owner.run(|| signal(None)),
-                    active_todo_expanded: owner.run(|| signal(false)),
+                    active_todo_expanded: owner.run(|| signal(true)),
                     superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
@@ -16164,7 +16170,7 @@ Which loader style do you want on the card?
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
                 active_todo: owner.run(|| signal(None)),
-                active_todo_expanded: owner.run(|| signal(false)),
+                active_todo_expanded: owner.run(|| signal(true)),
                 superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
@@ -16424,7 +16430,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: owner.run(|| signal(None)),
-                    active_todo_expanded: owner.run(|| signal(false)),
+                    active_todo_expanded: owner.run(|| signal(true)),
                     superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
@@ -16522,7 +16528,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: owner.run(|| signal(None)),
-                    active_todo_expanded: owner.run(|| signal(false)),
+                    active_todo_expanded: owner.run(|| signal(true)),
                     superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
@@ -16545,19 +16551,22 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     })
                 };
 
-                // 1. First incomplete todo anchors in composer and hides inline.
+                // 1. First incomplete todo anchors in composer (open by default) and hides inline.
                 let todo1 = mk_todo(ToolStatus::Completed, "- [~] Build parser\n- [ ] Add tests");
                 live.tool_calls.borrow_mut().insert("tc_1".into(), todo1);
                 reveal_tool(&live, todo1, None);
                 assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo1.key));
+                assert!(live.active_todo_expanded.get_untracked());
                 assert!(is_todo_tool_anchored_untracked(todo1));
                 assert!(is_todo_hidden_inline(todo1, live.active_todo.get_untracked(), live.superseded_todos));
 
-                // 2. Updated incomplete todo supersedes #1 and stays anchored.
+                // 2. Updated incomplete todo supersedes #1, stays anchored, and preserves user collapse.
+                live.active_todo_expanded.set(false);
                 let todo2 = mk_todo(ToolStatus::Completed, "- [x] Build parser\n- [~] Add tests");
                 live.tool_calls.borrow_mut().insert("tc_2".into(), todo2);
                 reveal_tool(&live, todo2, None);
                 assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo2.key));
+                assert!(!live.active_todo_expanded.get_untracked());
                 assert!(is_todo_hidden_inline(todo1, live.active_todo.get_untracked(), live.superseded_todos));
                 assert!(is_todo_hidden_inline(todo2, live.active_todo.get_untracked(), live.superseded_todos));
 
@@ -16576,11 +16585,12 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                 assert!(is_todo_hidden_inline(todo2, live.active_todo.get_untracked(), live.superseded_todos));
                 assert!(!is_todo_hidden_inline(todo3, live.active_todo.get_untracked(), live.superseded_todos));
 
-                // 5. Starting a fresh todo later keeps completed #3 visible inline and anchors #4.
+                // 5. Starting a fresh todo later keeps completed #3 visible inline and reopens #4 expanded.
                 let todo4 = mk_todo(ToolStatus::Completed, "- [~] Ship release\n- [ ] Announce");
                 live.tool_calls.borrow_mut().insert("tc_4".into(), todo4);
                 reveal_tool(&live, todo4, None);
                 assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo4.key));
+                assert!(live.active_todo_expanded.get_untracked());
                 assert!(is_todo_tool_anchored_untracked(todo4));
                 assert!(!is_todo_hidden_inline(todo3, live.active_todo.get_untracked(), live.superseded_todos));
                 assert!(is_todo_hidden_inline(todo4, live.active_todo.get_untracked(), live.superseded_todos));
@@ -16678,7 +16688,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: owner.run(|| signal(None)),
-                    active_todo_expanded: owner.run(|| signal(false)),
+                    active_todo_expanded: owner.run(|| signal(true)),
                     superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
@@ -16896,7 +16906,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         started_at_ms: 0.0,
                         wave_played: Rc::new(Cell::new(true)),
                         active_todo: signal(None),
-                        active_todo_expanded: signal(false),
+                        active_todo_expanded: signal(true),
                         superseded_todos: signal(HashSet::new()),
                         parked_walk: signal(None),
                         parked_overlay: signal(None),
@@ -17111,7 +17121,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         started_at_ms: 0.0,
                         wave_played: Rc::new(Cell::new(true)),
                         active_todo: signal(None),
-                        active_todo_expanded: signal(false),
+                        active_todo_expanded: signal(true),
                         superseded_todos: signal(HashSet::new()),
                         parked_walk: signal(None),
                         parked_overlay: signal(None),
@@ -17274,7 +17284,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),
-                    active_todo_expanded: signal(false),
+                    active_todo_expanded: signal(true),
                     superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
                     parked_overlay: signal(None),
@@ -17445,7 +17455,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),
-                    active_todo_expanded: signal(false),
+                    active_todo_expanded: signal(true),
                     superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
                     parked_overlay: signal(None),
@@ -17861,7 +17871,7 @@ done
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),
-                    active_todo_expanded: signal(false),
+                    active_todo_expanded: signal(true),
                     superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
                     parked_overlay: signal(None),
