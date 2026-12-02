@@ -7528,6 +7528,10 @@ enum DiffRow {
 enum PermissionBody {
     None,
     Diff(Vec<DiffRow>),
+    DiffWithFields {
+        fields: Vec<(String, String)>,
+        rows: Vec<DiffRow>,
+    },
     Command {
         command: String,
         cwd: Option<String>,
@@ -7612,26 +7616,69 @@ fn json_u32(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> 
     json_get_ci(map, keys).and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok())
 }
 
-fn extract_raw_input_diffs(map: &serde_json::Map<String, serde_json::Value>) -> Vec<PermissionDiff> {
+fn extract_raw_input_diffs_with_keys(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> (Vec<PermissionDiff>, Vec<&'static str>) {
     let path = json_str(map, &["Path", "file_path", "path", "TargetFile", "target_file", "filename"]).map(str::to_owned);
 
-    if let Some(chunks) = json_get_ci(map, &["ReplacementChunks", "replacement_chunks", "edits"]).and_then(serde_json::Value::as_array) {
-        let mut out = Vec::new();
-        for chunk in chunks {
-            let Some(obj) = chunk.as_object() else { continue };
-            let old_text = json_str_any(obj, &["TargetContent", "target_content", "Target", "old_string", "old_str", "oldText", "old_text"])
+    const ARRAY_KEYS: &[&str] = &[
+        "ReplacementChunks",
+        "replacement_chunks",
+        "edits",
+        "patch",
+        "patches",
+        "changes",
+        "hunks",
+    ];
+    for &arr_key in ARRAY_KEYS {
+        if let Some(chunks) = json_get_ci(map, &[arr_key]).and_then(serde_json::Value::as_array) {
+            let mut out = Vec::new();
+            for chunk in chunks {
+                let Some(obj) = chunk.as_object() else { continue };
+                let old_text = json_str_any(
+                    obj,
+                    &[
+                        "TargetContent",
+                        "target_content",
+                        "Target",
+                        "old_string",
+                        "old_str",
+                        "oldText",
+                        "old_text",
+                        "old",
+                        "before",
+                        "search",
+                        "find",
+                    ],
+                )
                 .map(str::to_owned);
-            let new_text = json_str_any(
-                obj,
-                &["ReplacementContent", "replacement_content", "Replacement", "new_string", "new_str", "newText", "new_text"],
-            )
-            .map(str::to_owned);
-            if let Some(new_text) = new_text {
-                out.push(PermissionDiff { path: path.clone(), old_text, new_text });
+                let new_text = json_str_any(
+                    obj,
+                    &[
+                        "ReplacementContent",
+                        "replacement_content",
+                        "Replacement",
+                        "new_string",
+                        "new_str",
+                        "newText",
+                        "new_text",
+                        "new",
+                        "after",
+                        "replace",
+                        "content",
+                        "text",
+                    ],
+                )
+                .map(str::to_owned);
+                if let Some(new_text) = new_text {
+                    out.push(PermissionDiff { path: path.clone(), old_text, new_text });
+                } else if old_text.is_some() {
+                    out.push(PermissionDiff { path: path.clone(), old_text, new_text: String::new() });
+                }
             }
-        }
-        if !out.is_empty() {
-            return out;
+            if !out.is_empty() {
+                return (out, vec![arr_key]);
+            }
         }
     }
 
@@ -7643,20 +7690,28 @@ fn extract_raw_input_diffs(map: &serde_json::Map<String, serde_json::Value>) -> 
         ("old_text", "new_text"),
         ("TargetContent", "ReplacementContent"),
         ("search", "replace"),
+        ("before", "after"),
     ];
     for &(old_k, new_k) in PAIRS {
         let old_text = json_str_any(map, &[old_k]).map(str::to_owned);
         let new_text = json_str_any(map, &[new_k]).map(str::to_owned);
         if old_text.is_some() || new_text.is_some() {
-            return vec![PermissionDiff {
-                path,
-                old_text,
-                new_text: new_text.unwrap_or_default(),
-            }];
+            return (
+                vec![PermissionDiff {
+                    path,
+                    old_text,
+                    new_text: new_text.unwrap_or_default(),
+                }],
+                vec![old_k, new_k],
+            );
         }
     }
 
-    Vec::new()
+    (Vec::new(), Vec::new())
+}
+
+fn extract_raw_input_diffs(map: &serde_json::Map<String, serde_json::Value>) -> Vec<PermissionDiff> {
+    extract_raw_input_diffs_with_keys(map).0
 }
 
 fn split_code_lines(s: &str) -> Vec<&str> {
@@ -7918,6 +7973,659 @@ fn resolve_file_link(raw_path: Option<&str>, title: &str, cwd: &str, line: Optio
     extract_file_from_title(title, cwd).map(|(abs, parsed_line, col)| (abs, line.or(parsed_line), col))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedMcpTool {
+    server: Option<String>,
+    action: String,
+    raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolApprovalPrompt {
+    tool_name: String,
+    mcp: Option<ParsedMcpTool>,
+    icon: ToolIcon,
+    server_badge: Option<String>,
+    action_title: String,
+    target: Option<String>,
+    subtitle: Option<String>,
+    badges: Vec<PermissionBadge>,
+    meta_fields: Vec<(String, String)>,
+    detail_fields: Vec<(String, String)>,
+    diff_rows: Vec<DiffRow>,
+    fallback_text: Option<String>,
+    raw_text: String,
+    has_raw_body: bool,
+}
+
+impl ToolApprovalPrompt {
+    fn has_structured_body(&self) -> bool {
+        !self.meta_fields.is_empty()
+            || !self.diff_rows.is_empty()
+            || !self.detail_fields.is_empty()
+            || self.fallback_text.is_some()
+    }
+}
+
+fn humanize_server_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "github" => return "GitHub".to_owned(),
+        "gitlab" => return "GitLab".to_owned(),
+        "openai" => return "OpenAI".to_owned(),
+        "graphql" => return "GraphQL".to_owned(),
+        "postgres" | "postgresql" => return "PostgreSQL".to_owned(),
+        "sqlite" => return "SQLite".to_owned(),
+        "aws" => return "AWS".to_owned(),
+        "gcp" => return "GCP".to_owned(),
+        "mcp" => return "MCP".to_owned(),
+        _ => {}
+    }
+    trimmed
+        .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str().to_ascii_lowercase()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_mcp_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("mcp__") {
+        Some(&trimmed[5..])
+    } else if trimmed.len() >= 4
+        && (trimmed[..4].eq_ignore_ascii_case("mcp_") || trimmed[..4].eq_ignore_ascii_case("mcp:"))
+    {
+        Some(&trimmed[4..])
+    } else {
+        None
+    }
+}
+
+fn parse_mcp_tool_name(raw: &str) -> Option<ParsedMcpTool> {
+    let rest = strip_mcp_prefix(raw)?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (server_raw, tool_raw) = if let Some((s, t)) = rest.split_once("__") {
+        (Some(s), t)
+    } else if let Some((s, t)) = rest.split_once(':') {
+        (Some(s), t)
+    } else if let Some((s, t)) = rest.split_once('/') {
+        (Some(s), t)
+    } else if let Some((s, t)) = rest.split_once('_') {
+        let lower_first = s.to_ascii_lowercase();
+        let is_bare_verb = matches!(
+            lower_first.as_str(),
+            "get" | "list" | "fetch" | "view" | "read" | "search" | "find" | "show" | "check" | "create" | "save"
+                | "update" | "delete" | "remove" | "edit" | "write" | "send" | "post" | "run" | "open" | "close"
+                | "add" | "set" | "put" | "patch"
+        );
+        if is_bare_verb || t.is_empty() {
+            (None, rest)
+        } else {
+            (Some(s), t)
+        }
+    } else {
+        (None, rest)
+    };
+
+    let clean_tool = if let Some(srv) = server_raw {
+        let prefix_us = format!("{}_", srv.to_ascii_lowercase());
+        let prefix_dash = format!("{}-", srv.to_ascii_lowercase());
+        let tool_lower = tool_raw.to_ascii_lowercase();
+        if tool_lower.starts_with(&prefix_us) && tool_raw.len() > prefix_us.len() {
+            &tool_raw[prefix_us.len()..]
+        } else if tool_lower.starts_with(&prefix_dash) && tool_raw.len() > prefix_dash.len() {
+            &tool_raw[prefix_dash.len()..]
+        } else {
+            tool_raw
+        }
+    } else {
+        tool_raw
+    };
+
+    let server = server_raw.map(str::trim).filter(|s| !s.is_empty()).map(humanize_server_name);
+    let action = humanize_key(clean_tool);
+    if action.is_empty() {
+        return None;
+    }
+    Some(ParsedMcpTool { server, action, raw: raw.trim().to_owned() })
+}
+
+fn split_json_prefix(s: &str) -> Option<(&str, &str)> {
+    let first = *s.as_bytes().first()?;
+    if first != b'{' && first != b'[' {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let end = i + ch.len_utf8();
+                    return Some((&s[..end], s[end..].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn escape_relaxed_json_strings(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 32);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(ch);
+            } else if ch == '\\' {
+                escaped = true;
+                out.push(ch);
+            } else if ch == '"' {
+                in_string = false;
+                out.push(ch);
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else if ch == '\t' {
+                out.push_str("\\t");
+            } else if (ch as u32) < 0x20 {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", ch as u32));
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parses a leading JSON object/array, tolerating raw unescaped newlines/tabs
+/// inside string literals (commonly emitted by CLI-oriented ACP harnesses).
+fn parse_relaxed_json_prefix(s: &str) -> Option<(serde_json::Value, String)> {
+    let trimmed = s.trim();
+    let (json_slice, trailing) = split_json_prefix(trimmed)?;
+    let value = serde_json::from_str::<serde_json::Value>(json_slice)
+        .or_else(|_| serde_json::from_str::<serde_json::Value>(&escape_relaxed_json_strings(json_slice)))
+        .ok()?;
+    Some((value, trailing.to_owned()))
+}
+
+fn dedent_diff_pair(old: Option<&str>, new: &str) -> (Option<String>, String) {
+    let mut min_indent = usize::MAX;
+    let inspect = |s: &str, min_indent: &mut usize| {
+        for line in split_code_lines(s) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let leading = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            *min_indent = (*min_indent).min(leading);
+        }
+    };
+    if let Some(o) = old {
+        inspect(o, &mut min_indent);
+    }
+    inspect(new, &mut min_indent);
+
+    if min_indent == 0 || min_indent == usize::MAX {
+        return (old.map(str::to_owned), new.to_owned());
+    }
+
+    let strip_indent = |s: &str| -> String {
+        split_code_lines(s)
+            .into_iter()
+            .map(|line| {
+                if line.trim().is_empty() {
+                    ""
+                } else {
+                    let cut = min_indent.min(line.len());
+                    &line[cut..]
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    (old.map(strip_indent), strip_indent(new))
+}
+
+fn build_diff_rows_from_diffs(
+    diffs: &[PermissionDiff],
+    max_rows: usize,
+    clean_mcp_ws: bool,
+) -> (Vec<DiffRow>, usize, usize) {
+    let mut rows = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+
+    for (i, d) in diffs.iter().enumerate() {
+        if i > 0 && !rows.is_empty() {
+            rows.push(DiffRow::Separator("···".to_owned()));
+        }
+        let (old_owned, new_owned) = if clean_mcp_ws {
+            dedent_diff_pair(d.old_text.as_deref(), &d.new_text)
+        } else {
+            (d.old_text.clone(), d.new_text.clone())
+        };
+        let (mut hunk, add, rem) = match old_owned.as_deref() {
+            Some(old) => build_unified_diff(old, &new_owned),
+            None => {
+                let added_lines = split_code_lines(&new_owned);
+                let count = added_lines.len();
+                let list = added_lines.into_iter().map(|l| DiffRow::Added(l.to_owned())).collect();
+                (list, count, 0)
+            }
+        };
+        if clean_mcp_ws {
+            while matches!(hunk.first(), Some(DiffRow::Context(l)) if l.trim().is_empty()) {
+                hunk.remove(0);
+            }
+            while matches!(hunk.last(), Some(DiffRow::Context(l)) if l.trim().is_empty()) {
+                hunk.pop();
+            }
+        }
+        total_added += add;
+        total_removed += rem;
+        rows.append(&mut hunk);
+    }
+
+    if rows.len() > max_rows {
+        let extra = rows.len() - max_rows;
+        rows.truncate(max_rows);
+        rows.push(DiffRow::Separator(format!(
+            "… {} more {}",
+            extra,
+            if extra == 1 { "line" } else { "lines" }
+        )));
+    }
+
+    (rows, total_added, total_removed)
+}
+
+fn extract_mcp_target(
+    map: &serde_json::Map<String, serde_json::Value>,
+    cwd: &str,
+) -> Option<(String, String)> {
+    const TARGET_KEYS: &[&str] = &[
+        "id",
+        "identifier",
+        "issue",
+        "issue_id",
+        "issueId",
+        "ticket",
+        "key",
+        "path",
+        "file_path",
+        "filePath",
+        "filename",
+        "noteName",
+        "note_name",
+        "channel",
+        "channel_id",
+        "channelId",
+        "recipient",
+        "to",
+        "repo",
+        "repository",
+        "project",
+        "team",
+        "initiative",
+        "document",
+        "release",
+        "title",
+        "name",
+        "subject",
+        "url",
+        "uri",
+        "query",
+    ];
+    for &key in TARGET_KEYS {
+        let Some((actual_key, value)) = map.iter().find(|(k, v)| !v.is_null() && k.eq_ignore_ascii_case(key)) else {
+            continue;
+        };
+        let display = match value {
+            serde_json::Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() || t.contains('\n') || t.chars().count() > 80 {
+                    continue;
+                }
+                if t.starts_with('/') {
+                    shorten_path(t, cwd)
+                } else {
+                    t.to_owned()
+                }
+            }
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        return Some((actual_key.clone(), display));
+    }
+    None
+}
+
+fn split_mcp_fields(
+    map: &serde_json::Map<String, serde_json::Value>,
+    skip_keys: &[String],
+    cwd: &str,
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let mut meta = Vec::new();
+    let mut detail = Vec::new();
+
+    for (k, v) in map {
+        if skip_keys.iter().any(|skip| skip.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        let Some(formatted) = format_field_value(v, cwd) else {
+            continue;
+        };
+        let label = humanize_key(k);
+        let is_compact = !formatted.contains('\n')
+            && formatted.chars().count() <= 64
+            && !matches!(v, serde_json::Value::Object(_))
+            && !matches!(v, serde_json::Value::Array(arr) if !arr.iter().all(serde_json::Value::is_string));
+        if is_compact {
+            meta.push((label, formatted));
+        } else {
+            detail.push((label, formatted));
+        }
+    }
+
+    (meta, detail)
+}
+
+fn strip_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn clean_tool_token(raw: &str) -> &str {
+    raw.trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+        .trim_end_matches(|c| matches!(c, '?' | '.' | ':'))
+        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+}
+
+fn parse_tool_approval_header(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (first_line, rest_lines) = match trimmed.split_once('\n') {
+        Some((first, rest)) => (first.trim(), rest.trim()),
+        None => (trimmed, ""),
+    };
+
+    const PREFIXES: &[&str] = &[
+        "allow mcp tool:",
+        "approve mcp tool:",
+        "allow tool:",
+        "approve tool:",
+        "run tool:",
+        "call tool:",
+        "execute tool:",
+        "use tool:",
+    ];
+
+    let mut matched_explicit = false;
+    let after_prefix = PREFIXES.iter().find_map(|p| {
+        strip_ci_prefix(first_line, p).map(|r| {
+            matched_explicit = true;
+            r.trim()
+        })
+    });
+
+    let candidate = if let Some(after) = after_prefix {
+        after
+    } else if let Some(after) = strip_ci_prefix(first_line, "tool:") {
+        let has_arg_body = !rest_lines.is_empty()
+            && (rest_lines.starts_with('{')
+                || strip_ci_prefix(rest_lines, "arguments:").is_some()
+                || strip_ci_prefix(rest_lines, "args:").is_some()
+                || strip_ci_prefix(rest_lines, "input:").is_some()
+                || strip_ci_prefix(rest_lines, "parameters:").is_some()
+                || strip_ci_prefix(rest_lines, "params:").is_some());
+        if !has_arg_body {
+            return None;
+        }
+        after.trim()
+    } else if strip_mcp_prefix(clean_tool_token(first_line.split_whitespace().next().unwrap_or(""))).is_some()
+        && !rest_lines.is_empty()
+        && (rest_lines.starts_with('{')
+            || strip_ci_prefix(rest_lines, "arguments:").is_some()
+            || strip_ci_prefix(rest_lines, "args:").is_some()
+            || strip_ci_prefix(rest_lines, "input:").is_some()
+            || strip_ci_prefix(rest_lines, "parameters:").is_some()
+            || strip_ci_prefix(rest_lines, "params:").is_some())
+    {
+        first_line
+    } else {
+        return None;
+    };
+
+    if candidate.is_empty() {
+        return None;
+    }
+
+    let (raw_token, inline_rest) = match candidate.split_once(char::is_whitespace) {
+        Some((tok, rem)) => (tok, rem.trim()),
+        None => (candidate, ""),
+    };
+    let tool_name = clean_tool_token(raw_token);
+    if tool_name.is_empty()
+        || !tool_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '/'))
+    {
+        return None;
+    }
+
+    // If there's extra prose on the first line that isn't inline JSON / Arguments, don't misparse prose.
+    let combined_rest = if inline_rest.is_empty() {
+        rest_lines.to_owned()
+    } else if inline_rest.starts_with('{')
+        || strip_ci_prefix(inline_rest, "arguments:").is_some()
+        || strip_ci_prefix(inline_rest, "args:").is_some()
+        || strip_ci_prefix(inline_rest, "input:").is_some()
+        || strip_ci_prefix(inline_rest, "parameters:").is_some()
+        || strip_ci_prefix(inline_rest, "params:").is_some()
+    {
+        if rest_lines.is_empty() {
+            inline_rest.to_owned()
+        } else {
+            format!("{inline_rest}\n{rest_lines}")
+        }
+    } else if matched_explicit && rest_lines.is_empty() {
+        // E.g. "Allow tool: mcp__linear_save_issue — update MEM-1596?"
+        inline_rest.trim_start_matches(['—', '–', '-', ' ']).to_owned()
+    } else {
+        return None;
+    };
+
+    Some((tool_name.to_owned(), combined_rest))
+}
+
+fn strip_arguments_label(body: &str) -> (&str, bool) {
+    let trimmed = body.trim();
+    const LABELS: &[&str] = &["arguments:", "args:", "input:", "parameters:", "params:"];
+    for &label in LABELS {
+        if let Some(after) = strip_ci_prefix(trimmed, label) {
+            return (after.trim(), true);
+        }
+    }
+    (trimmed, false)
+}
+
+fn build_tool_approval_prompt(
+    tool_name: String,
+    args_value: Option<&serde_json::Value>,
+    fallback_text: Option<String>,
+    trailing_note: Option<String>,
+    raw_text: String,
+    has_raw_body: bool,
+    cwd: &str,
+) -> ToolApprovalPrompt {
+    const MAX_DIFF_ROWS: usize = 80;
+
+    let mcp = parse_mcp_tool_name(&tool_name);
+    let icon = if mcp.is_some() {
+        ToolIcon::Mcp
+    } else {
+        ToolIcon::resolve(Some(&tool_name), None, &tool_name)
+    };
+    let (server_badge, action_title) = if let Some(ref parsed) = mcp {
+        (parsed.server.clone().or_else(|| Some("MCP".to_owned())), parsed.action.clone())
+    } else {
+        (Some("Tool".to_owned()), humanize_key(&tool_name))
+    };
+
+    let mut target = None;
+    let mut subtitle = trailing_note.filter(|s| !s.is_empty());
+    let mut badges = Vec::new();
+    let mut meta_fields = Vec::new();
+    let mut detail_fields = Vec::new();
+    let mut diff_rows = Vec::new();
+    let mut fallback = fallback_text;
+
+    match args_value {
+        Some(serde_json::Value::Object(map)) if !map.is_empty() => {
+            let mut skip_keys: Vec<String> = Vec::new();
+
+            if let Some(summary) = json_str(map, &["toolSummary", "tool_summary"]) {
+                if subtitle.is_none() {
+                    subtitle = Some(summary.to_owned());
+                }
+                skip_keys.push("toolSummary".to_owned());
+                skip_keys.push("tool_summary".to_owned());
+            }
+
+            if let Some((target_key, target_val)) = extract_mcp_target(map, cwd) {
+                target = Some(target_val);
+                skip_keys.push(target_key);
+            }
+
+            let (diffs, diff_keys) = extract_raw_input_diffs_with_keys(map);
+            for k in diff_keys {
+                skip_keys.push(k.to_owned());
+            }
+            if !diffs.is_empty() {
+                let (rows, added, removed) = build_diff_rows_from_diffs(&diffs, MAX_DIFF_ROWS, mcp.is_some());
+                if added > 0 {
+                    badges.push(PermissionBadge { label: format!("+{added}"), tone: PermissionBadgeTone::Added });
+                }
+                if removed > 0 {
+                    badges.push(PermissionBadge { label: format!("-{removed}"), tone: PermissionBadgeTone::Removed });
+                }
+                diff_rows = rows;
+            }
+
+            let (meta, detail) = split_mcp_fields(map, &skip_keys, cwd);
+            meta_fields = meta;
+            detail_fields = detail;
+            fallback = None;
+        }
+        Some(serde_json::Value::Object(_)) => {
+            // Empty `{}` arguments object: no noisy body needed.
+            fallback = None;
+        }
+        Some(other) => {
+            if let Some(formatted) = format_field_value(other, cwd) {
+                fallback = Some(formatted);
+            }
+        }
+        None => {}
+    }
+
+    ToolApprovalPrompt {
+        tool_name,
+        mcp,
+        icon,
+        server_badge,
+        action_title,
+        target,
+        subtitle,
+        badges,
+        meta_fields,
+        detail_fields,
+        diff_rows,
+        fallback_text: fallback,
+        raw_text,
+        has_raw_body,
+    }
+}
+
+fn parse_tool_approval_prompt(text: &str, cwd: &str) -> Option<ToolApprovalPrompt> {
+    let (tool_name, rest) = parse_tool_approval_header(text)?;
+    let (after_label, had_label) = strip_arguments_label(&rest);
+    let has_raw_body = !rest.is_empty();
+
+    let (args_value, fallback_text, trailing_note) = if after_label.is_empty() {
+        (None, None, None)
+    } else if let Some((val, trailing)) = parse_relaxed_json_prefix(after_label) {
+        let note = (!trailing.is_empty()).then_some(trailing);
+        (Some(val), None, note)
+    } else if had_label || after_label.starts_with('{') || after_label.starts_with('[') {
+        (None, Some(truncate_preview_text(after_label, 24, 1600)), None)
+    } else {
+        (None, None, Some(after_label.to_owned()))
+    };
+
+    Some(build_tool_approval_prompt(
+        tool_name,
+        args_value.as_ref(),
+        fallback_text,
+        trailing_note,
+        text.trim().to_owned(),
+        has_raw_body,
+        cwd,
+    ))
+}
+
+fn extract_question_tool_approval(prompt: &QuestionPrompt, cwd: &str) -> Option<(ToolApprovalPrompt, bool)> {
+    if let Some(msg) = prompt.message.as_deref() {
+        if let Some(parsed) = parse_tool_approval_prompt(msg, cwd) {
+            return Some((parsed, false));
+        }
+    }
+    if prompt.questions.len() == 1 {
+        if let Some(parsed) = parse_tool_approval_prompt(&prompt.questions[0].prompt, cwd) {
+            return Some((parsed, true));
+        }
+    }
+    None
+}
+
 /// Converts a raw ACP `PermissionRequest` into a clear, human-readable summary
 /// with structured diffs, command blocks, relative file paths, and badges.
 fn describe_permission(req: &PermissionRequest, cwd: &str) -> PermissionView {
@@ -7926,6 +8634,175 @@ fn describe_permission(req: &PermissionRequest, cwd: &str) -> PermissionView {
 
     let raw_obj = req.raw_input.as_ref().and_then(serde_json::Value::as_object);
     let mut icon = ToolIcon::resolve(req.name.as_deref(), req.kind.as_deref(), &req.title);
+
+    // 0a. Fallback for harnesses that embed `"Allow tool: <name>\nArguments:\n{...}"` in detail/title.
+    if req.raw_input.is_none() && req.diffs.is_empty() {
+        let parsed = req
+            .detail
+            .as_deref()
+            .and_then(|d| parse_tool_approval_prompt(d, cwd))
+            .or_else(|| parse_tool_approval_prompt(&req.title, cwd));
+        if let Some(approval) = parsed {
+            let action_label = if approval.mcp.is_some() {
+                "MCP tool".to_owned()
+            } else {
+                "Approval needed".to_owned()
+            };
+            let mut parts = Vec::new();
+            if let Some(ref m) = approval.mcp {
+                if let Some(ref srv) = m.server {
+                    parts.push(srv.clone());
+                }
+                parts.push(m.action.clone());
+            } else {
+                parts.push(approval.action_title.clone());
+            }
+            if let Some(ref t) = approval.target {
+                parts.push(t.clone());
+            }
+            let target = (!parts.is_empty()).then(|| parts.join(" · "));
+
+            let mut fields = approval.meta_fields;
+            fields.extend(approval.detail_fields);
+            let body = if !approval.diff_rows.is_empty() {
+                if fields.is_empty() {
+                    PermissionBody::Diff(approval.diff_rows)
+                } else {
+                    PermissionBody::DiffWithFields { fields, rows: approval.diff_rows }
+                }
+            } else if !fields.is_empty() {
+                PermissionBody::Fields(fields)
+            } else if let Some(fallback) = approval.fallback_text {
+                PermissionBody::Text(fallback)
+            } else {
+                PermissionBody::None
+            };
+
+            return PermissionView {
+                icon: approval.icon,
+                action_label,
+                target,
+                file_link: None,
+                badges: approval.badges,
+                body,
+            };
+        }
+    }
+
+    // 0b. MCP tools: keep MCP identity (never mislabel as local file edit or web search),
+    // humanize `<server> · <action>`, and render `patch`/`edits` arguments as unified diffs.
+    let parsed_mcp = req
+        .name
+        .as_deref()
+        .and_then(parse_mcp_tool_name)
+        .or_else(|| parse_mcp_tool_name(&req.title));
+    if icon == ToolIcon::Mcp || parsed_mcp.is_some() {
+        icon = ToolIcon::Mcp;
+        let base_label = match parsed_mcp.as_ref() {
+            Some(m) => match m.server.as_deref() {
+                Some(srv) => format!("{srv} · {}", m.action),
+                None => m.action.clone(),
+            },
+            None => {
+                let t = req.title.trim();
+                if t.is_empty() || t == "Permission requested" {
+                    req.name.as_deref().map(humanize_key).unwrap_or_default()
+                } else {
+                    t.to_owned()
+                }
+            }
+        };
+
+        let (diffs, diff_keys) = if !req.diffs.is_empty() {
+            (req.diffs.clone(), Vec::new())
+        } else if let Some(map) = raw_obj {
+            extract_raw_input_diffs_with_keys(map)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        if !diffs.is_empty() {
+            let (rows, total_added, total_removed) = build_diff_rows_from_diffs(&diffs, MAX_DIFF_ROWS, true);
+            let mut badges = Vec::new();
+            if total_added > 0 {
+                badges.push(PermissionBadge { label: format!("+{total_added}"), tone: PermissionBadgeTone::Added });
+            }
+            if total_removed > 0 {
+                badges.push(PermissionBadge { label: format!("-{total_removed}"), tone: PermissionBadgeTone::Removed });
+            }
+
+            let mut skip_keys: Vec<String> = diff_keys.into_iter().map(str::to_owned).collect();
+            let promoted_target = raw_obj.and_then(|map| extract_mcp_target(map, cwd));
+            let target = match promoted_target {
+                Some((key, val)) => {
+                    skip_keys.push(key);
+                    if base_label.is_empty() {
+                        Some(val)
+                    } else {
+                        Some(format!("{base_label} · {val}"))
+                    }
+                }
+                None => (!base_label.is_empty()).then_some(base_label),
+            };
+
+            let extra_fields: Vec<(String, String)> = raw_obj
+                .map(|map| {
+                    let (mut meta, detail) = split_mcp_fields(map, &skip_keys, cwd);
+                    meta.extend(detail);
+                    meta
+                })
+                .unwrap_or_default();
+
+            let body = if rows.is_empty() {
+                if extra_fields.is_empty() {
+                    PermissionBody::None
+                } else {
+                    PermissionBody::Fields(extra_fields)
+                }
+            } else if extra_fields.is_empty() {
+                PermissionBody::Diff(rows)
+            } else {
+                PermissionBody::DiffWithFields { fields: extra_fields, rows }
+            };
+
+            return PermissionView {
+                icon,
+                action_label: "MCP tool".to_owned(),
+                target,
+                file_link: None,
+                badges,
+                body,
+            };
+        }
+
+        let body = match req.raw_input.as_ref() {
+            Some(serde_json::Value::Object(map)) => {
+                let mut pairs = Vec::new();
+                for (k, v) in map {
+                    if let Some(formatted) = format_field_value(v, cwd) {
+                        pairs.push((humanize_key(k), formatted));
+                    }
+                }
+                if pairs.is_empty() { PermissionBody::None } else { PermissionBody::Fields(pairs) }
+            }
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                PermissionBody::Text(truncate_preview_text(s, 24, 1600))
+            }
+            _ => match req.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(d) => PermissionBody::Text(truncate_preview_text(d, 24, 1600)),
+                None => PermissionBody::None,
+            },
+        };
+
+        return PermissionView {
+            icon,
+            action_label: "MCP tool".to_owned(),
+            target: (!base_label.is_empty()).then_some(base_label),
+            file_link: None,
+            badges: Vec::new(),
+            body,
+        };
+    }
 
     // 1. File edit / diff (from ACP `content` diffs or edit-tool `rawInput`).
     let diffs = if !req.diffs.is_empty() {
@@ -7948,32 +8825,7 @@ fn describe_permission(req: &PermissionRequest, cwd: &str) -> PermissionView {
             .or_else(|| clean_file_title(&req.title, cwd));
         let file_link = resolve_file_link(raw_path, &req.title, cwd, None);
 
-        let mut rows = Vec::new();
-        let mut total_added = 0usize;
-        let mut total_removed = 0usize;
-        for (i, d) in diffs.iter().enumerate() {
-            if i > 0 && !rows.is_empty() {
-                rows.push(DiffRow::Separator("···".to_owned()));
-            }
-            let (mut hunk, add, rem) = match d.old_text.as_deref() {
-                Some(old) => build_unified_diff(old, &d.new_text),
-                None => {
-                    let added_lines = split_code_lines(&d.new_text);
-                    let count = added_lines.len();
-                    let list = added_lines.into_iter().map(|l| DiffRow::Added(l.to_owned())).collect();
-                    (list, count, 0)
-                }
-            };
-            total_added += add;
-            total_removed += rem;
-            rows.append(&mut hunk);
-        }
-
-        if rows.len() > MAX_DIFF_ROWS {
-            let extra = rows.len() - MAX_DIFF_ROWS;
-            rows.truncate(MAX_DIFF_ROWS);
-            rows.push(DiffRow::Separator(format!("… {} more {}", extra, if extra == 1 { "line" } else { "lines" })));
-        }
+        let (rows, total_added, total_removed) = build_diff_rows_from_diffs(&diffs, MAX_DIFF_ROWS, false);
 
         let mut badges = Vec::new();
         if total_added > 0 {
@@ -8246,6 +9098,314 @@ fn permission_option_hint(opt: &PermissionOption, all: &[PermissionOption]) -> O
     }
 }
 
+fn render_diff_rows(rows: &[DiffRow]) -> impl IntoElement {
+    let mut list = view().w_full().py_1();
+    for row in rows {
+        list = match row {
+            DiffRow::Removed(line_text) => list.child(
+                view().w_full().px_3().py(px(1.0)).bg(rgba(0xf871711a)).child(
+                    text(format!("- {line_text}"))
+                        .font_family(terminals::font_family())
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .text_color(error_tone()),
+                ),
+            ),
+            DiffRow::Added(line_text) => list.child(
+                view().w_full().px_3().py(px(1.0)).bg(rgba(0x98c3791a)).child(
+                    text(format!("+ {line_text}"))
+                        .font_family(terminals::font_family())
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .text_color(success()),
+                ),
+            ),
+            DiffRow::Context(line_text) => list.child(
+                view().w_full().px_3().py(px(1.0)).child(
+                    text(format!("  {line_text}"))
+                        .font_family(terminals::font_family())
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .text_color(muted()),
+                ),
+            ),
+            DiffRow::Separator(msg) => list.child(
+                view().w_full().px_3().py(px(2.0)).child(
+                    text(msg.clone())
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.0))
+                        .text_color(faint()),
+                ),
+            ),
+        };
+    }
+    list
+}
+
+fn render_tool_approval_panel(approval: ToolApprovalPrompt) -> impl IntoElement {
+    let show_raw = signal(false);
+    let icon = approval.icon;
+    let has_structured = approval.has_structured_body();
+    let has_raw_body = approval.has_raw_body;
+
+    let mut top_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            svg(ImageSrc::svg_markup(icon.svg()))
+                .w(px(14.0))
+                .h(px(14.0))
+                .flex_shrink_0()
+                .text_color(move || Hsla::from(rgb(icon.color(&theme::current().vars)))),
+        );
+
+    if let Some(badge) = approval.server_badge.clone() {
+        top_row = top_row.child(
+            view()
+                .rounded_full()
+                .px_2()
+                .py(px(1.5))
+                .bg(rgba(0xffffff12))
+                .flex_shrink_0()
+                .child(
+                    text(badge)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || Hsla::from(rgb(icon.color(&theme::current().vars)))),
+                ),
+        );
+    }
+
+    top_row = top_row.child(
+        text(approval.action_title.clone())
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(FG))
+            .flex_shrink_0(),
+    );
+
+    if let Some(target) = approval.target.clone() {
+        top_row = top_row.child(
+            view()
+                .min_w(px(0.0))
+                .rounded(px(5.0))
+                .px(px(6.0))
+                .py(px(1.5))
+                .bg(rgba(0xffffff0f))
+                .child(
+                    text(target)
+                        .number_of_lines(1)
+                        .font_family(terminals::font_family())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(FG)),
+                ),
+        );
+    }
+
+    top_row = top_row.child(view().flex_1().min_w(px(4.0)));
+
+    if !approval.badges.is_empty() {
+        let mut badge_row = view().flex_row().items_center().gap_1().flex_shrink_0();
+        for badge in &approval.badges {
+            badge_row = match badge.tone {
+                PermissionBadgeTone::Added => badge_row.child(
+                    text(badge.label.clone())
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(success()),
+                ),
+                PermissionBadgeTone::Removed => badge_row.child(
+                    text(badge.label.clone())
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(error_tone()),
+                ),
+                PermissionBadgeTone::Danger => badge_row.child(
+                    view()
+                        .rounded_full()
+                        .px_2()
+                        .py(px(1.0))
+                        .bg(rgba(0xf8717126))
+                        .child(
+                            text(badge.label.clone())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(error_tone()),
+                        ),
+                ),
+                PermissionBadgeTone::Muted => badge_row.child(
+                    text(badge.label.clone())
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.5))
+                        .text_color(faint()),
+                ),
+            };
+        }
+        top_row = top_row.child(badge_row);
+    }
+
+    if has_raw_body {
+        top_row = top_row.child(
+            view()
+                .rounded(px(5.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .bg(rgba(0xffffff0a))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff1a)))
+                .on_press(move || show_raw.update(|v| *v = !*v))
+                .child(
+                    text(move || if show_raw.get() { "Formatted" } else { "Raw" })
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(faint()),
+                ),
+        );
+    }
+
+    let mut header = view().w_full().px(px(14.0)).py(px(11.0)).gap(px(5.0)).child(top_row);
+    if let Some(sub) = approval.subtitle.clone() {
+        header = header.child(
+            text(sub)
+                .text_size(px(12.0))
+                .line_height(px(17.0))
+                .text_color(muted()),
+        );
+    }
+
+    let meta_fields = approval.meta_fields;
+    let diff_rows = approval.diff_rows;
+    let detail_fields = approval.detail_fields;
+    let fallback_text = approval.fallback_text;
+    let raw_text = approval.raw_text;
+
+    view()
+        .w_full()
+        .child(header)
+        .child(dynamic(move || {
+            let raw_mode = show_raw.get();
+            if !raw_mode && !has_structured {
+                return None;
+            }
+
+            let content = if raw_mode {
+                view().w_full().px(px(14.0)).py(px(10.0)).child(
+                    text(raw_text.clone())
+                        .font_family(terminals::font_family())
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .text_color(muted()),
+                )
+            } else {
+                let mut col = view().w_full();
+                let has_diff = !diff_rows.is_empty();
+                let has_details = !detail_fields.is_empty();
+
+                if !meta_fields.is_empty() {
+                    let mut meta_row = view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .px(px(14.0))
+                        .py(px(8.0));
+                    for (k, v) in &meta_fields {
+                        meta_row = meta_row.child(
+                            view()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(5.0))
+                                .child(
+                                    text(k.clone())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(faint()),
+                                )
+                                .child(
+                                    text(v.clone())
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(FG)),
+                                ),
+                        );
+                    }
+                    if has_diff || has_details || fallback_text.is_some() {
+                        meta_row = meta_row.border_b_1().border_color(rgba(0xffffff0d));
+                    }
+                    col = col.child(meta_row);
+                }
+
+                if has_diff {
+                    let mut diff_box = view().w_full().child(render_diff_rows(&diff_rows));
+                    if has_details || fallback_text.is_some() {
+                        diff_box = diff_box.border_b_1().border_color(rgba(0xffffff0d));
+                    }
+                    col = col.child(diff_box);
+                }
+
+                if has_details {
+                    let mut fields_col = view().w_full().px(px(14.0)).py(px(9.0)).gap(px(8.0));
+                    for (k, v) in &detail_fields {
+                        let looks_structured = v.starts_with('{') || v.starts_with('[');
+                        let val_el = if looks_structured {
+                            text(v.clone())
+                                .font_family(terminals::font_family())
+                                .text_size(px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(muted())
+                        } else {
+                            text(v.clone())
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(muted())
+                        };
+                        fields_col = fields_col.child(
+                            view()
+                                .w_full()
+                                .gap(px(2.0))
+                                .child(
+                                    text(k.clone())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(faint()),
+                                )
+                                .child(val_el),
+                        );
+                    }
+                    col = col.child(fields_col);
+                }
+
+                if let Some(ref fallback) = fallback_text {
+                    col = col.child(
+                        view().w_full().px(px(14.0)).py(px(9.0)).child(
+                            text(fallback.clone())
+                                .font_family(terminals::font_family())
+                                .text_size(px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(muted()),
+                        ),
+                    );
+                }
+
+                col
+            };
+
+            Some(
+                scroll()
+                    .max_h(px(220.0))
+                    .border_t_1()
+                    .border_color(rgba(0xffffff12))
+                    .child(content),
+            )
+        }))
+}
+
 /// Permission card matching `palette/cards.rs::choice_card`, with structured
 /// action headers, unified diffs, command blocks, and clickable file paths.
 fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
@@ -8378,52 +9538,50 @@ fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         match vm.body {
             PermissionBody::None => {}
             PermissionBody::Diff(rows) => {
-                let mut list = view().w_full().py_1();
-                for row in rows {
-                    list = match row {
-                        DiffRow::Removed(line_text) => list.child(
-                            view().w_full().px_3().py(px(1.0)).bg(rgba(0xf871711a)).child(
-                                text(format!("- {line_text}"))
-                                    .font_family(terminals::font_family())
-                                    .text_size(px(11.0))
-                                    .line_height(px(17.0))
-                                    .text_color(error_tone()),
-                            ),
-                        ),
-                        DiffRow::Added(line_text) => list.child(
-                            view().w_full().px_3().py(px(1.0)).bg(rgba(0x98c3791a)).child(
-                                text(format!("+ {line_text}"))
-                                    .font_family(terminals::font_family())
-                                    .text_size(px(11.0))
-                                    .line_height(px(17.0))
-                                    .text_color(success()),
-                            ),
-                        ),
-                        DiffRow::Context(line_text) => list.child(
-                            view().w_full().px_3().py(px(1.0)).child(
-                                text(format!("  {line_text}"))
-                                    .font_family(terminals::font_family())
-                                    .text_size(px(11.0))
-                                    .line_height(px(17.0))
-                                    .text_color(muted()),
-                            ),
-                        ),
-                        DiffRow::Separator(msg) => list.child(
-                            view().w_full().px_3().py(px(2.0)).child(
-                                text(msg)
-                                    .font_family(terminals::font_family())
-                                    .text_size(px(10.0))
-                                    .text_color(faint()),
-                            ),
-                        ),
-                    };
-                }
                 card = card.child(
                     scroll()
                         .max_h(px(220.0))
                         .border_t_1()
                         .border_color(line())
-                        .child(list),
+                        .child(render_diff_rows(&rows)),
+                );
+            }
+            PermissionBody::DiffWithFields { fields, rows } => {
+                let mut col = view().w_full();
+                if !fields.is_empty() {
+                    let mut meta_row = view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(line());
+                    for (k, v) in fields {
+                        meta_row = meta_row.child(
+                            view()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(5.0))
+                                .child(text(k).text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(faint()))
+                                .child(
+                                    text(v)
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(11.0))
+                                        .text_color(muted()),
+                                ),
+                        );
+                    }
+                    col = col.child(meta_row);
+                }
+                col = col.child(render_diff_rows(&rows));
+                card = card.child(
+                    scroll()
+                        .max_h(px(240.0))
+                        .border_t_1()
+                        .border_color(line())
+                        .child(col),
                 );
             }
             PermissionBody::Command { command, cwd: cmd_cwd } => {
@@ -8587,34 +9745,43 @@ fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
 
 /// Simple stacked option picker for ACP elicitations and `ask_question` prompts.
 /// All questions are stacked inside one understated card navigated with ↑/↓ and Enter.
+/// Tool-approval elicitations (e.g. `Allow tool: mcp__...`) are formatted with a
+/// structured header, compact unified diff / fields preview, and pinned options.
 fn question_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let question = live.question;
+    let cwd = live.cwd.clone();
     let prompt_key = computed(move || question.with(|q| q.as_ref().map(|p| p.key)));
     dynamic(move || {
         let _key = prompt_key.get()?;
         let initial = question.get_untracked()?;
         let has_multi = initial.has_multi_select();
         let submit_idx = initial.option_row_count();
+        let tool_approval = extract_question_tool_approval(&initial, &cwd);
+        let suppress_message = matches!(tool_approval, Some((_, false)));
+        let suppress_first_prompt = matches!(tool_approval, Some((_, true)));
 
         let mut sections = view().w_full().gap(px(18.0));
         let mut flat = 0_usize;
 
-        if let Some(msg) = initial.message.as_ref().filter(|m| !m.is_empty()) {
-            sections = sections.child(
-                view().w_full().px(px(10.0)).child(
-                    text(msg.clone())
-                        .text_size(px(13.0))
-                        .line_height(px(19.0))
-                        .text_color(muted()),
-                ),
-            );
+        if !suppress_message {
+            if let Some(msg) = initial.message.as_ref().filter(|m| !m.is_empty()) {
+                sections = sections.child(
+                    view().w_full().px(px(10.0)).child(
+                        text(msg.clone())
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
+                            .text_color(muted()),
+                    ),
+                );
+            }
         }
 
         for (q_idx, item) in initial.questions.iter().enumerate() {
             let mut section = view().w_full().gap(px(8.0));
-            if !item.prompt.is_empty() || item.description.is_some() {
+            let show_prompt = !item.prompt.is_empty() && !(q_idx == 0 && suppress_first_prompt);
+            if show_prompt || item.description.is_some() {
                 let mut header = view().w_full().px(px(10.0)).gap(px(3.0));
-                if !item.prompt.is_empty() {
+                if show_prompt {
                     let mut heading = view().w_full().flex_row().items_baseline().gap_2();
                     heading = heading.child(
                         text(item.prompt.clone())
@@ -8771,15 +9938,41 @@ fn question_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             "↑↓ move · ↵ select · esc dismiss"
         };
 
-        Some(
-            view()
-                .w_full()
-                .rounded(px(RADIUS))
-                .overflow_hidden()
-                .bg(rgba(0x00000059))
-                .border_1()
-                .border_color(rgba(0xffffff14))
-                .child(
+        let card = view()
+            .w_full()
+            .rounded(px(RADIUS))
+            .overflow_hidden()
+            .bg(rgba(0x00000059))
+            .border_1()
+            .border_color(rgba(0xffffff14));
+
+        if let Some((approval, _)) = tool_approval {
+            Some(
+                card.child(render_tool_approval_panel(approval)).child(
+                    scroll()
+                        .max_h(px(220.0))
+                        .border_t_1()
+                        .border_color(rgba(0xffffff12))
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(10.0))
+                                .gap(px(10.0))
+                                .child(sections)
+                                .child(
+                                    text(hint)
+                                        .px(px(10.0))
+                                        .pt(px(2.0))
+                                        .text_size(px(11.0))
+                                        .text_color(faint()),
+                                ),
+                        ),
+                ),
+            )
+        } else {
+            Some(
+                card.child(
                     scroll()
                         .max_h(px(420.0))
                         .child(
@@ -8797,7 +9990,8 @@ fn question_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                                 ),
                         ),
                 ),
-        )
+            )
+        }
     })
 }
 
@@ -12468,12 +13662,262 @@ mod tests {
         );
         let mcp_vm = describe_permission(&mcp_req, cwd);
         assert_eq!(mcp_vm.action_label, "MCP tool");
+        assert_eq!(mcp_vm.target.as_deref(), Some("Rivet · Notes save"));
         assert_eq!(
             mcp_vm.body,
             PermissionBody::Fields(vec![
                 ("Note name".into(), "todo".into()),
                 ("Content".into(), "first line\nsecond line".into()),
             ])
+        );
+    }
+
+    #[test]
+    fn parses_mcp_tool_names_across_delimiter_conventions() {
+        let linear_single = parse_mcp_tool_name("mcp__linear_save_issue").expect("parsed");
+        assert_eq!(linear_single.server.as_deref(), Some("Linear"));
+        assert_eq!(linear_single.action, "Save issue");
+
+        let linear_double = parse_mcp_tool_name("mcp__linear__save_issue").expect("parsed");
+        assert_eq!(linear_double.server.as_deref(), Some("Linear"));
+        assert_eq!(linear_double.action, "Save issue");
+
+        let slack_dedup = parse_mcp_tool_name("mcp_slack_slack_read_channel").expect("parsed");
+        assert_eq!(slack_dedup.server.as_deref(), Some("Slack"));
+        assert_eq!(slack_dedup.action, "Read channel");
+
+        let github = parse_mcp_tool_name("mcp__github__create_pull_request").expect("parsed");
+        assert_eq!(github.server.as_deref(), Some("GitHub"));
+        assert_eq!(github.action, "Create pull request");
+
+        let gdrive = parse_mcp_tool_name("mcp:google-drive:upload_file").expect("parsed");
+        assert_eq!(gdrive.server.as_deref(), Some("Google Drive"));
+        assert_eq!(gdrive.action, "Upload file");
+
+        let bare = parse_mcp_tool_name("mcp__list_issues").expect("parsed");
+        assert_eq!(bare.server, None);
+        assert_eq!(bare.action, "List issues");
+
+        assert!(parse_mcp_tool_name("run_command").is_none());
+    }
+
+    #[test]
+    fn parses_mcp_question_with_relaxed_multiline_json_patch_into_clean_diff() {
+        let message = concat!(
+            "Allow tool: mcp__linear_save_issue\n",
+            "Arguments:\n",
+            "{\n",
+            "  \"id\": \"MEM-1596\",\n",
+            "  \"patch\": [\n",
+            "    {\n",
+            "      \"op\": \"replace\",\n",
+            "      \"old_string\": \"\n",
+            "      - [ ] `buf build` and `cargo check` succeed with generated Protobuf + ProtoJSON types for both packages.\n",
+            "      - [ ] Contracts contain zero vendor-specific fields (no service IDs) and distinguish `INCONCLUSIVE`/`UNSPECIFIED` from `CLEAN`/`UNLOCKED`.\n",
+            "      - [ ] All `Re-orient` checks still pass after the change.\n",
+            "      \",\n",
+            "      \"new_string\": \"\n",
+            "      - [x] `buf build` and `cargo check` succeed with generated Protobuf + ProtoJSON types for both packages.\n",
+            "      - [x] Contracts contain zero vendor-specific fields (no service IDs) and distinguish `INCONCLUSIVE`/`UNSPECIFIED` from `CLEAN`/`UNLOCKED`.\n",
+            "      - [x] All `Re-orient` checks still pass after the change.\n",
+            "      \"\n",
+            "    }\n",
+            "  ]\n",
+            "}"
+        );
+        let req = crate::acp::ElicitationRequest {
+            request_id: serde_json::json!(42),
+            message: message.into(),
+            fields: vec![crate::acp::ElicitationField {
+                key: "allow".into(),
+                label: "".into(),
+                description: None,
+                required: true,
+                kind: ElicitationFieldKind::Boolean,
+            }],
+        };
+        let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
+        let (approval, suppress_first_prompt) =
+            extract_question_tool_approval(&prompt, "/Users/crockettty/.p/rivet").expect("tool approval");
+
+        assert!(suppress_first_prompt);
+        assert_eq!(approval.icon, ToolIcon::Mcp);
+        assert_eq!(approval.server_badge.as_deref(), Some("Linear"));
+        assert_eq!(approval.action_title, "Save issue");
+        assert_eq!(approval.target.as_deref(), Some("MEM-1596"));
+        assert_eq!(
+            approval.badges,
+            vec![
+                PermissionBadge { label: "+3".into(), tone: PermissionBadgeTone::Added },
+                PermissionBadge { label: "-3".into(), tone: PermissionBadgeTone::Removed },
+            ]
+        );
+        assert!(approval.meta_fields.is_empty());
+        assert!(approval.detail_fields.is_empty());
+        assert!(approval.fallback_text.is_none());
+        assert_eq!(
+            approval.diff_rows,
+            vec![
+                DiffRow::Removed(
+                    "- [ ] `buf build` and `cargo check` succeed with generated Protobuf + ProtoJSON types for both packages."
+                        .into(),
+                ),
+                DiffRow::Removed(
+                    "- [ ] Contracts contain zero vendor-specific fields (no service IDs) and distinguish `INCONCLUSIVE`/`UNSPECIFIED` from `CLEAN`/`UNLOCKED`."
+                        .into(),
+                ),
+                DiffRow::Removed("- [ ] All `Re-orient` checks still pass after the change.".into()),
+                DiffRow::Added(
+                    "- [x] `buf build` and `cargo check` succeed with generated Protobuf + ProtoJSON types for both packages."
+                        .into(),
+                ),
+                DiffRow::Added(
+                    "- [x] Contracts contain zero vendor-specific fields (no service IDs) and distinguish `INCONCLUSIVE`/`UNSPECIFIED` from `CLEAN`/`UNLOCKED`."
+                        .into(),
+                ),
+                DiffRow::Added("- [x] All `Re-orient` checks still pass after the change.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_mcp_question_with_titled_field_metadata_and_fallback() {
+        let req = crate::acp::ElicitationRequest {
+            request_id: serde_json::json!(43),
+            message: "Allow tool: mcp__slack_slack_send_message\nArguments:\n{\"channel\":\"#deployments\",\"thread_ts\":\"1733172000.000100\",\"toolSummary\":\"Post staging rollout notice\",\"text\":\"Rolling out v2.4.0 now.\\nWatch error rates.\"}"
+                .into(),
+            fields: vec![crate::acp::ElicitationField {
+                key: "decision".into(),
+                label: "Allow this tool call?".into(),
+                description: None,
+                required: true,
+                kind: ElicitationFieldKind::Boolean,
+            }],
+        };
+        let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
+        let (approval, suppress_first_prompt) =
+            extract_question_tool_approval(&prompt, "/repo").expect("tool approval");
+
+        assert!(!suppress_first_prompt);
+        assert_eq!(approval.server_badge.as_deref(), Some("Slack"));
+        assert_eq!(approval.action_title, "Send message");
+        assert_eq!(approval.target.as_deref(), Some("#deployments"));
+        assert_eq!(approval.subtitle.as_deref(), Some("Post staging rollout notice"));
+        assert_eq!(approval.meta_fields, vec![("Thread ts".into(), "1733172000.000100".into())]);
+        assert_eq!(
+            approval.detail_fields,
+            vec![("Text".into(), "Rolling out v2.4.0 now.\nWatch error rates.".into())]
+        );
+
+        // Truncated / non-JSON arguments still render a clean MCP header with fallback preview.
+        let truncated = parse_tool_approval_prompt(
+            "Allow tool: mcp__linear_save_issue\nArguments:\n{\"id\":\"MEM-1596\",\"body\":\"unterminated...",
+            "/repo",
+        )
+        .expect("fallback approval");
+        assert_eq!(truncated.server_badge.as_deref(), Some("Linear"));
+        assert_eq!(truncated.action_title, "Save issue");
+        assert!(truncated.fallback_text.as_deref().is_some_and(|s| s.contains("MEM-1596")));
+
+        // Regular prose questions are untouched.
+        let ordinary = crate::acp::ElicitationRequest {
+            request_id: serde_json::json!(44),
+            message: "Allow running the migration script?".into(),
+            fields: vec![crate::acp::ElicitationField {
+                key: "value".into(),
+                label: "".into(),
+                description: None,
+                required: true,
+                kind: ElicitationFieldKind::Boolean,
+            }],
+        };
+        let ordinary_prompt = QuestionPrompt::from_elicitation(ordinary).expect("prompt");
+        assert!(extract_question_tool_approval(&ordinary_prompt, "/repo").is_none());
+    }
+
+    #[test]
+    fn describes_mcp_permission_with_patch_and_query_without_mislabeling() {
+        let cwd = "/repo";
+
+        // MCP patch permission keeps MCP identity, shows diff + extra metadata fields.
+        let patch_req = make_perm(
+            "mcp__linear_save_issue",
+            Some("mcp__linear_save_issue"),
+            None,
+            Vec::new(),
+            Some(serde_json::json!({
+                "id": "MEM-1596",
+                "state": "In Progress",
+                "patch": [
+                    {
+                        "op": "replace",
+                        "old_string": "- [ ] check builds",
+                        "new_string": "- [x] check builds"
+                    }
+                ]
+            })),
+        );
+        let patch_vm = describe_permission(&patch_req, cwd);
+        assert_eq!(patch_vm.icon, ToolIcon::Mcp);
+        assert_eq!(patch_vm.action_label, "MCP tool");
+        assert_eq!(patch_vm.target.as_deref(), Some("Linear · Save issue · MEM-1596"));
+        assert_eq!(
+            patch_vm.badges,
+            vec![
+                PermissionBadge { label: "+1".into(), tone: PermissionBadgeTone::Added },
+                PermissionBadge { label: "-1".into(), tone: PermissionBadgeTone::Removed },
+            ]
+        );
+        assert_eq!(
+            patch_vm.body,
+            PermissionBody::DiffWithFields {
+                fields: vec![("State".into(), "In Progress".into())],
+                rows: vec![
+                    DiffRow::Removed("- [ ] check builds".into()),
+                    DiffRow::Added("- [x] check builds".into()),
+                ],
+            }
+        );
+
+        // MCP search tool with `query` is NOT mislabeled as Web search.
+        let query_req = make_perm(
+            "mcp__linear_list_issues",
+            Some("mcp__linear_list_issues"),
+            None,
+            Vec::new(),
+            Some(serde_json::json!({
+                "query": "protobuf",
+                "team": "MEM"
+            })),
+        );
+        let query_vm = describe_permission(&query_req, cwd);
+        assert_eq!(query_vm.icon, ToolIcon::Mcp);
+        assert_eq!(query_vm.action_label, "MCP tool");
+        assert_eq!(query_vm.target.as_deref(), Some("Linear · List issues"));
+
+        // Text-embedded `"Allow tool: ..."` permission request without `raw_input` also parses cleanly.
+        let text_req = PermissionRequest {
+            request_id: serde_json::json!(99),
+            tool_call_id: None,
+            title: "Permission requested".into(),
+            name: None,
+            kind: None,
+            locations: Vec::new(),
+            diffs: Vec::new(),
+            raw_input: None,
+            detail: Some(
+                "Allow tool: mcp__linear_save_issue\nArguments:\n{\"id\":\"MEM-1596\",\"patch\":[{\"op\":\"replace\",\"old_string\":\"a\",\"new_string\":\"b\"}]}"
+                    .into(),
+            ),
+            options: Vec::new(),
+        };
+        let text_vm = describe_permission(&text_req, cwd);
+        assert_eq!(text_vm.icon, ToolIcon::Mcp);
+        assert_eq!(text_vm.action_label, "MCP tool");
+        assert_eq!(text_vm.target.as_deref(), Some("Linear · Save issue · MEM-1596"));
+        assert_eq!(
+            text_vm.body,
+            PermissionBody::Diff(vec![DiffRow::Removed("a".into()), DiffRow::Added("b".into())])
         );
     }
 
