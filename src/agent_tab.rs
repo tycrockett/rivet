@@ -44,7 +44,9 @@ use crate::{
         ToolStatus,
     },
     acpd::{AttachedSession, DaemonQueuedPrompt, DaemonStatus, ReplayItem},
+    git,
     icons::{self, ToolIcon},
+    parked_queue::{self, ParkedItem, QCommand, WalkAnswer, WalkState},
     state::{AgentStatus, Select, Shell},
     terminals,
     theme,
@@ -901,6 +903,13 @@ impl QuestionPrompt {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParkedOverlay {
+    List { items: Vec<ParkedItem> },
+    ConfirmClear { count: usize },
+    Notice(String),
+}
+
 #[derive(Clone)]
 struct LiveAgent {
     /// Dedicated reactive root for this session's lifetime so signals and
@@ -969,6 +978,14 @@ struct LiveAgent {
     started_at_ms: f64,
     /// True once the one-shot `/r` load dot-wave animation has been triggered.
     wave_played: Rc<Cell<bool>>,
+    /// Active sticky `/q` walk rendered as a borderless top extension of the composer.
+    parked_walk: Signal<Option<WalkState>>,
+    /// Transient `/q` composer header (`list`, `clear` confirmation, or one-line notice).
+    parked_overlay: Signal<Option<ParkedOverlay>>,
+    /// Open item count in this branch's `~/.claude/queue` file.
+    parked_count: Signal<usize>,
+    /// Queue file path to delete once a `/q plan` turn finishes without error or cancel.
+    pending_queue_clear: Rc<RefCell<Option<PathBuf>>>,
 }
 
 /// Picks the byte length of the next progressive slice to reveal from buffered
@@ -1508,8 +1525,13 @@ pub fn start(
                 follow_tail,
                 started_at_ms,
                 wave_played: Rc::new(Cell::new(false)),
+                parked_walk: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
+            refresh_parked_count_async(live.clone());
             spawn_event_loop(shell, id, live, rx);
         }
         Err(msg) => {
@@ -1558,6 +1580,10 @@ pub fn start(
                         follow_tail,
                         started_at_ms,
                         wave_played: Rc::new(Cell::new(true)),
+                        parked_walk: owner.run(|| signal(None)),
+                        parked_overlay: owner.run(|| signal(None)),
+                        parked_count: owner.run(|| signal(0)),
+                        pending_queue_clear: Rc::new(RefCell::new(None)),
                     },
                 )
             });
@@ -1652,7 +1678,13 @@ pub fn attach(
         follow_tail: Rc::new(Cell::new(true)),
         started_at_ms: nsh_core::time::unix_ms(),
         wave_played: Rc::new(Cell::new(true)),
+        parked_walk: owner.run(|| signal(None)),
+        parked_overlay: owner.run(|| signal(None)),
+        parked_count: owner.run(|| signal(0)),
+        pending_queue_clear: Rc::new(RefCell::new(None)),
     };
+
+    refresh_parked_count_async(live.clone());
 
     live.model.set(snapshot.model.clone());
     live.modes.set(snapshot.modes.clone());
@@ -2383,6 +2415,16 @@ fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<
             live.question.set(Some(QuestionPrompt::new(QuestionSource::ReplyPrompt, questions)));
         }
     }
+    if !was_replaying {
+        if let Some(queue_path) = live.pending_queue_clear.borrow_mut().take() {
+            if !had_error && !cancelled {
+                if let Err(err) = parked_queue::delete_file(&queue_path) {
+                    live.error.set(Some(err));
+                }
+                refresh_parked_count_async(live.clone());
+            }
+        }
+    }
     if live.status.get_untracked() != AgentStatus::Exited {
         live.status.set(AgentStatus::Idle);
         shell.update_agent(id, |a| a.status = AgentStatus::Idle);
@@ -2757,6 +2799,241 @@ fn exit_label(code: Option<i32>) -> String {
     code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
 }
 
+fn refresh_parked_count_async(live: LiveAgent) {
+    let cwd = live.cwd.clone();
+    let count_sig = live.parked_count;
+    spawn(async move {
+        let count = git::off_thread(move || {
+            let path = parked_queue::queue_file_for_cwd(&cwd);
+            parked_queue::read_items(&path).len()
+        })
+        .await;
+        count_sig.set(count);
+    });
+}
+
+fn latest_walk_source(live: &LiveAgent) -> Option<String> {
+    live.entries.with_untracked(|entries| {
+        entries
+            .iter()
+            .rev()
+            .find_map(|e| match e.kind {
+                EntryKind::Assistant { text, .. } => {
+                    let t = text.get_untracked();
+                    (!t.trim().is_empty()).then_some(t)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                entries.iter().rev().find_map(|e| match e.kind {
+                    EntryKind::User { text, .. } => {
+                        let t = text.get_untracked();
+                        (!t.trim().is_empty()).then_some(t)
+                    }
+                    _ => None,
+                })
+            })
+    })
+}
+
+fn open_parked_list(live: &LiveAgent) {
+    let path = parked_queue::queue_file_for_cwd(&live.cwd);
+    let items = parked_queue::read_items(&path);
+    live.parked_count.set(items.len());
+    if items.is_empty() {
+        live.parked_overlay.set(Some(ParkedOverlay::Notice("Queue empty.".into())));
+    } else {
+        live.parked_overlay.set(Some(ParkedOverlay::List { items }));
+    }
+}
+
+fn toggle_parked_list(live: &LiveAgent) {
+    let showing_list = live
+        .parked_overlay
+        .with_untracked(|o| matches!(o, Some(ParkedOverlay::List { .. })));
+    if showing_list {
+        live.parked_overlay.set(None);
+    } else {
+        open_parked_list(live);
+    }
+}
+
+fn remove_parked_item(live: &LiveAgent, index: usize) {
+    let path = parked_queue::queue_file_for_cwd(&live.cwd);
+    match parked_queue::remove_item_at(&path, index) {
+        Ok(items) => {
+            live.parked_count.set(items.len());
+            if items.is_empty() {
+                live.parked_overlay.set(None);
+            } else {
+                live.parked_overlay.set(Some(ParkedOverlay::List { items }));
+            }
+        }
+        Err(err) => live.error.set(Some(err)),
+    }
+}
+
+fn confirm_clear_parked(live: &LiveAgent) {
+    let path = parked_queue::queue_file_for_cwd(&live.cwd);
+    match parked_queue::clear_file(&path) {
+        Ok(()) => {
+            live.parked_count.set(0);
+            live.parked_overlay.set(Some(ParkedOverlay::Notice("Queue cleared.".into())));
+        }
+        Err(err) => live.error.set(Some(err)),
+    }
+}
+
+fn start_parked_plan(shell: Shell, id: u64, live: &LiveAgent) {
+    live.parked_walk.set(None);
+    live.parked_overlay.set(None);
+    if live.status.get_untracked() == AgentStatus::Exited {
+        live.parked_overlay
+            .set(Some(ParkedOverlay::Notice("Session exited — cannot plan queue.".into())));
+        return;
+    }
+    let path = parked_queue::queue_file_for_cwd(&live.cwd);
+    let items = parked_queue::read_items(&path);
+    live.parked_count.set(items.len());
+    if items.is_empty() {
+        live.parked_overlay.set(Some(ParkedOverlay::Notice("Queue empty.".into())));
+        return;
+    }
+    let plan_mode_id = live.modes.with_untracked(|m| {
+        m.as_ref().and_then(|sm| {
+            sm.available
+                .iter()
+                .find(|opt| opt.id.eq_ignore_ascii_case("plan") || opt.name.eq_ignore_ascii_case("plan"))
+                .map(|opt| opt.id.clone())
+        })
+    });
+    let in_plan_mode = if let Some(mode_id) = plan_mode_id {
+        set_mode(live, &mode_id);
+        true
+    } else {
+        false
+    };
+    let prompt = parked_queue::build_plan_prompt(&items, in_plan_mode);
+    *live.pending_queue_clear.borrow_mut() = Some(path);
+    let status = live.status.get_untracked();
+    let direct_send = status == AgentStatus::Idle;
+    live.submit_pulse.update(|(n, direct)| {
+        *n = n.wrapping_add(1);
+        *direct = direct_send;
+    });
+    if direct_send {
+        if send_prompt_with_attachments(shell, id, &prompt, Vec::new()).is_err() {
+            live.pending_queue_clear.borrow_mut().take();
+        }
+    } else {
+        enqueue_prompt(live, prompt, Vec::new());
+    }
+}
+
+fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, has_attachments: bool) -> bool {
+    if has_attachments {
+        return false;
+    }
+    let Some(plain) = composer_single_plain_text(live) else {
+        return false;
+    };
+    let in_walk = live.parked_walk.with_untracked(Option::is_some);
+    let Some(cmd) = parked_queue::parse_command(&plain, in_walk) else {
+        return false;
+    };
+    clear_composer(live, true);
+    match cmd {
+        QCommand::Walk { pasted } => {
+            if pasted.is_none() && in_walk {
+                live.parked_overlay.set(None);
+                live.parked_walk.update(|w| {
+                    if let Some(state) = w.as_mut() {
+                        state.expanded = !state.expanded;
+                    }
+                });
+                return true;
+            }
+            let source = pasted.or_else(|| latest_walk_source(live));
+            let items = source
+                .as_deref()
+                .map(parked_queue::split_walk_items)
+                .unwrap_or_default();
+            if items.is_empty() {
+                open_parked_list(live);
+            } else {
+                live.parked_overlay.set(None);
+                live.parked_walk.set(Some(WalkState::new(items)));
+            }
+        }
+        QCommand::List => {
+            open_parked_list(live);
+        }
+        QCommand::Clear => {
+            let path = parked_queue::queue_file_for_cwd(&live.cwd);
+            let count = parked_queue::read_items(&path).len();
+            live.parked_count.set(count);
+            if count == 0 {
+                live.parked_overlay.set(Some(ParkedOverlay::Notice("Queue empty.".into())));
+            } else {
+                live.parked_overlay.set(Some(ParkedOverlay::ConfirmClear { count }));
+            }
+        }
+        QCommand::Plan => {
+            start_parked_plan(shell, id, live);
+        }
+        QCommand::Add(desc) => {
+            let walk_item = live
+                .parked_walk
+                .with_untracked(|w| w.as_ref().and_then(|s| s.current().map(|i| i.raw.clone())));
+            let ctx = parked_queue::harvest_walk_context(&desc, walk_item.as_deref());
+            let path = parked_queue::queue_file_for_cwd(&live.cwd);
+            if let Err(err) = parked_queue::append_item(&path, &desc, ctx.as_deref()) {
+                live.error.set(Some(err));
+                return true;
+            }
+            live.parked_count.set(parked_queue::read_items(&path).len());
+            if in_walk {
+                let mut done_count = None;
+                live.parked_walk.update(|w| {
+                    if let Some(state) = w.as_mut() {
+                        done_count = state.record_and_advance(WalkAnswer::Queued(desc.clone()));
+                    }
+                });
+                if let Some(n) = done_count {
+                    live.parked_walk.set(None);
+                    live.parked_overlay
+                        .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
+                } else {
+                    live.parked_overlay.set(None);
+                }
+            } else {
+                live.parked_overlay
+                    .set(Some(ParkedOverlay::Notice(format!("Queued: {desc}"))));
+            }
+        }
+        QCommand::WalkSkip => {
+            let mut done_count = None;
+            live.parked_walk.update(|w| {
+                if let Some(state) = w.as_mut() {
+                    done_count = state.record_and_advance(WalkAnswer::Skipped);
+                }
+            });
+            if let Some(n) = done_count {
+                live.parked_walk.set(None);
+                live.parked_overlay
+                    .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
+            } else {
+                live.parked_overlay.set(None);
+            }
+        }
+        QCommand::WalkEnd => {
+            live.parked_walk.set(None);
+            live.parked_overlay.set(None);
+        }
+    }
+    true
+}
+
 fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     let status = live.status.get_untracked();
     if status == AgentStatus::Permission {
@@ -2772,13 +3049,22 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
             }
         }
     }
+    let attachments = live.attachments.get_untracked();
+    if try_handle_parked_command(shell, id, live, !attachments.is_empty()) {
+        return;
+    }
     if status == AgentStatus::Exited {
         return;
     }
     let text = serialize_composer(live);
-    let attachments = live.attachments.get_untracked();
     if text.is_empty() && attachments.is_empty() {
         return;
+    }
+    if live
+        .parked_overlay
+        .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(_))))
+    {
+        live.parked_overlay.set(None);
     }
     clear_composer(live, true);
     live.attachments.set(Vec::new());
@@ -9310,6 +9596,352 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
 
 /// Floating dark composer box + semantic block cards + inline attachments
 /// + circular send/stop button + Bolt block caret matching `src/hub/palette/`.
+fn parked_queue_header(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
+    let walk_sig = live.parked_walk;
+    let overlay_sig = live.parked_overlay;
+    let cwd = live.cwd.clone();
+
+    dynamic(move || {
+        if let Some(overlay) = overlay_sig.get() {
+            let el: AnyElement = match overlay {
+                ParkedOverlay::Notice(msg) => view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px(px(10.0))
+                    .pt(px(6.0))
+                    .pb(px(2.0))
+                    .cursor_pointer()
+                    .on_press(move || overlay_sig.set(None))
+                    .child(
+                        text(msg)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(muted()),
+                    )
+                    .into_element(),
+                ParkedOverlay::ConfirmClear { count } => {
+                    let live_clear = live.clone();
+                    let noun = if count == 1 { "item" } else { "items" };
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px(px(10.0))
+                        .pt(px(6.0))
+                        .pb(px(4.0))
+                        .child(
+                            text(format!("Clear {count} queued {noun}?"))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(rgb(FG)),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .flex_shrink_0()
+                                .child(
+                                    view()
+                                        .cursor_pointer()
+                                        .on_press(move || confirm_clear_parked(&live_clear))
+                                        .child(
+                                            text("clear")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(error_tone()),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .cursor_pointer()
+                                        .on_press(move || overlay_sig.set(None))
+                                        .child(text("cancel").text_size(px(12.0)).text_color(muted())),
+                                ),
+                        )
+                        .into_element()
+                }
+                ParkedOverlay::List { items } => {
+                    let live_plan = live.clone();
+                    let count = items.len();
+                    let mut list = view().w_full().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).gap(px(8.0));
+                    list = list.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                text(format!("{count} queued"))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(faint()),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .flex_shrink_0()
+                                    .child(
+                                        view()
+                                            .cursor_pointer()
+                                            .on_press(move || start_parked_plan(shell, id, &live_plan))
+                                            .child(
+                                                text("plan")
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(muted()),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                overlay_sig.set(Some(ParkedOverlay::ConfirmClear { count }))
+                                            })
+                                            .child(text("clear").text_size(px(11.5)).text_color(faint())),
+                                    )
+                                    .child(
+                                        view()
+                                            .cursor_pointer()
+                                            .on_press(move || overlay_sig.set(None))
+                                            .child(text("×").text_size(px(13.0)).text_color(faint())),
+                                    ),
+                            ),
+                    );
+                    for (idx, item) in items.into_iter().enumerate() {
+                        let live_rm = live.clone();
+                        let mut item_col = view().w_full().gap(px(2.0)).child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    text(format!("{}.", idx + 1))
+                                        .w(px(20.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(faint()),
+                                )
+                                .child(
+                                    text(item.description.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(FG)),
+                                )
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .cursor_pointer()
+                                        .on_press(move || remove_parked_item(&live_rm, idx))
+                                        .child(text("×").text_size(px(12.0)).text_color(faint())),
+                                ),
+                        );
+                        if let Some(ctx) = item.display_context() {
+                            let target = item
+                                .context_ref
+                                .as_deref()
+                                .and_then(|r| parse_file_target(r, &cwd));
+                            if let Some((path, line, col)) = target {
+                                let cwd_open = cwd.clone();
+                                item_col = item_col.child(
+                                    view()
+                                        .w_full()
+                                        .pl(px(28.0))
+                                        .cursor_pointer()
+                                        .on_press(move || open_file_in_rivet(shell, &cwd_open, &path, line, col))
+                                        .child(
+                                            text(ctx)
+                                                .text_size(px(11.5))
+                                                .line_height(px(16.0))
+                                                .text_color(muted()),
+                                        ),
+                                );
+                            } else {
+                                item_col = item_col.child(
+                                    view().w_full().pl(px(28.0)).child(
+                                        text(ctx)
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.0))
+                                            .text_color(muted()),
+                                    ),
+                                );
+                            }
+                        }
+                        list = list.child(item_col);
+                    }
+                    scroll().w_full().max_h(px(260.0)).child(list).into_element()
+                }
+            };
+            return Some(el);
+        }
+
+        let walk = walk_sig.get()?;
+        let total = walk.items.len();
+        if total == 0 {
+            return None;
+        }
+
+        if !walk.expanded {
+            let idx = walk.cursor.min(total - 1);
+            let item = &walk.items[idx];
+            let mut body = view()
+                .w_full()
+                .px(px(10.0))
+                .pt(px(6.0))
+                .pb(px(4.0))
+                .gap(px(4.0))
+                .cursor_pointer()
+                .on_press(move || {
+                    walk_sig.update(|w| {
+                        if let Some(state) = w.as_mut() {
+                            state.expanded = true;
+                        }
+                    });
+                })
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            text(format!("{}/{total}", idx + 1))
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(faint()),
+                        )
+                        .child(
+                            text(item.raw.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .text_color(rgb(FG)),
+                        ),
+                );
+            if let Some(ans) = item.answer.as_ref() {
+                body = body.child(walk_answer_line(ans));
+            }
+            return Some(body.into_element());
+        }
+
+        let mut list = view().w_full().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).gap(px(10.0));
+        for (idx, item) in walk.items.iter().enumerate() {
+            let is_current = idx == walk.cursor;
+            let is_skipped = matches!(item.answer, Some(WalkAnswer::Skipped));
+            let mut row = view()
+                .w_full()
+                .gap(px(3.0))
+                .cursor_pointer()
+                .on_press(move || {
+                    walk_sig.update(|w| {
+                        if let Some(state) = w.as_mut() {
+                            if state.cursor == idx {
+                                state.expanded = false;
+                            } else {
+                                state.cursor = idx;
+                            }
+                        }
+                    });
+                })
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            text(format!("{}/{total}", idx + 1))
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .font_weight(if is_current { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                .text_color(if is_current { muted() } else { faint() }),
+                        )
+                        .child(
+                            text(item.raw.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(if is_current { px(13.0) } else { px(12.5) })
+                                .line_height(if is_current { px(19.0) } else { px(18.0) })
+                                .font_weight(if is_current { FontWeight::BOLD } else { FontWeight::NORMAL })
+                                .text_color(if is_current {
+                                    rgb(FG)
+                                } else if is_skipped {
+                                    faint()
+                                } else {
+                                    muted()
+                                }),
+                        ),
+                );
+            if let Some(ans) = item.answer.as_ref() {
+                row = row.child(walk_answer_line(ans));
+            }
+            list = list.child(row);
+        }
+        Some(scroll().w_full().max_h(px(260.0)).child(list).into_element())
+    })
+}
+
+fn walk_answer_line(answer: &WalkAnswer) -> View {
+    match answer {
+        WalkAnswer::Queued(desc) => view().w_full().pl(px(28.0)).child(
+            text(desc.clone())
+                .text_size(px(12.0))
+                .line_height(px(17.0))
+                .text_color(muted()),
+        ),
+        WalkAnswer::Skipped => view().w_full().pl(px(28.0)).child(
+            text("skipped")
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(faint()),
+        ),
+    }
+}
+
+fn client_slash_commands(in_walk: bool) -> Vec<SlashCommand> {
+    let mut out = vec![SlashCommand {
+        name: "q".into(),
+        description: "Park an item for later, or walk a list one item at a time".into(),
+        hint: Some("[description | list | plan | clear]".into()),
+    }];
+    if in_walk {
+        out.push(SlashCommand {
+            name: "end".into(),
+            description: "End the active /q walk".into(),
+            hint: None,
+        });
+    }
+    out
+}
+
+fn merged_slash_commands(server_cmds: &[SlashCommand], in_walk: bool) -> Vec<SlashCommand> {
+    let mut merged: Vec<SlashCommand> = server_cmds.to_vec();
+    for local in client_slash_commands(in_walk) {
+        if !merged.iter().any(|c| c.name.eq_ignore_ascii_case(&local.name)) {
+            merged.push(local);
+        }
+    }
+    merged
+}
+
 fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let composer_h = signal(88.0_f32);
     let focused_seg = signal(None::<u64>);
@@ -9332,11 +9964,30 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let commands = live.commands;
     let status = live.status;
     let question = live.question;
+    let parked_walk = live.parked_walk;
+    let parked_overlay = live.parked_overlay;
+    let parked_count = live.parked_count;
     let submit_pulse = live.submit_pulse;
     let cwd_for_keys = live.cwd.clone();
     let cwd_for_queue_keys = live.cwd.clone();
+    let cwd_for_branch = live.cwd.clone();
+    let branch_live = live.clone();
     let hub_ctx = use_context::<crate::hub::Hub>();
     let initial_focus_id = segments.with_untracked(|segs| segs.last().map(|s| s.id));
+
+    {
+        let last_branch: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        effect(move || {
+            let cur_branch = shell
+                .statuses
+                .with(|m| m.get(&cwd_for_branch).map(|s| s.branch.clone()));
+            let mut prev = last_branch.borrow_mut();
+            if *prev != cur_branch {
+                *prev = cur_branch;
+                refresh_parked_count_async(branch_live.clone());
+            }
+        });
+    }
 
     // Tactile submit feedback: brief accent glow across the composer and a
     // crisp button scale pulse whenever a prompt is sent or queued.
@@ -9393,7 +10044,11 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             }
         })?;
         let at = byte_of(&v, focused_selection.get().0).min(v.len());
-        commands.with(|cmds| slash_suggestions(&v, at, cmds))
+        let in_walk = parked_walk.with(Option::is_some);
+        commands.with(|cmds| {
+            let merged = merged_slash_commands(cmds, in_walk);
+            slash_suggestions(&v, at, &merged)
+        })
     });
     let open = computed(move || {
         let m = menu.get()?;
@@ -9519,6 +10174,14 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                 mode_menu_open.set(false);
             } else if let Some(m) = open.get_untracked() {
                 dismissed.set(Some(m.from));
+            } else if esc_live.parked_overlay.with_untracked(Option::is_some) {
+                esc_live.parked_overlay.set(None);
+            } else if esc_live.parked_walk.with_untracked(|w| w.as_ref().is_some_and(|s| s.expanded)) {
+                esc_live.parked_walk.update(|w| {
+                    if let Some(state) = w.as_mut() {
+                        state.expanded = false;
+                    }
+                });
             } else if question.with_untracked(Option::is_some) {
                 dismiss_question(shell, id, &esc_live);
             } else if matches!(status.get_untracked(), AgentStatus::Running | AgentStatus::Permission)
@@ -9570,6 +10233,8 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         handle_escape,
         initial_focus_id,
     };
+    let parked_header_live = live.clone();
+    let parked_chip_live = live.clone();
     let stop_live = live;
 
     let has_draft = move || composer_has_draft(segments, attachments);
@@ -9958,6 +10623,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                         })),
                 )
         }))
+        .child(parked_queue_header(shell, id, parked_header_live))
         .child(
             scroll()
                 .w_full()
@@ -10050,7 +10716,34 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                                     ),
                             )
                         }))
-                        .child(context_usage_chip(usage, model)),
+                        .child(context_usage_chip(usage, model))
+                        .child(dynamic(move || {
+                            let count = parked_count.get();
+                            if count == 0 {
+                                return None;
+                            }
+                            let live_chip = parked_chip_live.clone();
+                            let active = parked_overlay.with(|o| matches!(o, Some(ParkedOverlay::List { .. })));
+                            Some(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_full()
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .bg(if active { rgba(0xffffff38) } else { rgba(0xffffff1a) })
+                                    .hover(|s| s.bg(rgba(0xffffff2e)))
+                                    .cursor_pointer()
+                                    .on_press(move || toggle_parked_list(&live_chip))
+                                    .child(
+                                        text(format!("q · {count}"))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if active { rgb(FG) } else { muted() }),
+                                    ),
+                            )
+                        })),
                 )
                 .child(
                     view()
@@ -12750,6 +13443,10 @@ Which loader style do you want on the card?
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    parked_walk: owner.run(|| signal(None)),
+                    parked_overlay: owner.run(|| signal(None)),
+                    parked_count: owner.run(|| signal(0)),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
                 };
 
                 // 1. Typing `$role ` at start creates [Block(role), Text("")], focusing role.
@@ -13188,6 +13885,10 @@ Which loader style do you want on the card?
                 follow_tail: Rc::new(Cell::new(true)),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
+                parked_walk: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live.clone()));
             TEST_LIVE.with(|c| *c.borrow_mut() = Some(live));
@@ -13436,6 +14137,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    parked_walk: owner.run(|| signal(None)),
+                    parked_overlay: owner.run(|| signal(None)),
+                    parked_count: owner.run(|| signal(0)),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
                 };
 
                 let mk_tool = |name: &str| {
@@ -13552,6 +14257,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    parked_walk: owner.run(|| signal(None)),
+                    parked_overlay: owner.run(|| signal(None)),
+                    parked_count: owner.run(|| signal(0)),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
                 };
 
                 let raw_ask_input = serde_json::json!({
@@ -13758,6 +14467,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         follow_tail: Rc::new(Cell::new(true)),
                         started_at_ms: 0.0,
                         wave_played: Rc::new(Cell::new(true)),
+                        parked_walk: signal(None),
+                        parked_overlay: signal(None),
+                        parked_count: signal(0),
+                        pending_queue_clear: Rc::new(RefCell::new(None)),
                     }
                 });
 
@@ -13842,6 +14555,187 @@ Active phase 2/2 \"Verify & Push\" (0/2).
             })),
         }))
         .expect("keyboard navigation test passes");
+    }
+
+    #[test]
+    fn merged_slash_commands_injects_q_and_end_without_duplicating_server_entries() {
+        let server = vec![
+            SlashCommand {
+                name: "q".into(),
+                description: "from server".into(),
+                hint: None,
+            },
+            SlashCommand {
+                name: "orient".into(),
+                description: "map architecture".into(),
+                hint: None,
+            },
+        ];
+        let idle_cmds = merged_slash_commands(&server, false);
+        assert_eq!(idle_cmds.iter().filter(|c| c.name == "q").count(), 1);
+        assert!(!idle_cmds.iter().any(|c| c.name == "end"));
+
+        let walk_cmds = merged_slash_commands(&[], true);
+        assert!(walk_cmds.iter().any(|c| c.name == "q"));
+        assert!(walk_cmds.iter().any(|c| c.name == "end"));
+    }
+
+    #[test]
+    fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+
+        let tmp_root = std::env::temp_dir().join(format!("rivet-agent-q-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let tmp_root_run = tmp_root.clone();
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                parked_queue::set_test_queue_root(Some(tmp_root_run.clone()));
+                let owner = Owner::detached();
+                let shell = owner.run(|| Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                let live = owner.run(|| {
+                    let assistant_text = signal(
+                        "Found 2 issues:\n- `src/retry.rs:42` skips timestamp write\n- stale flag in `src/flags.rs:10`"
+                            .to_owned(),
+                    );
+                    LiveAgent {
+                        owner,
+                        agent_name: signal("Claude".into()),
+                        harness: "claude".into(),
+                        cwd: "/tmp".into(),
+                        client: None,
+                        entries: signal(vec![ThreadEntry {
+                            key: 1,
+                            kind: EntryKind::Assistant {
+                                text: assistant_text,
+                                streaming: signal(false),
+                            },
+                        }]),
+                        tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                        permission: signal(None),
+                        question: signal(None),
+                        pending_ask_input: Rc::new(RefCell::new(None)),
+                        turn_had_ask_tool: Rc::new(Cell::new(false)),
+                        turn_had_elicitation: Rc::new(Cell::new(false)),
+                        answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                        pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                        turn_pr_refreshed: Rc::new(Cell::new(false)),
+                        last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                        error: signal(None),
+                        composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                        attachments: signal(Vec::new()),
+                        queued_prompts: signal(Vec::new()),
+                        queue_nav: signal(None),
+                        supports_steering: signal(false),
+                        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                        submit_pulse: signal((0, true)),
+                        pending_focus: signal(None),
+                        next_image_num: Rc::new(Cell::new(1)),
+                        status: signal(AgentStatus::Idle),
+                        model: signal(None),
+                        modes: signal(None),
+                        usage: signal(None),
+                        applied_default_mode: Rc::new(Cell::new(false)),
+                        commands: signal(Vec::new()),
+                        follow_tail: Rc::new(Cell::new(true)),
+                        started_at_ms: 0.0,
+                        wave_played: Rc::new(Cell::new(true)),
+                        parked_walk: signal(None),
+                        parked_overlay: signal(None),
+                        parked_count: signal(0),
+                        pending_queue_clear: Rc::new(RefCell::new(None)),
+                    }
+                });
+
+                // 1. Bare `/q` splits the latest assistant list into a collapsed 1-at-a-time walk.
+                set_composer_plain_text(&live, "/q".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, false));
+                let walk = live.parked_walk.get_untracked().expect("walk started");
+                assert_eq!(walk.items.len(), 2);
+                assert_eq!(walk.cursor, 0);
+                assert!(!walk.expanded);
+
+                // 2. Strict mode: plain follow-up question passes through to ACP without moving cursor.
+                set_composer_plain_text(&live, "why does retry skip the timestamp?".into(), false);
+                assert!(!try_handle_parked_command(shell, 1, &live, false));
+                assert_eq!(live.parked_walk.get_untracked().unwrap().cursor, 0);
+
+                // 3. `/q <note>` queues the item, records the answer under item 0, and advances to item 1.
+                set_composer_plain_text(&live, "/q write timestamp on retry".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert_eq!(live.parked_count.get_untracked(), 1);
+                let walk = live.parked_walk.get_untracked().expect("walk still active");
+                assert_eq!(walk.cursor, 1);
+                assert_eq!(
+                    walk.items[0].answer,
+                    Some(WalkAnswer::Queued("write timestamp on retry".into()))
+                );
+
+                // 4. `skip` marks item 1 skipped and finishes the walk with a summary notice.
+                set_composer_plain_text(&live, "skip".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert!(live.parked_walk.get_untracked().is_none());
+                assert_eq!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::Notice("Done — 1 queued.".into()))
+                );
+
+                // 5. `/q list` loads the persisted item and `/q clear` asks confirmation before truncating.
+                set_composer_plain_text(&live, "/q list".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert!(matches!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::List { ref items }) if items.len() == 1
+                ));
+                set_composer_plain_text(&live, "/q clear".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert_eq!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::ConfirmClear { count: 1 })
+                );
+                confirm_clear_parked(&live);
+                assert_eq!(live.parked_count.get_untracked(), 0);
+
+                parked_queue::set_test_queue_root(None);
+                let _ = std::fs::remove_dir_all(&tmp_root_run);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("parked q strict walk test passes");
     }
 
 }

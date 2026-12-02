@@ -22,6 +22,7 @@ mod kitty;
 mod mcp;
 mod notes;
 mod panes;
+mod parked_queue;
 mod ports;
 mod pr_bar;
 mod paths;
