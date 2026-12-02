@@ -12,6 +12,7 @@ use crate::{
         fleet::{self, DEFAULT_AGENT_COMMAND},
     },
     keybindings,
+    mcp,
     state::Shell,
     theme::{self, lighten},
 };
@@ -67,6 +68,7 @@ pub fn settings_view(shell: Shell) -> AnyElement {
                 ))
                 .child(acp_args_editor(shell))
                 .child(acp_modes_editor(shell))
+                .child(acp_mcp_editor(shell))
                 .child(view().h(px(24.0)))
                 .child(category("Keybindings"))
                 .child(row(
@@ -245,6 +247,206 @@ fn acp_modes_editor(shell: Shell) -> impl IntoElement {
         acp::default_modes_of,
         acp::set_default_mode,
     )
+}
+
+/// ACP MCP servers editor (`mcp.json`): quick-add stdio commands or HTTP URLs,
+/// toggle or remove entries, or open `mcp.json` directly for env/headers/SSE.
+fn acp_mcp_editor(shell: Shell) -> impl IntoElement {
+    let rev = signal(0_u64);
+    let new_name = signal(String::new());
+    let new_target = signal(String::new());
+    let err_msg = signal(None::<String>);
+
+    let add_entry = std::rc::Rc::new(move || {
+        let name = new_name.get_untracked();
+        let target = new_target.get_untracked();
+        if name.trim().is_empty() || target.trim().is_empty() {
+            return;
+        }
+        match mcp::config::add_quick(&name, &target) {
+            Ok(()) => {
+                new_name.set(String::new());
+                new_target.set(String::new());
+                err_msg.set(None);
+                rev.update(|n| *n += 1);
+            }
+            Err(e) => err_msg.set(Some(e)),
+        }
+    });
+    let add_on_submit = add_entry.clone();
+    let add_on_press = add_entry.clone();
+
+    view()
+        .max_w(px(448.0))
+        .py_2()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text("ACP MCP servers")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || color(theme::current().vars.fg)),
+                        )
+                        .child(
+                            text("MCP servers passed to ACP agents on session start (stdio command or HTTP/SSE URL). Open mcp.json for env, headers, or harness filters")
+                                .text_xs()
+                                .mt(px(2.0))
+                                .text_color(move || color(theme::current().vars.fg_muted).opacity(0.7)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink(0.0)
+                        .child(button("↻", move || {
+                            err_msg.set(None);
+                            rev.update(|n| *n += 1);
+                        }))
+                        .child(button("Open mcp.json", move || match mcp::config::ensure_file() {
+                            Ok(path) => shell.open_editable(shell.directory(), path.to_string_lossy().into_owned()),
+                            Err(e) => err_msg.set(Some(format!("Could not open {}: {e}", mcp::config::FILE))),
+                        })),
+                ),
+        )
+        .child(dynamic(move || {
+            let _ = rev.get();
+            let servers = mcp::config::load();
+            if servers.is_empty() {
+                return None;
+            }
+            let mut list = view().gap_1();
+            for entry in servers {
+                let name_toggle = entry.name.clone();
+                let name_del = entry.name.clone();
+                let enabled = entry.enabled;
+                let transport = entry.config.transport_label();
+                let summary = entry.config.summary();
+                let harness_note = (!entry.harnesses.is_empty()).then(|| format!(" [{}]", entry.harnesses.join(", ")));
+                list = list.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .py(px(2.0))
+                        .child(toggle(
+                            move || enabled,
+                            move || match mcp::config::set_enabled(&name_toggle, !enabled) {
+                                Ok(()) => {
+                                    err_msg.set(None);
+                                    rev.update(|n| *n += 1);
+                                }
+                                Err(e) => err_msg.set(Some(e)),
+                            },
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            text(entry.name)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || color(theme::current().vars.fg)),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{transport}{}",
+                                                harness_note.as_deref().unwrap_or("")
+                                            ))
+                                            .text_size(px(10.0))
+                                            .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
+                                        ),
+                                )
+                                .child(
+                                    text(summary)
+                                        .number_of_lines(1)
+                                        .text_size(px(11.0))
+                                        .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
+                                ),
+                        )
+                        .child(button("×", move || match mcp::config::remove(&name_del) {
+                            Ok(()) => {
+                                err_msg.set(None);
+                                rev.update(|n| *n += 1);
+                            }
+                            Err(e) => err_msg.set(Some(e)),
+                        })),
+                );
+            }
+            Some(list)
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    input()
+                        .value(move || new_name.get())
+                        .on_change(move |t: &str| new_name.set(t.to_owned()))
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit({
+                            let add = add_entry;
+                            move |_: &str| add()
+                        })
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("name (e.g. context7)")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .text_size(px(12.0))
+                        .w(px(130.0))
+                        .flex_shrink(0.0)
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border))
+                        .bg(move || color(theme::current().vars.bg_widget)),
+                )
+                .child(
+                    input()
+                        .value(move || new_target.get())
+                        .on_change(move |t: &str| new_target.set(t.to_owned()))
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit(move |_: &str| add_on_submit())
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("command or https://... URL")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .text_size(px(12.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border))
+                        .bg(move || color(theme::current().vars.bg_widget)),
+                )
+                .child(button("Add", move || add_on_press())),
+        )
+        .child(dynamic(move || {
+            let msg = err_msg.get()?;
+            Some(text(msg).text_xs().text_color(move || color(theme::current().vars.error)))
+        }))
 }
 
 /// Shared key→value editor for per-harness Settings maps (`acpArgs`, `acpModes`).

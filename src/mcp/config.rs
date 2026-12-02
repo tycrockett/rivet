@@ -1,0 +1,521 @@
+//! User-configured MCP servers passed to ACP agents on `session/new` and
+//! `session/load`, stored in `mcp.json` under Rivet's data directory in the
+//! standard `{ "mcpServers": { "<name>": { ... } } }` format.
+
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde_json::{Map, Value, json};
+
+use crate::{
+    acp::{McpServerConfig, harness_key},
+    settings,
+};
+
+pub const FILE: &str = "mcp.json";
+
+/// One configured MCP server entry read from `mcp.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredMcpServer {
+    pub name: String,
+    pub enabled: bool,
+    pub harnesses: Vec<String>,
+    pub config: McpServerConfig,
+}
+
+/// Path to Rivet's ACP MCP config file (`<data_dir>/mcp.json`).
+pub fn path() -> PathBuf {
+    settings::data_dir().join(FILE)
+}
+
+/// Ensures `mcp.json` exists with a valid starter object so the Settings tab
+/// can open it directly in Rivet's editor.
+pub fn ensure_file() -> io::Result<PathBuf> {
+    let p = path();
+    if !p.exists() {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, "{\n  \"mcpServers\": {}\n}\n")?;
+    }
+    Ok(p)
+}
+
+/// Loads all valid MCP server entries from Rivet's `mcp.json`.
+pub fn load() -> Vec<ConfiguredMcpServer> {
+    load_from(&path())
+}
+
+/// Builds the full list of ACP MCP servers for tab `tab_id` running `harness`:
+/// Rivet's built-in `rivet` HTTP server first, followed by enabled servers from
+/// `mcp.json` matching `harness` (skipping any duplicate `"rivet"` entry).
+pub fn servers_for_tab(tab_id: u64, harness: &str) -> Vec<McpServerConfig> {
+    servers_for_tab_from(&path(), tab_id, harness)
+}
+
+fn servers_for_tab_from(config_path: &Path, tab_id: u64, harness: &str) -> Vec<McpServerConfig> {
+    let target_harness = harness_key(harness);
+    let mut out = vec![super::acp_server_for_tab(tab_id)];
+    let mut seen: HashSet<String> = HashSet::from(["rivet".to_owned()]);
+    for entry in load_from(config_path) {
+        if !entry.enabled {
+            continue;
+        }
+        if !entry.harnesses.is_empty() && !entry.harnesses.iter().any(|h| h == &target_harness) {
+            continue;
+        }
+        if seen.insert(entry.name) {
+            out.push(entry.config);
+        }
+    }
+    out
+}
+
+fn load_from(config_path: &Path) -> Vec<ConfiguredMcpServer> {
+    let Ok(text) = fs::read_to_string(config_path) else {
+        return Vec::new();
+    };
+    parse_mcp_json(&text)
+}
+
+pub(crate) fn parse_mcp_json(text: &str) -> Vec<ConfiguredMcpServer> {
+    let Ok(root) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let Some(map) = root.get("mcpServers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (raw_name, val) in map {
+        if let Some(entry) = parse_entry(raw_name, val) {
+            out.push(entry);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn parse_entry(raw_name: &str, val: &Value) -> Option<ConfiguredMcpServer> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let obj = val.as_object()?;
+    let disabled = obj.get("disabled").and_then(Value::as_bool) == Some(true);
+    let enabled = !disabled && obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let harnesses: Vec<String> = obj
+        .get("harnesses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(harness_key)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let transport = obj
+        .get("type")
+        .or_else(|| obj.get("transport"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let config = if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let headers = parse_pairs(obj.get("headers"));
+        if transport.as_deref() == Some("sse") {
+            McpServerConfig::Sse { name: name.to_owned(), url: url.to_owned(), headers }
+        } else {
+            McpServerConfig::Http { name: name.to_owned(), url: url.to_owned(), headers }
+        }
+    } else if let Some(command) = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let args: Vec<String> = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let env = parse_pairs(obj.get("env"));
+        McpServerConfig::Stdio {
+            name: name.to_owned(),
+            command: command.to_owned(),
+            args,
+            env,
+        }
+    } else {
+        return None;
+    };
+
+    Some(ConfiguredMcpServer {
+        name: name.to_owned(),
+        enabled,
+        harnesses,
+        config,
+    })
+}
+
+/// Parses `env` or `headers` from either a JSON object (`{ "K": "V" }`) or an
+/// ACP array (`[{ "name": "K", "value": "V" }]`).
+fn parse_pairs(value: Option<&Value>) -> Vec<(String, String)> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    if let Some(obj) = v.as_object() {
+        let mut pairs: Vec<(String, String)> = obj
+            .iter()
+            .filter_map(|(k, val)| {
+                let key = k.trim();
+                if key.is_empty() {
+                    return None;
+                }
+                let s = match val {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => return None,
+                };
+                Some((key.to_owned(), s))
+            })
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        return pairs;
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|item| {
+                let key = item.get("name")?.as_str()?.trim();
+                let val = item.get("value")?.as_str()?;
+                (!key.is_empty()).then(|| (key.to_owned(), val.to_owned()))
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn read_root_object(config_path: &Path) -> Result<Map<String, Value>, String> {
+    if !config_path.exists() {
+        return Ok(Map::new());
+    }
+    let text = fs::read_to_string(config_path).map_err(|e| format!("Could not read {FILE}: {e}"))?;
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let val: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid JSON in {FILE}: {e}"))?;
+    val.as_object()
+        .cloned()
+        .ok_or_else(|| format!("{FILE} root must be a JSON object"))
+}
+
+fn write_root_object(config_path: &Path, root: &Map<String, Value>) -> Result<(), String> {
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Could not create config dir: {e}"))?;
+    }
+    let mut text = serde_json::to_string_pretty(&Value::Object(root.clone()))
+        .map_err(|e| format!("Could not serialize {FILE}: {e}"))?;
+    text.push('\n');
+    let tmp = config_path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("Could not write {FILE}: {e}"))?;
+    fs::rename(&tmp, config_path).map_err(|e| format!("Could not save {FILE}: {e}"))?;
+    Ok(())
+}
+
+fn update_servers(
+    config_path: &Path,
+    f: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut root = read_root_object(config_path)?;
+    let entry = root.entry("mcpServers").or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    let map = entry.as_object_mut().expect("ensured object");
+    f(map)?;
+    write_root_object(config_path, &root)
+}
+
+/// Splits a shell-style command string into `(command, args)`, honoring single
+/// and double quotes and backslash escapes.
+pub fn split_command(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push(c);
+                        }
+                    } else {
+                        cur.push(c);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
+}
+
+/// Quick-adds or replaces a server in `mcp.json` from a name and either an
+/// HTTP/HTTPS URL or a stdio command line (e.g. `npx -y @upstash/context7-mcp`).
+pub fn add_quick(name: &str, target: &str) -> Result<(), String> {
+    add_quick_at(&path(), name, target)
+}
+
+fn add_quick_at(config_path: &Path, name: &str, target: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Server name is required".into());
+    }
+    if name.eq_ignore_ascii_case("rivet") {
+        return Err("\"rivet\" is reserved for Rivet's built-in MCP server".into());
+    }
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("Command or URL is required".into());
+    }
+    let entry = if target.starts_with("http://") || target.starts_with("https://") {
+        json!({
+            "type": "http",
+            "url": target,
+        })
+    } else {
+        let parts = split_command(target);
+        let Some((cmd, args)) = parts.split_first() else {
+            return Err("Command is empty".into());
+        };
+        if args.is_empty() {
+            json!({ "command": cmd })
+        } else {
+            json!({ "command": cmd, "args": args })
+        }
+    };
+    update_servers(config_path, |map| {
+        map.insert(name.to_owned(), entry);
+        Ok(())
+    })
+}
+
+/// Enables or disables a configured server in `mcp.json` without losing its
+/// env/headers/args.
+pub fn set_enabled(name: &str, enabled: bool) -> Result<(), String> {
+    set_enabled_at(&path(), name, enabled)
+}
+
+fn set_enabled_at(config_path: &Path, name: &str, enabled: bool) -> Result<(), String> {
+    update_servers(config_path, |map| {
+        if let Some(obj) = map.get_mut(name).and_then(Value::as_object_mut) {
+            if enabled {
+                obj.remove("disabled");
+                obj.remove("enabled");
+            } else {
+                obj.insert("disabled".into(), Value::Bool(true));
+                obj.remove("enabled");
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Removes a configured server from `mcp.json`.
+pub fn remove(name: &str) -> Result<(), String> {
+    remove_at(&path(), name)
+}
+
+fn remove_at(config_path: &Path, name: &str) -> Result<(), String> {
+    update_servers(config_path, |map| {
+        map.remove(name);
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rivet-mcp-cfg-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(FILE)
+    }
+
+    #[test]
+    fn parses_stdio_http_and_sse_servers_with_object_and_array_maps() {
+        let raw = r#"{
+            "mcpServers": {
+                "context7": {
+                    "command": "npx",
+                    "args": ["-y", "@upstash/context7-mcp"],
+                    "env": { "API_KEY": "secret", "PORT": 8080 }
+                },
+                "linear": {
+                    "type": "http",
+                    "url": "https://mcp.linear.app/mcp",
+                    "headers": { "Authorization": "Bearer tok" },
+                    "harnesses": ["omp", "agy"]
+                },
+                "legacy": {
+                    "type": "sse",
+                    "url": "https://example.com/sse",
+                    "headers": [{ "name": "X-Key", "value": "abc" }],
+                    "disabled": true
+                }
+            }
+        }"#;
+        let servers = parse_mcp_json(raw);
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers[0].name, "context7");
+        assert!(servers[0].enabled);
+        assert_eq!(
+            servers[0].config,
+            McpServerConfig::Stdio {
+                name: "context7".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+                env: vec![("API_KEY".into(), "secret".into()), ("PORT".into(), "8080".into())],
+            }
+        );
+
+        assert_eq!(servers[1].name, "legacy");
+        assert!(!servers[1].enabled);
+        assert_eq!(
+            servers[1].config,
+            McpServerConfig::Sse {
+                name: "legacy".into(),
+                url: "https://example.com/sse".into(),
+                headers: vec![("X-Key".into(), "abc".into())],
+            }
+        );
+
+        assert_eq!(servers[2].name, "linear");
+        assert!(servers[2].enabled);
+        assert_eq!(servers[2].harnesses, vec!["omp".to_owned(), "agy".to_owned()]);
+        assert_eq!(
+            servers[2].config,
+            McpServerConfig::Http {
+                name: "linear".into(),
+                url: "https://mcp.linear.app/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer tok".into())],
+            }
+        );
+    }
+
+    #[test]
+    fn servers_for_tab_prepends_rivet_filters_disabled_and_harnesses_and_dedups_rivet() {
+        let p = temp_config("for-tab");
+        fs::write(
+            &p,
+            r#"{
+                "mcpServers": {
+                    "rivet": { "type": "http", "url": "http://127.0.0.1:9999/mcp" },
+                    "global": { "command": "npx", "args": ["-y", "pkg"] },
+                    "omp_only": { "type": "http", "url": "https://omp.test/mcp", "harnesses": ["omp"] },
+                    "off": { "command": "node", "args": ["off.js"], "disabled": true }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let for_omp = servers_for_tab_from(&p, 7, "omp");
+        let names_omp: Vec<&str> = for_omp.iter().map(McpServerConfig::name).collect();
+        assert_eq!(names_omp, vec!["rivet", "global", "omp_only"]);
+        assert!(matches!(&for_omp[0], McpServerConfig::Http { url, .. } if url.contains("41779")));
+
+        let for_agy = servers_for_tab_from(&p, 7, "agy");
+        let names_agy: Vec<&str> = for_agy.iter().map(McpServerConfig::name).collect();
+        assert_eq!(names_agy, vec!["rivet", "global"]);
+
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn quick_add_toggle_and_remove_preserve_other_entries() {
+        let p = temp_config("crud");
+        add_quick_at(&p, "context7", "npx -y \"@upstash/context7-mcp\"").unwrap();
+        add_quick_at(&p, "linear", "https://mcp.linear.app/mcp").unwrap();
+        assert!(add_quick_at(&p, "rivet", "https://nope").is_err());
+
+        let loaded = load_from(&p);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded[0].config,
+            McpServerConfig::Stdio {
+                name: "context7".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+                env: Vec::new(),
+            }
+        );
+        assert_eq!(
+            loaded[1].config,
+            McpServerConfig::Http {
+                name: "linear".into(),
+                url: "https://mcp.linear.app/mcp".into(),
+                headers: Vec::new(),
+            }
+        );
+
+        set_enabled_at(&p, "context7", false).unwrap();
+        assert!(!load_from(&p)[0].enabled);
+        set_enabled_at(&p, "context7", true).unwrap();
+        assert!(load_from(&p)[0].enabled);
+
+        remove_at(&p, "context7").unwrap();
+        let remaining = load_from(&p);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "linear");
+
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+}

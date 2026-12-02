@@ -19,6 +19,7 @@
 //! A request carrying an `Origin` that is not this machine is refused: a web
 //! page could otherwise post to it and type into terminals.
 
+pub mod config;
 mod editor;
 mod notes;
 mod terminals;
@@ -63,7 +64,7 @@ pub struct Caller {
 
 /// HTTP MCP server config Rivet hands to an ACP agent tab in `session/new`.
 pub fn acp_server_for_tab(tab_id: u64) -> crate::acp::McpServerConfig {
-    crate::acp::McpServerConfig {
+    crate::acp::McpServerConfig::Http {
         name: "rivet".into(),
         url: format!("http://127.0.0.1:{PORT}/mcp?tab={tab_id}"),
         headers: vec![("X-Rivet-Tab".into(), tab_id.to_string())],

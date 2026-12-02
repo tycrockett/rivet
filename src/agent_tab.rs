@@ -1475,15 +1475,19 @@ pub fn start(
     let follow_tail = Rc::new(Cell::new(true));
     let started_at_ms = nsh_core::time::unix_ms();
 
-    let mcp = Some(crate::mcp::acp_server_for_tab(id));
-    let spawned = if cfg!(test) {
-        AcpClient::spawn(&cwd, &program, &args, mcp, resume_session)
+    let mcp_servers = if cfg!(test) {
+        vec![crate::mcp::acp_server_for_tab(id)]
     } else {
-        match AcpClient::spawn_daemon(&cwd, &program, &args, &display, mcp.clone(), resume_session.clone()) {
+        crate::mcp::config::servers_for_tab(id, &program)
+    };
+    let spawned = if cfg!(test) {
+        AcpClient::spawn(&cwd, &program, &args, mcp_servers, resume_session)
+    } else {
+        match AcpClient::spawn_daemon(&cwd, &program, &args, &display, mcp_servers.clone(), resume_session.clone()) {
             Ok(pair) => Ok(pair),
             Err(e) => {
                 eprintln!("rivet: acpd spawn failed ({e}); falling back to direct ACP subprocess");
-                AcpClient::spawn(&cwd, &program, &args, mcp, resume_session)
+                AcpClient::spawn(&cwd, &program, &args, mcp_servers, resume_session)
             }
         }
     };
@@ -13200,7 +13204,7 @@ Which loader style do you want on the card?
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AcpEvent>();
         let mock_script = "while IFS= read -r _; do :; done";
         let (client, _local_rx) =
-            AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), mock_script.into()], None, None).unwrap();
+            AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), mock_script.into()], Vec::new(), None).unwrap();
 
         let snapshot = AttachedSession {
             daemon_id: "acp-42-1".into(),

@@ -669,28 +669,101 @@ fn parse_command_inner(
     CommandSpec { program, args: cmd_args, label, display }
 }
 
-/// HTTP MCP server handed to ACP agents via `session/new` when the agent
-/// advertises `agentCapabilities.mcpCapabilities.http`.
+/// MCP server handed to ACP agents via `session/new` / `session/load` (`params.mcpServers`).
+/// `Stdio` is always supported; `Http` and `Sse` are filtered by the agent's
+/// advertised `agentCapabilities.mcpCapabilities.{http,sse}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpServerConfig {
-    pub name: String,
-    pub url: String,
-    pub headers: Vec<(String, String)>,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum McpServerConfig {
+    Stdio {
+        name: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<(String, String)>,
+    },
+    Http {
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+    },
+    Sse {
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+    },
 }
 
 impl McpServerConfig {
-    fn to_json(&self) -> Value {
-        let headers: Vec<Value> = self
-            .headers
-            .iter()
-            .map(|(name, value)| json!({ "name": name, "value": value }))
-            .collect();
-        json!({
-            "type": "http",
-            "name": self.name,
-            "url": self.url,
-            "headers": headers,
-        })
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Stdio { name, .. } | Self::Http { name, .. } | Self::Sse { name, .. } => name,
+        }
+    }
+
+    pub fn transport_label(&self) -> &'static str {
+        match self {
+            Self::Stdio { .. } => "stdio",
+            Self::Http { .. } => "http",
+            Self::Sse { .. } => "sse",
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Stdio { command, args, .. } => {
+                if args.is_empty() {
+                    command.clone()
+                } else {
+                    format!("{command} {}", args.join(" "))
+                }
+            }
+            Self::Http { url, .. } | Self::Sse { url, .. } => url.clone(),
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        match self {
+            Self::Stdio { name, command, args, env } => {
+                let env_vars: Vec<Value> = env
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                json!({
+                    "name": name,
+                    "command": command,
+                    "args": args,
+                    "env": env_vars,
+                })
+            }
+            Self::Http { name, url, headers } => {
+                let hdrs: Vec<Value> = headers
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                json!({
+                    "type": "http",
+                    "name": name,
+                    "url": url,
+                    "headers": hdrs,
+                })
+            }
+            Self::Sse { name, url, headers } => {
+                let hdrs: Vec<Value> = headers
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                json!({
+                    "type": "sse",
+                    "name": name,
+                    "url": url,
+                    "headers": hdrs,
+                })
+            }
+        }
     }
 }
 
@@ -785,10 +858,10 @@ impl AcpClient {
         cwd: &str,
         program: &str,
         args: &[String],
-        mcp_server: Option<McpServerConfig>,
+        mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
-        let (local, rx) = LocalClient::spawn(cwd, program, args, mcp_server, resume_session)?;
+        let (local, rx) = LocalClient::spawn(cwd, program, args, mcp_servers, resume_session)?;
         Ok((Arc::new(Self { inner: ClientInner::Local(local) }), rx))
     }
 
@@ -798,10 +871,10 @@ impl AcpClient {
         program: &str,
         args: &[String],
         command: &str,
-        mcp_server: Option<McpServerConfig>,
+        mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
-        let (handle, rx) = crate::acpd::DaemonHandle::spawn(cwd, program, args, command, mcp_server, resume_session)?;
+        let (handle, rx) = crate::acpd::DaemonHandle::spawn(cwd, program, args, command, mcp_servers, resume_session)?;
         Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), rx))
     }
 
@@ -934,7 +1007,7 @@ impl LocalClient {
         cwd: &str,
         program: &str,
         args: &[String],
-        mcp_server: Option<McpServerConfig>,
+        mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
         let resolved = resolve_invocation(program, args);
@@ -1020,7 +1093,7 @@ impl LocalClient {
         let reader_client = client.clone();
         let reader_cwd = cwd.to_owned();
         thread::spawn(move || {
-            read_loop(reader_client, reader_cwd, mcp_server, resume_session, stdout, event_tx, stderr_tail);
+            read_loop(reader_client, reader_cwd, mcp_servers, resume_session, stdout, event_tx, stderr_tail);
         });
         // Kick off ACP handshake immediately (`rho --mode rpc` sends `session_start` on its own).
         if protocol == Protocol::Acp {
@@ -1050,8 +1123,8 @@ impl LocalClient {
         )
     }
 
-    fn send_session_new(&self, cwd: &str, mcp_server: Option<&McpServerConfig>) -> Result<(), String> {
-        let mcp_servers: Vec<Value> = mcp_server.into_iter().map(McpServerConfig::to_json).collect();
+    fn send_session_new(&self, cwd: &str, mcp_servers: &[&McpServerConfig]) -> Result<(), String> {
+        let mcp_servers: Vec<Value> = mcp_servers.iter().map(|s| s.to_json()).collect();
         self.send_request(
             PendingMethod::SessionNew,
             "session/new",
@@ -1062,8 +1135,8 @@ impl LocalClient {
         )
     }
 
-    fn send_session_load(&self, cwd: &str, session_id: String, mcp_server: Option<&McpServerConfig>) -> Result<(), String> {
-        let mcp_servers: Vec<Value> = mcp_server.into_iter().map(McpServerConfig::to_json).collect();
+    fn send_session_load(&self, cwd: &str, session_id: String, mcp_servers: &[&McpServerConfig]) -> Result<(), String> {
+        let mcp_servers: Vec<Value> = mcp_servers.iter().map(|s| s.to_json()).collect();
         self.send_request(
             PendingMethod::SessionLoad(session_id.clone()),
             "session/load",
@@ -1372,6 +1445,20 @@ impl LocalClient {
 struct ReadState {
     agent_name: Option<String>,
     supports_http_mcp: bool,
+    supports_sse_mcp: bool,
+}
+
+impl ReadState {
+    fn filter_mcp_servers<'a>(&self, servers: &'a [McpServerConfig]) -> Vec<&'a McpServerConfig> {
+        servers
+            .iter()
+            .filter(|s| match s {
+                McpServerConfig::Stdio { .. } => true,
+                McpServerConfig::Http { .. } => self.supports_http_mcp,
+                McpServerConfig::Sse { .. } => self.supports_sse_mcp,
+            })
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -1422,13 +1509,13 @@ impl RhoReadState {
 fn read_loop(
     client: Arc<LocalClient>,
     cwd: String,
-    mcp_server: Option<McpServerConfig>,
+    mcp_servers: Vec<McpServerConfig>,
     mut resume_session: Option<String>,
     stdout: std::process::ChildStdout,
     tx: UnboundedSender<AcpEvent>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 ) {
-    let mut state = ReadState { agent_name: None, supports_http_mcp: false };
+    let mut state = ReadState { agent_name: None, supports_http_mcp: false, supports_sse_mcp: false };
     let mut rho_state = RhoReadState::default();
     let reader = BufReader::new(stdout);
     for line in reader.lines() {
@@ -1444,7 +1531,7 @@ fn read_loop(
         };
         match client.protocol {
             Protocol::Acp => {
-                handle_message(&client, &cwd, mcp_server.as_ref(), &mut resume_session, &msg, &mut state, &tx);
+                handle_message(&client, &cwd, &mcp_servers, &mut resume_session, &msg, &mut state, &tx);
             }
             Protocol::RhoRpc => {
                 handle_rho_rpc_message(&client, &mut resume_session, &msg, &mut rho_state, &tx);
@@ -1805,7 +1892,7 @@ fn handle_rho_rpc_message(
 fn handle_message(
     client: &LocalClient,
     cwd: &str,
-    mcp_server: Option<&McpServerConfig>,
+    mcp_servers: &[McpServerConfig],
     resume_session: &mut Option<String>,
     msg: &Value,
     state: &mut ReadState,
@@ -1872,8 +1959,8 @@ fn handle_message(
             }
             PendingMethod::SessionLoad(_) => {
                 // Stored session may no longer exist on disk; fall back to a fresh session.
-                let server = state.supports_http_mcp.then_some(mcp_server).flatten();
-                if let Err(e) = client.send_session_new(cwd, server) {
+                let servers = state.filter_mcp_servers(mcp_servers);
+                if let Err(e) = client.send_session_new(cwd, &servers) {
                     let _ = tx.send(AcpEvent::Error(e));
                 }
             }
@@ -1906,6 +1993,11 @@ fn handle_message(
                 .and_then(|m| m.get("http"))
                 .and_then(Value::as_bool)
                 == Some(true);
+            state.supports_sse_mcp = caps
+                .and_then(|c| c.get("mcpCapabilities"))
+                .and_then(|m| m.get("sse"))
+                .and_then(Value::as_bool)
+                == Some(true);
             let supports_images = caps
                 .and_then(|c| c.get("promptCapabilities"))
                 .and_then(|p| p.get("image"))
@@ -1921,15 +2013,15 @@ fn handle_message(
                 == Some(true);
             client.supports_steering.store(supports_steering, Ordering::Relaxed);
             let supports_load = caps.and_then(|c| c.get("loadSession")).and_then(Value::as_bool) == Some(true);
-            let server = state.supports_http_mcp.then_some(mcp_server).flatten();
+            let servers = state.filter_mcp_servers(mcp_servers);
             let start = if supports_load {
                 if let Some(sid) = resume_session.take().filter(|s| !s.is_empty()) {
-                    client.send_session_load(cwd, sid, server)
+                    client.send_session_load(cwd, sid, &servers)
                 } else {
-                    client.send_session_new(cwd, server)
+                    client.send_session_new(cwd, &servers)
                 }
             } else {
-                client.send_session_new(cwd, server)
+                client.send_session_new(cwd, &servers)
             };
             if let Err(e) = start {
                 let _ = tx.send(AcpEvent::Error(e));
@@ -3418,12 +3510,12 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        let mcp = McpServerConfig {
+        let mcp = McpServerConfig::Http {
             name: "rivet".into(),
             url: "http://127.0.0.1:41779/mcp?tab=7".into(),
             headers: vec![("X-Rivet-Tab".into(), "7".into())],
         };
-        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], Some(mcp), None).unwrap();
+        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], vec![mcp], None).unwrap();
         let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
             for _ in 0..200 {
                 if let Ok(ev) = rx.try_recv() {
@@ -3503,7 +3595,7 @@ done
             "/tmp",
             "/bin/sh",
             &["-c".into(), replay_script.into()],
-            None,
+            Vec::new(),
             Some("sess_saved".into()),
         )
         .unwrap();
@@ -3540,7 +3632,7 @@ done
             "/tmp",
             "/bin/sh",
             &["-c".into(), fallback_script.into()],
-            None,
+            Vec::new(),
             Some("sess_missing".into()),
         )
         .unwrap();
@@ -3663,7 +3755,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], None, None).unwrap();
+        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], Vec::new(), None).unwrap();
         let AcpEvent::Ready { modes: Some(modes), .. } = next(&mut rx) else {
             panic!("expected Ready with modes");
         };
@@ -3928,7 +4020,7 @@ done
             dir.to_str().unwrap(),
             script.to_str().unwrap(),
             &[],
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn mock elicitation ACP");
@@ -4047,7 +4139,7 @@ done
             dir.to_str().unwrap(),
             script.to_str().unwrap(),
             &["--mode".into(), "rpc".into()],
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn mock rho RPC");
@@ -4115,7 +4207,7 @@ done
             dir.to_str().unwrap(),
             script.to_str().unwrap(),
             &["--mode".into(), "rpc".into()],
-            None,
+            Vec::new(),
             Some("rho_saved".into()),
         )
         .expect("spawn resumed mock rho RPC");
@@ -4198,7 +4290,7 @@ done
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
 
-        let (client, mut rx) = AcpClient::spawn(dir.to_str().unwrap(), script.to_str().unwrap(), &[], None, None)
+        let (client, mut rx) = AcpClient::spawn(dir.to_str().unwrap(), script.to_str().unwrap(), &[], Vec::new(), None)
             .expect("spawn mock acp cancel");
 
         let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
@@ -4392,7 +4484,7 @@ done
             done
         "#;
 
-        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], None, None)
+        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], Vec::new(), None)
             .expect("spawn mock steering ACP");
         assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_steer"));
         assert!(client.supports_steering());
@@ -4446,7 +4538,7 @@ done
             dir.to_str().unwrap(),
             script.to_str().unwrap(),
             &["--mode".into(), "rpc".into()],
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn mock rho");
@@ -4469,5 +4561,52 @@ done
 
         client.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_mcp_servers_by_agent_capabilities_and_serializes_stdio_http_sse() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true,"sse":false}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      if printf '%s' "$line" | grep -q '"name":"context7"' \
+        && printf '%s' "$line" | grep -q '"command":"npx"' \
+        && printf '%s' "$line" | grep -q '"name":"API_KEY"' \
+        && printf '%s' "$line" | grep -q '"name":"linear"' \
+        && printf '%s' "$line" | grep -q '"type":"http"' \
+        && ! printf '%s' "$line" | grep -q '"name":"legacy-sse"'; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_mcp_ok"}}'
+      else
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"unexpected mcpServers payload"}}'
+      fi
+      ;;
+  esac
+done
+"#;
+        let servers = vec![
+            McpServerConfig::Stdio {
+                name: "context7".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+                env: vec![("API_KEY".into(), "secret".into())],
+            },
+            McpServerConfig::Http {
+                name: "linear".into(),
+                url: "https://mcp.linear.app/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer tok".into())],
+            },
+            McpServerConfig::Sse {
+                name: "legacy-sse".into(),
+                url: "https://example.com/sse".into(),
+                headers: Vec::new(),
+            },
+        ];
+        let (client, mut rx) =
+            AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], servers, None).unwrap();
+        assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_mcp_ok"));
+        client.close();
     }
 }

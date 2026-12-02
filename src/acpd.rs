@@ -47,7 +47,7 @@ use crate::{
 
 /// Bumped when the wire changes: a client that finds another version replaces
 /// the daemon, which ends its sessions.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Idle shutdown: no live session and no client for this long.
 /// `RIVET_ACPD_IDLE_MS` shortens it, for tests.
@@ -657,11 +657,19 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
     }
 }
 
-fn enrich_mcp_server(mut cfg: McpServerConfig, daemon_id: &str) -> McpServerConfig {
-    let sep = if cfg.url.contains('?') { '&' } else { '?' };
-    cfg.url.push_str(&format!("{sep}acp={daemon_id}"));
-    cfg.headers.push(("X-Rivet-Acp-Session".into(), daemon_id.to_owned()));
-    cfg
+fn enrich_mcp_servers(servers: Vec<McpServerConfig>, daemon_id: &str) -> Vec<McpServerConfig> {
+    servers
+        .into_iter()
+        .map(|cfg| match cfg {
+            McpServerConfig::Http { name, mut url, mut headers } if name == "rivet" => {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                url.push_str(&format!("{sep}acp={daemon_id}"));
+                headers.push(("X-Rivet-Acp-Session".into(), daemon_id.to_owned()));
+                McpServerConfig::Http { name, url, headers }
+            }
+            other => other,
+        })
+        .collect()
 }
 
 fn handle(client: u64, msg: &Value, shared: &Shared) {
@@ -685,10 +693,20 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
             let command = text("command").unwrap_or_default().to_owned();
-            let mcp_server: Option<McpServerConfig> = msg
-                .get("mcp_server")
+            let mut mcp_servers: Vec<McpServerConfig> = msg
+                .get("mcp_servers")
                 .filter(|v| !v.is_null())
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            if mcp_servers.is_empty() {
+                if let Some(single) = msg
+                    .get("mcp_server")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value::<McpServerConfig>(v.clone()).ok())
+                {
+                    mcp_servers.push(single);
+                }
+            }
             let resume_session = text("resume_session").map(str::to_owned);
 
             let daemon_id = {
@@ -696,7 +714,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                 st.next_session += 1;
                 format!("acp-{}-{}", unix_ms() as u64, st.next_session)
             };
-            let enriched_mcp = mcp_server.map(|cfg| enrich_mcp_server(cfg, &daemon_id));
+            let enriched_mcp = enrich_mcp_servers(mcp_servers, &daemon_id);
             match AcpClient::spawn(&cwd, &program, &args, enriched_mcp, resume_session.clone()) {
                 Ok((acp_client, rx)) => {
                     let resolved_harness = acp_client.resolved_harness().to_owned();
@@ -1553,11 +1571,11 @@ impl DaemonHandle {
         program: &str,
         args: &[String],
         command: &str,
-        mcp_server: Option<McpServerConfig>,
+        mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Self, UnboundedReceiver<AcpEvent>), String> {
         let conn = conn().map_err(|e| format!("Could not reach acp daemon: {e}"))?;
-        Self::spawn_on(conn, cwd, program, args, command, mcp_server, resume_session)
+        Self::spawn_on(conn, cwd, program, args, command, mcp_servers, resume_session)
     }
 
     fn spawn_on(
@@ -1566,7 +1584,7 @@ impl DaemonHandle {
         program: &str,
         args: &[String],
         command: &str,
-        mcp_server: Option<McpServerConfig>,
+        mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Self, UnboundedReceiver<AcpEvent>), String> {
         let (tx, rx) = unbounded_channel();
@@ -1577,7 +1595,7 @@ impl DaemonHandle {
                 "program": program,
                 "args": args,
                 "command": command,
-                "mcp_server": mcp_server,
+                "mcp_servers": mcp_servers,
                 "resume_session": resume_session,
             }),
             Some(tx),
@@ -1838,7 +1856,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), mock_script.into()],
             "mock acp",
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn through acpd");
@@ -1963,7 +1981,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), mock_script.into()],
             "mock acp",
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn");
@@ -2133,7 +2151,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), mock_script.into()],
             "mock acp",
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn on real --acpd");
@@ -2239,7 +2257,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), mock_script.into()],
             "omp acp",
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn omp-like session");
@@ -2336,7 +2354,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), mock_script.into()],
             "agy acp",
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn agy-like session");
@@ -2409,7 +2427,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), mock_script.into()],
             "omp acp",
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn omp-like session");
@@ -2492,7 +2510,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), mock_script.into()],
             "omp acp",
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn");
@@ -2595,7 +2613,7 @@ mod tests {
             "/bin/sh",
             &["-c".into(), mock_script.into()],
             "omp acp",
-            None,
+            Vec::new(),
             None,
         )
         .expect("spawn");
@@ -2626,5 +2644,56 @@ mod tests {
         drop(st);
 
         handle.kill();
+    }
+
+    #[test]
+    fn enrich_mcp_servers_only_modifies_builtin_rivet_server() {
+        let servers = vec![
+            McpServerConfig::Http {
+                name: "rivet".into(),
+                url: "http://127.0.0.1:41779/mcp?tab=4".into(),
+                headers: vec![("X-Rivet-Tab".into(), "4".into())],
+            },
+            McpServerConfig::Http {
+                name: "linear".into(),
+                url: "https://mcp.linear.app/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer tok".into())],
+            },
+            McpServerConfig::Stdio {
+                name: "context7".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+                env: Vec::new(),
+            },
+        ];
+        let enriched = enrich_mcp_servers(servers, "acp-99-1");
+        assert_eq!(
+            enriched[0],
+            McpServerConfig::Http {
+                name: "rivet".into(),
+                url: "http://127.0.0.1:41779/mcp?tab=4&acp=acp-99-1".into(),
+                headers: vec![
+                    ("X-Rivet-Tab".into(), "4".into()),
+                    ("X-Rivet-Acp-Session".into(), "acp-99-1".into()),
+                ],
+            }
+        );
+        assert_eq!(
+            enriched[1],
+            McpServerConfig::Http {
+                name: "linear".into(),
+                url: "https://mcp.linear.app/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer tok".into())],
+            }
+        );
+        assert_eq!(
+            enriched[2],
+            McpServerConfig::Stdio {
+                name: "context7".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+                env: Vec::new(),
+            }
+        );
     }
 }
