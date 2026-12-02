@@ -4745,108 +4745,119 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
         nsh_core::time::unix_ms(),
     );
 
-    dot_wave_backdrop(play_wave)
+    // Keep the component root as a plain `Tag::View` so `nsh-core`'s
+    // `Core::retag` (which omits `node.shader` when retagging a `View` host
+    // into a `Shader`) does not drop the dot-wave shader layer and uniforms.
+    view()
         .flex_1()
         .min_h(px(0.0))
         .flex_col()
-        .p_3()
-        .bg(move || Hsla::from(rgb(theme::current().xterm.background)))
         .child(
-            view()
-                .relative()
+            dot_wave_backdrop(play_wave)
                 .flex_1()
                 .min_h(px(0.0))
                 .flex_col()
+                .p_3()
+                .bg(move || Hsla::from(rgb(theme::current().xterm.background)))
                 .child(
-                    scroll()
-                        .element_ref(&scroll_ref)
+                    view()
+                        .relative()
                         .flex_1()
                         .min_h(px(0.0))
-                        .on_scroll(move |ev: &ScrollEvent| {
-                            let y = ev.offset.y.0;
-                            let clamped = y.max(0.0);
-                            if (scroll_y.get_untracked() - clamped).abs() >= 0.5 {
-                                scroll_y.set(clamped);
-                            }
-                            let prev_y = last_scroll_y.replace(y);
-                            let next = next_follow_tail(
-                                follow_on_scroll.get(),
-                                y,
-                                prev_y,
-                                ev.content_size.height.0,
-                                ev.size.height.0,
-                            );
-                            follow_on_scroll.set(next);
-                        })
+                        .flex_col()
                         .child(
-                            view()
-                                .w_full()
-                                .max_w(px(720.0))
-                                .self_center()
-                                .px_4()
-                                .pt_4()
-                                .pb_4()
-                                .gap_3()
-                                .on_layout(move |b: &Bounds<Points>| {
-                                    let h = b.size.height.0;
-                                    let prev = last_content_h.replace(h);
-                                    if h > prev + 0.5
-                                        && follow_on_content.get()
-                                        && (prev <= 0.5
-                                            || matches!(
-                                                status_on_content.get_untracked(),
-                                                AgentStatus::Starting | AgentStatus::Running | AgentStatus::Permission
-                                            ))
-                                    {
-                                        scroll_ref.scroll_to_end(false);
+                            scroll()
+                                .element_ref(&scroll_ref)
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .on_scroll(move |ev: &ScrollEvent| {
+                                    let y = ev.offset.y.0;
+                                    let clamped = y.max(0.0);
+                                    if (scroll_y.get_untracked() - clamped).abs() >= 0.5 {
+                                        scroll_y.set(clamped);
                                     }
+                                    let prev_y = last_scroll_y.replace(y);
+                                    let next = next_follow_tail(
+                                        follow_on_scroll.get(),
+                                        y,
+                                        prev_y,
+                                        ev.content_size.height.0,
+                                        ev.size.height.0,
+                                    );
+                                    follow_on_scroll.set(next);
                                 })
-                                .child(each(
-                                    {
-                                        let entries = live.entries;
-                                        move || entries.get()
-                                    },
-                                    |e| e.key,
-                                    {
-                                        let cwd = live.cwd.clone();
-                                        let active_todo = live.active_todo;
-                                        let superseded_todos = live.superseded_todos;
-                                        move |entry, _| {
-                                            entry_row(
-                                                shell,
-                                                cwd.clone(),
-                                                entry.get_untracked(),
-                                                user_bounds,
-                                                sticky_prompt,
-                                                active_todo,
-                                                superseded_todos,
-                                            )
-                                        }
-                                    },
-                                ))
-                                .child(chat_spinner(live.status)),
-                        ),
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .max_w(px(720.0))
+                                        .self_center()
+                                        .px_4()
+                                        .pt_4()
+                                        .pb_4()
+                                        .gap_3()
+                                        .on_layout(move |b: &Bounds<Points>| {
+                                            let h = b.size.height.0;
+                                            let prev = last_content_h.replace(h);
+                                            if h > prev + 0.5
+                                                && follow_on_content.get()
+                                                && (prev <= 0.5
+                                                    || matches!(
+                                                        status_on_content.get_untracked(),
+                                                        AgentStatus::Starting
+                                                            | AgentStatus::Running
+                                                            | AgentStatus::Permission
+                                                    ))
+                                            {
+                                                scroll_ref.scroll_to_end(false);
+                                            }
+                                        })
+                                        .child(each(
+                                            {
+                                                let entries = live.entries;
+                                                move || entries.get()
+                                            },
+                                            |e| e.key,
+                                            {
+                                                let cwd = live.cwd.clone();
+                                                let active_todo = live.active_todo;
+                                                let superseded_todos = live.superseded_todos;
+                                                move |entry, _| {
+                                                    entry_row(
+                                                        shell,
+                                                        cwd.clone(),
+                                                        entry.get_untracked(),
+                                                        user_bounds,
+                                                        sticky_prompt,
+                                                        active_todo,
+                                                        superseded_todos,
+                                                    )
+                                                }
+                                            },
+                                        ))
+                                        .child(chat_spinner(live.status)),
+                                ),
+                        )
+                        .child(sticky_prompt_overlay(
+                            shell,
+                            sticky_prompt,
+                            user_bounds,
+                            scroll_ref,
+                            live.follow_tail.clone(),
+                        )),
                 )
-                .child(sticky_prompt_overlay(
-                    shell,
-                    sticky_prompt,
-                    user_bounds,
-                    scroll_ref,
-                    live.follow_tail.clone(),
-                )),
-        )
-        .child(
-            view()
-                .w_full()
-                .max_w(px(720.0))
-                .self_center()
-                .mt_1()
-                .gap_2()
-                .child(permission_bar(shell, id, live.clone()))
-                .child(question_bar(shell, id, live.clone()))
-                .child(error_bar(live.error))
-                .child(queued_prompt_bar(shell, id, live.clone()))
-                .child(composer(shell, id, live)),
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(720.0))
+                        .self_center()
+                        .mt_1()
+                        .gap_2()
+                        .child(permission_bar(shell, id, live.clone()))
+                        .child(question_bar(shell, id, live.clone()))
+                        .child(error_bar(live.error))
+                        .child(queued_prompt_bar(shell, id, live.clone()))
+                        .child(composer(shell, id, live)),
+                ),
         )
         .into_element()
 }
@@ -16250,6 +16261,174 @@ Which loader style do you want on the card?
             run: RustCall::Op(Box::new(|_| {
                 close(TEST_TAB_ID);
                 TEST_LIVE.with(|c| c.borrow_mut().take());
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+    }
+
+    #[test]
+    fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, Op,
+            element::{Root, RustCall, RustOp, ToJs},
+        };
+        use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+        const TEST_TAB_ID: u64 = 999_892;
+
+        thread_local! {
+            static WAVE_PLAYED: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn TestHost() -> impl IntoElement {
+            theme::provide();
+            let shell = Shell {
+                settings: signal(Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![AgentTab {
+                    id: TEST_TAB_ID,
+                    cwd: "/tmp".into(),
+                    program: "omp".into(),
+                    args: vec!["acp".into()],
+                    label: "omp".into(),
+                    command: "omp acp".into(),
+                    status: AgentStatus::Starting,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            };
+            provide_context(shell);
+
+            let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+                create_root(|| {
+                    (
+                        signal(Vec::new()),
+                        signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                        signal(Vec::new()),
+                        signal(None),
+                    )
+                })
+            });
+            let wave_played = Rc::new(Cell::new(false));
+            WAVE_PLAYED.with(|w| *w.borrow_mut() = Some(wave_played.clone()));
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries,
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments,
+                attachments,
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                queue_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus,
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Starting)),
+                model: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: nsh_core::time::unix_ms(),
+                wave_played,
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(false)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+            };
+            SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
+
+            view().flex_1().child(agent_view().tab(TEST_TAB_ID as u32).flex_1())
+        }
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<TestHost>(|| ()));
+        let batch = core.commit().expect("initial mount commits");
+
+        let shader_id = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Shader { id, layer: Some(_) } => Some(*id),
+                _ => None,
+            })
+            .expect("AgentView must emit a mounted MountItem::Shader layer for the dot-wave backdrop");
+
+        let shader_frame = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Frame { id, frame } if *id == shader_id => Some(*frame),
+                _ => None,
+            })
+            .expect("dot-wave ShaderView must receive a layout frame");
+        assert!(
+            (shader_frame.size.width.0 - 800.0).abs() < 1.0 && (shader_frame.size.height.0 - 600.0).abs() < 1.0,
+            "dot-wave ShaderView should fill the AgentView container, got {:?}",
+            shader_frame.size
+        );
+        assert!(
+            WAVE_PLAYED.with(|w| w.borrow().as_ref().is_some_and(|flag| flag.get())),
+            "initial mount of a starting ACP session should trigger the one-shot load wave"
+        );
+
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                close(TEST_TAB_ID);
+                WAVE_PLAYED.with(|w| w.borrow_mut().take());
                 Ok(Box::new(()) as Box<dyn ToJs>)
             })),
         }));
