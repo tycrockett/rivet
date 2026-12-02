@@ -47,7 +47,7 @@ use crate::{
 
 /// Bumped when the wire changes: a client that finds another version replaces
 /// the daemon, which ends its sessions.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Idle shutdown: no live session and no client for this long.
 /// `RIVET_ACPD_IDLE_MS` shortens it, for tests.
@@ -337,12 +337,40 @@ pub struct AttachedSession {
     pub last_error: Option<String>,
     pub exit_code: Option<i32>,
     pub exit_stderr: String,
+    #[serde(default)]
     pub pending_permission: Option<PermissionRequest>,
+    #[serde(default)]
+    pub pending_permissions: Vec<PermissionRequest>,
+    #[serde(default)]
     pub pending_elicitation: Option<ElicitationRequest>,
+    #[serde(default)]
+    pub pending_elicitations: Vec<ElicitationRequest>,
     #[serde(default)]
     pub supports_steering: bool,
     pub queued_prompts: Vec<DaemonQueuedPrompt>,
     pub replay: Vec<ReplayItem>,
+}
+
+impl AttachedSession {
+    /// Returns all pending permission requests in FIFO order, falling back to
+    /// the legacy single `pending_permission` field if `pending_permissions` is empty.
+    pub fn all_pending_permissions(&self) -> Vec<PermissionRequest> {
+        if !self.pending_permissions.is_empty() {
+            self.pending_permissions.clone()
+        } else {
+            self.pending_permission.iter().cloned().collect()
+        }
+    }
+
+    /// Returns all pending elicitation requests in FIFO order, falling back to
+    /// the legacy single `pending_elicitation` field if `pending_elicitations` is empty.
+    pub fn all_pending_elicitations(&self) -> Vec<ElicitationRequest> {
+        if !self.pending_elicitations.is_empty() {
+            self.pending_elicitations.clone()
+        } else {
+            self.pending_elicitation.iter().cloned().collect()
+        }
+    }
 }
 
 struct DaemonSession {
@@ -363,8 +391,8 @@ struct DaemonSession {
     last_error: Option<String>,
     exit_code: Option<i32>,
     exit_stderr: String,
-    pending_permission: Option<PermissionRequest>,
-    pending_elicitation: Option<ElicitationRequest>,
+    pending_permissions: VecDeque<PermissionRequest>,
+    pending_elicitations: VecDeque<ElicitationRequest>,
     queued_prompts: Vec<DaemonQueuedPrompt>,
     force_dispatch_on_cancel: bool,
     steering_in_flight: VecDeque<DaemonQueuedPrompt>,
@@ -375,6 +403,48 @@ struct DaemonSession {
 }
 
 impl DaemonSession {
+    fn has_pending_interaction(&self) -> bool {
+        !self.pending_permissions.is_empty() || !self.pending_elicitations.is_empty()
+    }
+
+    fn sync_permission_status(&mut self) {
+        if self.status == DaemonStatus::Exited {
+            return;
+        }
+        if self.has_pending_interaction() {
+            self.status = DaemonStatus::Permission;
+        } else if self.status == DaemonStatus::Permission {
+            self.status = DaemonStatus::Running;
+        }
+    }
+
+    fn push_permission(&mut self, req: PermissionRequest) {
+        if let Some(existing) = self.pending_permissions.iter_mut().find(|r| r.request_id == req.request_id) {
+            *existing = req;
+        } else {
+            self.pending_permissions.push_back(req);
+        }
+        self.sync_permission_status();
+    }
+
+    fn push_elicitation(&mut self, req: ElicitationRequest) {
+        if let Some(existing) = self.pending_elicitations.iter_mut().find(|r| r.request_id == req.request_id) {
+            *existing = req;
+        } else {
+            self.pending_elicitations.push_back(req);
+        }
+        self.sync_permission_status();
+    }
+
+    fn prune_permissions_for_tool(&mut self, tool_call_id: &str) {
+        let before = self.pending_permissions.len();
+        self.pending_permissions
+            .retain(|r| r.tool_call_id.as_deref() != Some(tool_call_id));
+        if self.pending_permissions.len() != before {
+            self.sync_permission_status();
+        }
+    }
+
     fn summary(&self) -> SessionSummary {
         SessionSummary {
             daemon_id: self.daemon_id.clone(),
@@ -411,8 +481,10 @@ impl DaemonSession {
             last_error: self.last_error.clone(),
             exit_code: self.exit_code,
             exit_stderr: self.exit_stderr.clone(),
-            pending_permission: self.pending_permission.clone(),
-            pending_elicitation: self.pending_elicitation.clone(),
+            pending_permission: self.pending_permissions.front().cloned(),
+            pending_permissions: self.pending_permissions.iter().cloned().collect(),
+            pending_elicitation: self.pending_elicitations.front().cloned(),
+            pending_elicitations: self.pending_elicitations.iter().cloned().collect(),
             supports_steering: self.client.supports_steering(),
             queued_prompts: self.queued_prompts.clone(),
             replay: self.replay.snapshot(),
@@ -647,8 +719,8 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         last_error: None,
                         exit_code: None,
                         exit_stderr: String::new(),
-                        pending_permission: None,
-                        pending_elicitation: None,
+                        pending_permissions: VecDeque::new(),
+                        pending_elicitations: VecDeque::new(),
                         queued_prompts: Vec::new(),
                         force_dispatch_on_cancel: false,
                         steering_in_flight: VecDeque::new(),
@@ -751,8 +823,8 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         DaemonStatus::Idle => {
                             s.status = DaemonStatus::Running;
                             s.last_error = None;
-                            s.pending_permission = None;
-                            s.pending_elicitation = None;
+                            s.pending_permissions.clear();
+                            s.pending_elicitations.clear();
                             s.replay.push_user_prompt(display_text, attachments);
                             Ok(s.client.clone())
                         }
@@ -836,8 +908,8 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                 Steer { acp_client: Arc<AcpClient>, item: DaemonQueuedPrompt },
                 CancelAndDispatch {
                     acp_client: Arc<AcpClient>,
-                    pending_permission: Option<PermissionRequest>,
-                    pending_elicitation: Option<ElicitationRequest>,
+                    pending_permissions: Vec<PermissionRequest>,
+                    pending_elicitations: Vec<ElicitationRequest>,
                 },
             }
             let daemon_id = text("daemon_id").unwrap_or_default().to_owned();
@@ -892,15 +964,13 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                                 }
                                 DaemonStatus::Running | DaemonStatus::Permission => {
                                     s.force_dispatch_on_cancel = true;
-                                    let pending_permission = s.pending_permission.take();
-                                    let pending_elicitation = s.pending_elicitation.take();
-                                    if s.status == DaemonStatus::Permission {
-                                        s.status = DaemonStatus::Running;
-                                    }
+                                    let pending_permissions = s.pending_permissions.drain(..).collect();
+                                    let pending_elicitations = s.pending_elicitations.drain(..).collect();
+                                    s.sync_permission_status();
                                     Ok(ForcePlan::CancelAndDispatch {
                                         acp_client: s.client.clone(),
-                                        pending_permission,
-                                        pending_elicitation,
+                                        pending_permissions,
+                                        pending_elicitations,
                                     })
                                 }
                                 DaemonStatus::Starting | DaemonStatus::Exited => unreachable!(),
@@ -928,12 +998,12 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         st.reply(client, id, Err(e));
                     }
                 },
-                Ok(ForcePlan::CancelAndDispatch { acp_client, pending_permission, pending_elicitation }) => {
+                Ok(ForcePlan::CancelAndDispatch { acp_client, pending_permissions, pending_elicitations }) => {
                     lock(shared).reply(client, id, Ok(json!({ "mode": "cancel_and_dispatch" })));
-                    if let Some(req) = pending_permission {
+                    for req in pending_permissions {
                         acp_client.respond_permission(req.request_id, None);
                     }
-                    if let Some(req) = pending_elicitation {
+                    for req in pending_elicitations {
                         acp_client.respond_elicitation(req.request_id, "cancel", None);
                     }
                     acp_client.cancel();
@@ -942,20 +1012,24 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
         }
         "cancel" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
-            let acp_client = {
+            let cancel_plan = {
                 let mut st = lock(shared);
                 st.sessions.get_mut(daemon_id).map(|s| {
                     s.force_dispatch_on_cancel = false;
                     s.pending_steer_fallback = None;
-                    s.pending_permission = None;
-                    s.pending_elicitation = None;
-                    if s.status == DaemonStatus::Permission {
-                        s.status = DaemonStatus::Running;
-                    }
-                    s.client.clone()
+                    let perms: Vec<PermissionRequest> = s.pending_permissions.drain(..).collect();
+                    let elics: Vec<ElicitationRequest> = s.pending_elicitations.drain(..).collect();
+                    s.sync_permission_status();
+                    (s.client.clone(), perms, elics)
                 })
             };
-            if let Some(c) = acp_client {
+            if let Some((c, perms, elics)) = cancel_plan {
+                for req in perms {
+                    c.respond_permission(req.request_id, None);
+                }
+                for req in elics {
+                    c.respond_elicitation(req.request_id, "cancel", None);
+                }
                 c.cancel();
             }
         }
@@ -976,10 +1050,12 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let acp_client = {
                 let mut st = lock(shared);
                 st.sessions.get_mut(daemon_id).map(|s| {
-                    s.pending_permission = None;
-                    if s.status == DaemonStatus::Permission {
-                        s.status = DaemonStatus::Running;
+                    if let Some(pos) = s.pending_permissions.iter().position(|r| r.request_id == request_id) {
+                        s.pending_permissions.remove(pos);
+                    } else if request_id.is_null() {
+                        s.pending_permissions.pop_front();
                     }
+                    s.sync_permission_status();
                     s.client.clone()
                 })
             };
@@ -995,10 +1071,12 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let acp_client = {
                 let mut st = lock(shared);
                 st.sessions.get_mut(daemon_id).map(|s| {
-                    s.pending_elicitation = None;
-                    if s.status == DaemonStatus::Permission {
-                        s.status = DaemonStatus::Running;
+                    if let Some(pos) = s.pending_elicitations.iter().position(|r| r.request_id == request_id) {
+                        s.pending_elicitations.remove(pos);
+                    } else if request_id.is_null() {
+                        s.pending_elicitations.pop_front();
                     }
+                    s.sync_permission_status();
                     s.client.clone()
                 })
             };
@@ -1055,8 +1133,8 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             if modes.is_some() {
                 s.modes = modes.clone();
             }
-            s.pending_permission = None;
-            s.pending_elicitation = None;
+            s.pending_permissions.clear();
+            s.pending_elicitations.clear();
             if s.status != DaemonStatus::Exited {
                 s.status = DaemonStatus::Idle;
                 if !s.queued_prompts.is_empty() {
@@ -1106,30 +1184,33 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
         }
         AcpEvent::ToolCall(tc) => {
             s.replay.push_tool_call(tc.clone());
+            if !matches!(tc.status, crate::acp::ToolStatus::Pending | crate::acp::ToolStatus::InProgress) {
+                s.prune_permissions_for_tool(&tc.id);
+            }
             PumpAction::None
         }
         AcpEvent::ToolCallUpdate(patch) => {
             s.replay.apply_tool_patch(patch);
+            if patch
+                .status
+                .is_some_and(|st| !matches!(st, crate::acp::ToolStatus::Pending | crate::acp::ToolStatus::InProgress))
+            {
+                s.prune_permissions_for_tool(&patch.id);
+            }
             PumpAction::None
         }
         AcpEvent::PermissionRequest(req) => {
-            s.pending_permission = Some(req.clone());
-            if s.status != DaemonStatus::Exited {
-                s.status = DaemonStatus::Permission;
-            }
+            s.push_permission(req.clone());
             PumpAction::None
         }
         AcpEvent::ElicitationRequest(req) => {
-            s.pending_elicitation = Some(req.clone());
-            if s.status != DaemonStatus::Exited {
-                s.status = DaemonStatus::Permission;
-            }
+            s.push_elicitation(req.clone());
             PumpAction::None
         }
         AcpEvent::TurnDone { stop_reason, error } => {
             s.replay.push_turn_done(stop_reason.clone(), error.clone());
-            s.pending_permission = None;
-            s.pending_elicitation = None;
+            s.pending_permissions.clear();
+            s.pending_elicitations.clear();
             if let Some(err) = error {
                 s.last_error = Some(err.clone());
             }
@@ -1180,8 +1261,8 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             s.status = DaemonStatus::Exited;
             s.exit_code = *code;
             s.exit_stderr = stderr.clone();
-            s.pending_permission = None;
-            s.pending_elicitation = None;
+            s.pending_permissions.clear();
+            s.pending_elicitations.clear();
             s.queued_prompts.clear();
             s.force_dispatch_on_cancel = false;
             s.steering_in_flight.clear();
@@ -1201,8 +1282,8 @@ fn dispatch_steer_fallback(shared: &Shared, daemon_id: &str, item: DaemonQueuedP
         }
         s.status = DaemonStatus::Running;
         s.last_error = None;
-        s.pending_permission = None;
-        s.pending_elicitation = None;
+        s.pending_permissions.clear();
+        s.pending_elicitations.clear();
         s.client.clone()
     };
     if let Err(e) = acp_client.send_prompt_blocks(&item.blocks) {
@@ -1227,8 +1308,8 @@ fn dispatch_next_queued(shared: &Shared, daemon_id: &str) {
         let item = s.queued_prompts.remove(0);
         s.status = DaemonStatus::Running;
         s.last_error = None;
-        s.pending_permission = None;
-        s.pending_elicitation = None;
+        s.pending_permissions.clear();
+        s.pending_elicitations.clear();
         s.replay.push_user_prompt(item.text.clone(), item.attachments.clone());
         let client = s.client.clone();
         st.broadcast_event(
@@ -1905,7 +1986,7 @@ mod tests {
             if lock(&shared)
                 .sessions
                 .get(&daemon_id)
-                .is_some_and(|s| s.status == DaemonStatus::Permission && s.pending_permission.is_some())
+                .is_some_and(|s| s.status == DaemonStatus::Permission && !s.pending_permissions.is_empty())
             {
                 break;
             }
@@ -2364,4 +2445,186 @@ mod tests {
         handle.kill();
     }
 
+    #[test]
+    fn concurrent_permissions_queue_in_order_survive_reattach_and_all_complete() {
+        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let conn1 = connect_in_memory(&shared);
+
+        // Mock ACP server that sends two concurrent `session/request_permission`
+        // requests (like parallel bash calls in `omp`) and only finishes the turn
+        // once BOTH request IDs have received responses.
+        let mock_script = r#"
+            got77=0
+            got78=0
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_multi_perm"}}'
+                        ;;
+                    *'"method":"session/prompt"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc_a","title":"$ git log --author=cason"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+                        printf '%s\n' '{"jsonrpc":"2.0","id":78,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc_b","title":"$ git log --grep=acl"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+                        ;;
+                    *'"id":77'*)
+                        got77=1
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ran-a;"}}}}'
+                        if [ "$got77" = "1" ] && [ "$got78" = "1" ]; then
+                            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+                        fi
+                        ;;
+                    *'"id":78'*)
+                        got78=1
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ran-b;"}}}}'
+                        if [ "$got77" = "1" ] && [ "$got78" = "1" ]; then
+                            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+                        fi
+                        ;;
+                esac
+            done
+        "#;
+
+        let (handle1, mut rx1) = DaemonHandle::spawn_on(
+            conn1,
+            "/tmp",
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "omp acp",
+            None,
+            None,
+        )
+        .expect("spawn");
+        let daemon_id = handle1.daemon_id().to_owned();
+        assert!(matches!(next_ev(&mut rx1), AcpEvent::Ready { .. }));
+
+        handle1
+            .send_prompt("run two git logs", None, &[PromptBlock::Text("run two git logs".into())])
+            .expect("send prompt");
+
+        // Wait until both permission requests are buffered in acpd, then disconnect.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if lock(&shared)
+                .sessions
+                .get(&daemon_id)
+                .is_some_and(|s| s.status == DaemonStatus::Permission && s.pending_permissions.len() == 2)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "both permission requests never arrived");
+            thread::sleep(Duration::from_millis(15));
+        }
+        drop(handle1);
+        drop(rx1);
+
+        // Reattach: both permissions must be restored in FIFO order.
+        let conn2 = connect_in_memory(&shared);
+        let (handle2, snap, mut rx2) = DaemonHandle::attach_on(conn2, &daemon_id).expect("reattach");
+        assert_eq!(snap.status, DaemonStatus::Permission);
+        assert_eq!(snap.pending_permissions.len(), 2);
+        assert_eq!(snap.pending_permissions[0].request_id, json!(77));
+        assert_eq!(snap.pending_permissions[1].request_id, json!(78));
+        assert_eq!(snap.pending_permission.as_ref().map(|p| &p.request_id), Some(&json!(77)));
+
+        // Answering only the first must keep daemon in Permission status until the second is answered.
+        handle2.respond_permission(json!(77), Some("allow"));
+        assert_eq!(next_ev(&mut rx2), AcpEvent::TextChunk("ran-a;".into()));
+        {
+            let st = lock(&shared);
+            let sess = st.sessions.get(&daemon_id).expect("session");
+            assert_eq!(sess.status, DaemonStatus::Permission);
+            assert_eq!(sess.pending_permissions.len(), 1);
+            assert_eq!(sess.pending_permissions[0].request_id, json!(78));
+        }
+
+        // Answering the second unblocks the turn to completion.
+        handle2.respond_permission(json!(78), Some("allow"));
+        assert_eq!(next_ev(&mut rx2), AcpEvent::TextChunk("ran-b;".into()));
+        assert_eq!(next_ev(&mut rx2), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
+        assert_eq!(lock(&shared).sessions.get(&daemon_id).unwrap().status, DaemonStatus::Idle);
+
+        handle2.kill();
+    }
+
+    #[test]
+    fn cancel_responds_to_all_queued_permissions_and_tool_completion_prunes_stale() {
+        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let conn = connect_in_memory(&shared);
+
+        let mock_script = r#"
+            c81=0
+            c82=0
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_cancel_multi"}}'
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"cancel both"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":81,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc_1","title":"cmd 1"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+                        printf '%s\n' '{"jsonrpc":"2.0","id":82,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc_2","title":"cmd 2"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+                        ;;
+                    *'"id":81'*)
+                        c81=1
+                        if [ "$c81" = "1" ] && [ "$c82" = "1" ]; then
+                            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+                        fi
+                        ;;
+                    *'"id":82'*)
+                        c82=1
+                        if [ "$c81" = "1" ] && [ "$c82" = "1" ]; then
+                            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+                        fi
+                        ;;
+                    *'"method":"session/prompt"'*'"text":"supersede"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":91,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc_stale","title":"stale cmd"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+                        sleep 0.05
+                        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_stale","status":"failed"}}}'
+                        ;;
+                esac
+            done
+        "#;
+
+        let (handle, mut rx) = DaemonHandle::spawn_on(
+            conn,
+            "/tmp",
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "omp acp",
+            None,
+            None,
+        )
+        .expect("spawn");
+        let daemon_id = handle.daemon_id().to_owned();
+        assert!(matches!(next_ev(&mut rx), AcpEvent::Ready { .. }));
+
+        handle
+            .send_prompt("cancel both", None, &[PromptBlock::Text("cancel both".into())])
+            .expect("send cancel both");
+        assert!(matches!(next_ev(&mut rx), AcpEvent::PermissionRequest(p) if p.request_id == json!(81)));
+        assert!(matches!(next_ev(&mut rx), AcpEvent::PermissionRequest(p) if p.request_id == json!(82)));
+
+        // Cancel must reply-cancel BOTH queued permissions so the agent unblocks immediately.
+        handle.cancel();
+        assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("cancelled".into()), error: None });
+        assert_eq!(lock(&shared).sessions.get(&daemon_id).unwrap().status, DaemonStatus::Idle);
+
+        // Next turn: a superseded tool call whose status becomes Failed prunes its pending permission.
+        handle
+            .send_prompt("supersede", None, &[PromptBlock::Text("supersede".into())])
+            .expect("send supersede");
+        assert!(matches!(next_ev(&mut rx), AcpEvent::PermissionRequest(p) if p.request_id == json!(91)));
+        assert!(matches!(next_ev(&mut rx), AcpEvent::ToolCallUpdate(p) if p.id == "tc_stale"));
+        let st = lock(&shared);
+        let sess = st.sessions.get(&daemon_id).expect("session");
+        assert!(sess.pending_permissions.is_empty());
+        assert_eq!(sess.status, DaemonStatus::Running);
+        drop(st);
+
+        handle.kill();
+    }
 }

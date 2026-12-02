@@ -923,7 +923,10 @@ struct LiveAgent {
     entries: Signal<Vec<ThreadEntry>>,
     tool_calls: Rc<RefCell<HashMap<String, ToolSignals>>>,
     permission: Signal<Option<PermissionRequest>>,
+    permission_queue_len: Signal<usize>,
+    pending_permissions: Rc<RefCell<VecDeque<PermissionRequest>>>,
     question: Signal<Option<QuestionPrompt>>,
+    pending_elicitations: Rc<RefCell<VecDeque<QuestionPrompt>>>,
     pending_ask_input: Rc<RefCell<Option<serde_json::Value>>>,
     turn_had_ask_tool: Rc<Cell<bool>>,
     /// True once an interactive ACP `elicitation/create` prompt was shown or answered
@@ -1192,6 +1195,9 @@ impl StreamBatcher {
             }
             if !self.is_replaying() {
                 maybe_refresh_pr_for_tool(self.shell, &self.live, &tc.id, tool);
+                if !job_is_running(tc.status) {
+                    prune_permissions_for_tool(self.shell, self.id, &self.live, &tc.id);
+                }
             }
             return;
         }
@@ -1219,6 +1225,9 @@ impl StreamBatcher {
             reveal_tool(&self.live, tool, None);
         } else {
             self.queue.borrow_mut().push_back(QueuedItem::Tool(tool));
+        }
+        if !self.is_replaying() && !job_is_running(tc.status) {
+            prune_permissions_for_tool(self.shell, self.id, &self.live, &tc_id);
         }
     }
 
@@ -1497,7 +1506,10 @@ pub fn start(
                 entries,
                 tool_calls,
                 permission,
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question,
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
                 pending_ask_input,
                 turn_had_ask_tool,
                 turn_had_elicitation,
@@ -1552,7 +1564,10 @@ pub fn start(
                         entries,
                         tool_calls,
                         permission,
+                        permission_queue_len: owner.run(|| signal(0)),
+                        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                         question,
+                        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
                         pending_ask_input,
                         turn_had_ask_tool,
                         turn_had_elicitation,
@@ -1649,7 +1664,10 @@ pub fn attach(
         entries,
         tool_calls: Rc::new(RefCell::new(HashMap::new())),
         permission,
+        permission_queue_len: owner.run(|| signal(0)),
+        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
         question,
+        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
         pending_ask_input: Rc::new(RefCell::new(None)),
         turn_had_ask_tool: Rc::new(Cell::new(false)),
         turn_had_elicitation: Rc::new(Cell::new(false)),
@@ -1689,6 +1707,8 @@ pub fn attach(
     live.model.set(snapshot.model.clone());
     live.modes.set(snapshot.modes.clone());
     live.commands.set(snapshot.commands.clone());
+    let pending_permissions = snapshot.all_pending_permissions();
+    let pending_elicitations = snapshot.all_pending_elicitations();
     live.usage.set(snapshot.usage);
     if !snapshot.queued_prompts.is_empty() {
         let restored_queue: Vec<QueuedPrompt> = snapshot
@@ -1778,10 +1798,10 @@ pub fn attach(
             live.error.set(Some(format!("Process exited with status {}", exit_label(snapshot.exit_code))));
         }
     }
-    if let Some(perm) = snapshot.pending_permission {
+    for perm in pending_permissions {
         apply_event(shell, id, &live, AcpEvent::PermissionRequest(perm));
     }
-    if let Some(elic) = snapshot.pending_elicitation {
+    for elic in pending_elicitations {
         apply_event(shell, id, &live, AcpEvent::ElicitationRequest(elic));
     }
 
@@ -2091,8 +2111,8 @@ fn force_dispatch_queued(shell: Shell, id: u64, live: &LiveAgent, queued_id: u64
             mode == QueueForceMode::Steer && status == AgentStatus::Running && live.supports_steering.get_untracked();
         if !is_steer && matches!(status, AgentStatus::Running | AgentStatus::Permission) {
             settle_running_tools(live, ToolStatus::Cancelled);
-            live.permission.set(None);
-            live.question.set(None);
+            clear_pending_permissions(live);
+            clear_pending_elicitations(live, true);
         }
         if let Err(e) = client.force_queued_prompt(queued_id, mode) {
             live.error.set(Some(e));
@@ -2197,7 +2217,8 @@ fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: 
     let blocks = build_prompt_blocks(&display_text, &attachments);
     let attachments_json = serialize_attachments(&attachments);
     live.error.set(None);
-    live.question.set(None);
+    clear_pending_permissions(&live);
+    clear_pending_elicitations(&live, true);
     live.turn_had_ask_tool.set(false);
     live.turn_had_elicitation.set(false);
     live.turn_pr_refreshed.set(false);
@@ -2379,10 +2400,8 @@ fn update_tool_status(tool: ToolSignals, next: ToolStatus) {
 
 fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<String>, error: Option<String>) {
     finish_assistant(live);
-    live.permission.set(None);
-    if live.question.with_untracked(|q| q.as_ref().is_some_and(QuestionPrompt::is_elicitation)) {
-        live.question.set(None);
-    }
+    clear_pending_permissions(live);
+    clear_pending_elicitations(live, false);
     let had_ask = live.turn_had_ask_tool.replace(false);
     live.turn_had_elicitation.set(false);
     let raw_ask = live.pending_ask_input.borrow_mut().take();
@@ -2512,6 +2531,8 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
         AcpEvent::Ready { session_id, agent_name, model, modes } => {
             finish_assistant(live);
             settle_running_tools(live, ToolStatus::Completed);
+            clear_pending_permissions(live);
+            clear_pending_elicitations(live, false);
             live.turn_had_ask_tool.set(false);
             live.turn_had_elicitation.set(false);
             live.turn_pr_refreshed.set(false);
@@ -2616,6 +2637,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     tool.raw_input.set(tc.raw_input);
                 }
                 maybe_refresh_pr_for_tool(shell, live, &tc.id, tool);
+                if !job_is_running(tc.status) {
+                    prune_permissions_for_tool(shell, id, live, &tc.id);
+                }
             } else {
                 let tc_id = tc.id.clone();
                 let tool = live.owner.run(|| ToolSignals {
@@ -2632,9 +2656,13 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 live.tool_calls.borrow_mut().insert(tc.id, tool);
                 reveal_tool(live, tool, None);
                 maybe_refresh_pr_for_tool(shell, live, &tc_id, tool);
+                if !job_is_running(tc.status) {
+                    prune_permissions_for_tool(shell, id, live, &tc_id);
+                }
             }
         }
         AcpEvent::ToolCallUpdate(patch) => {
+            let terminal_status = patch.status.is_some_and(|s| !job_is_running(s));
             if let Some(tool) = live.tool_calls.borrow().get(&patch.id).copied() {
                 let was_todo = tool_icon_untracked(tool).is_todo();
                 if let Some(t) = patch.title {
@@ -2671,6 +2699,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 }
                 maybe_refresh_pr_for_tool(shell, live, &patch.id, tool);
             }
+            if terminal_status {
+                prune_permissions_for_tool(shell, id, live, &patch.id);
+            }
         }
         AcpEvent::PermissionRequest(mut req) => {
             if let Some(tool) = req
@@ -2696,17 +2727,16 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     req.raw_input = tool.raw_input.get_untracked();
                 }
             }
-            live.permission.set(Some(req));
-            live.status.set(AgentStatus::Permission);
-            shell.update_agent(id, |a| a.status = AgentStatus::Permission);
+            enqueue_permission(shell, id, live, req);
         }
         AcpEvent::ElicitationRequest(req) => {
+            let fallback_id = req.request_id.clone();
             if let Some(prompt) = QuestionPrompt::from_elicitation(req) {
                 live.turn_had_elicitation.set(true);
                 mark_active_ask_tools_answered(live);
-                live.question.set(Some(prompt));
-                live.status.set(AgentStatus::Permission);
-                shell.update_agent(id, |a| a.status = AgentStatus::Permission);
+                enqueue_elicitation(shell, id, live, prompt);
+            } else if let Some(client) = live.client.as_ref() {
+                client.respond_elicitation(fallback_id, "cancel", None);
             }
         }
         AcpEvent::TurnDone { stop_reason, error } => {
@@ -2718,7 +2748,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 live.queue_nav.set(None);
             }
             live.error.set(None);
-            live.question.set(None);
+            if live.pending_elicitations.borrow().is_empty() {
+                live.question.set(None);
+            }
             live.turn_had_ask_tool.set(false);
             live.turn_had_elicitation.set(false);
             live.turn_pr_refreshed.set(false);
@@ -2740,9 +2772,14 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     kind: EntryKind::User { text: body, attachments: attached, animate_in },
                 });
             });
-            live.status.set(AgentStatus::Running);
+            let next_status = if has_pending_interaction(live) {
+                AgentStatus::Permission
+            } else {
+                AgentStatus::Running
+            };
+            live.status.set(next_status);
             shell.update_agent(id, |a| {
-                a.status = AgentStatus::Running;
+                a.status = next_status;
                 if preview.is_some() {
                     a.prompt = preview;
                 }
@@ -2779,8 +2816,8 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             let was_starting = live.status.get_untracked() == AgentStatus::Starting;
             finish_assistant(live);
             settle_running_tools(live, ToolStatus::Failed);
-            live.permission.set(None);
-            live.question.set(None);
+            clear_pending_permissions(live);
+            clear_pending_elicitations(live, true);
             live.status.set(AgentStatus::Exited);
             shell.update_agent(id, |a| a.status = AgentStatus::Exited);
             let detail = stderr.trim();
@@ -3081,6 +3118,117 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     }
 }
 
+fn has_pending_interaction(live: &LiveAgent) -> bool {
+    !live.pending_permissions.borrow().is_empty() || !live.pending_elicitations.borrow().is_empty()
+}
+
+fn sync_interactive_status(shell: Shell, id: u64, live: &LiveAgent) {
+    let current = live.status.get_untracked();
+    if matches!(current, AgentStatus::Exited | AgentStatus::Starting) {
+        return;
+    }
+    if has_pending_interaction(live) {
+        if current != AgentStatus::Permission {
+            live.status.set(AgentStatus::Permission);
+            shell.update_agent(id, |a| a.status = AgentStatus::Permission);
+        }
+    } else if current == AgentStatus::Permission {
+        live.status.set(AgentStatus::Running);
+        shell.update_agent(id, |a| a.status = AgentStatus::Running);
+    }
+}
+
+fn sync_permission_signals(live: &LiveAgent) {
+    let (front, len) = {
+        let q = live.pending_permissions.borrow();
+        (q.front().cloned(), q.len())
+    };
+    if live.permission.get_untracked() != front {
+        live.permission.set(front);
+    }
+    if live.permission_queue_len.get_untracked() != len {
+        live.permission_queue_len.set(len);
+    }
+}
+
+fn enqueue_permission(shell: Shell, id: u64, live: &LiveAgent, req: PermissionRequest) {
+    {
+        let mut q = live.pending_permissions.borrow_mut();
+        if let Some(existing) = q.iter_mut().find(|r| r.request_id == req.request_id) {
+            *existing = req;
+        } else {
+            q.push_back(req);
+        }
+    }
+    sync_permission_signals(live);
+    sync_interactive_status(shell, id, live);
+}
+
+fn prune_permissions_for_tool(shell: Shell, id: u64, live: &LiveAgent, tool_call_id: &str) {
+    let changed = {
+        let mut q = live.pending_permissions.borrow_mut();
+        let before = q.len();
+        q.retain(|r| r.tool_call_id.as_deref() != Some(tool_call_id));
+        q.len() != before
+    };
+    if changed {
+        sync_permission_signals(live);
+        sync_interactive_status(shell, id, live);
+    }
+}
+
+fn clear_pending_permissions(live: &LiveAgent) {
+    live.pending_permissions.borrow_mut().clear();
+    sync_permission_signals(live);
+}
+
+fn elicitation_request_id(prompt: &QuestionPrompt) -> Option<&serde_json::Value> {
+    match &prompt.source {
+        QuestionSource::Elicitation { request_id } => Some(request_id),
+        QuestionSource::ReplyPrompt => None,
+    }
+}
+
+fn enqueue_elicitation(shell: Shell, id: u64, live: &LiveAgent, prompt: QuestionPrompt) {
+    let incoming_id = elicitation_request_id(&prompt).cloned();
+    let should_display = {
+        let mut q = live.pending_elicitations.borrow_mut();
+        if let Some(ref rid) = incoming_id {
+            if let Some(pos) = q.iter().position(|p| elicitation_request_id(p) == Some(rid)) {
+                q[pos] = prompt.clone();
+                pos == 0
+            } else {
+                let was_empty = q.is_empty();
+                q.push_back(prompt.clone());
+                was_empty
+            }
+        } else {
+            let was_empty = q.is_empty();
+            q.push_back(prompt.clone());
+            was_empty
+        }
+    };
+    let active_is_elicitation = live
+        .question
+        .with_untracked(|q| q.as_ref().is_some_and(QuestionPrompt::is_elicitation));
+    if should_display || !active_is_elicitation {
+        let front = live.pending_elicitations.borrow().front().cloned();
+        live.question.set(front);
+    }
+    sync_interactive_status(shell, id, live);
+}
+
+fn clear_pending_elicitations(live: &LiveAgent, clear_reply_prompt: bool) {
+    live.pending_elicitations.borrow_mut().clear();
+    if clear_reply_prompt
+        || live
+            .question
+            .with_untracked(|q| q.as_ref().is_some_and(QuestionPrompt::is_elicitation))
+    {
+        live.question.set(None);
+    }
+}
+
 fn cancel_turn(shell: Shell, id: u64, live: &LiveAgent) {
     cancel_turn_inner(shell, id, live, false);
 }
@@ -3090,36 +3238,55 @@ fn cancel_turn_inner(shell: Shell, id: u64, live: &LiveAgent, preserve_force: bo
         live.force_dispatch_on_cancel.set(false);
     }
     settle_running_tools(live, ToolStatus::Cancelled);
-    if let Some(client) = live.client.as_ref() {
-        if let Some(req) = live.permission.get_untracked() {
-            client.respond_permission(req.request_id, None);
-            live.permission.set(None);
-        }
-        if let Some(q) = live.question.get_untracked() {
-            if let QuestionSource::Elicitation { request_id } = q.source {
-                mark_active_ask_tools_answered(live);
-                client.respond_elicitation(request_id, "cancel", None);
+    let perms: Vec<PermissionRequest> = live.pending_permissions.borrow_mut().drain(..).collect();
+    sync_permission_signals(live);
+    let mut elic_ids: Vec<serde_json::Value> = live
+        .pending_elicitations
+        .borrow_mut()
+        .drain(..)
+        .filter_map(|q| match q.source {
+            QuestionSource::Elicitation { request_id } => Some(request_id),
+            QuestionSource::ReplyPrompt => None,
+        })
+        .collect();
+    if let Some(q) = live.question.get_untracked() {
+        if let QuestionSource::Elicitation { request_id } = q.source {
+            if !elic_ids.iter().any(|id| id == &request_id) {
+                elic_ids.push(request_id);
             }
-            live.question.set(None);
+        }
+        live.question.set(None);
+    }
+    if !elic_ids.is_empty() {
+        mark_active_ask_tools_answered(live);
+    }
+    if let Some(client) = live.client.as_ref() {
+        for req in perms {
+            client.respond_permission(req.request_id, None);
+        }
+        for request_id in elic_ids {
+            client.respond_elicitation(request_id, "cancel", None);
         }
         client.cancel();
-        if live.status.get_untracked() == AgentStatus::Permission {
-            live.status.set(AgentStatus::Running);
-            shell.update_agent(id, |a| a.status = AgentStatus::Running);
-        }
+        sync_interactive_status(shell, id, live);
     }
 }
 
 fn answer_permission(shell: Shell, id: u64, live: &LiveAgent, option_id: Option<&str>) {
-    let Some(req) = live.permission.get_untracked() else {
+    let req = live
+        .pending_permissions
+        .borrow_mut()
+        .pop_front()
+        .or_else(|| live.permission.get_untracked());
+    let Some(req) = req else {
+        sync_permission_signals(live);
         return;
     };
-    live.permission.set(None);
+    sync_permission_signals(live);
     if let Some(client) = live.client.as_ref() {
         client.respond_permission(req.request_id, option_id);
     }
-    live.status.set(AgentStatus::Running);
-    shell.update_agent(id, |a| a.status = AgentStatus::Running);
+    sync_interactive_status(shell, id, live);
 }
 
 fn is_ask_tool(name: Option<&str>, title: &str) -> bool {
@@ -3510,21 +3677,28 @@ fn submit_question_prompt(shell: Shell, id: u64, live: &LiveAgent) {
     let Some(prompt) = live.question.get_untracked() else {
         return;
     };
-    live.question.set(None);
     live.turn_had_ask_tool.set(false);
     *live.pending_ask_input.borrow_mut() = None;
     match prompt.source {
         QuestionSource::Elicitation { ref request_id } => {
+            let next = {
+                let mut q = live.pending_elicitations.borrow_mut();
+                if let Some(pos) = q.iter().position(|p| elicitation_request_id(p) == Some(request_id)) {
+                    q.remove(pos);
+                }
+                q.front().cloned()
+            };
+            live.question.set(next);
             live.turn_had_elicitation.set(true);
             mark_active_ask_tools_answered(live);
             let content = prompt.build_elicitation_content();
             if let Some(client) = live.client.as_ref() {
                 client.respond_elicitation(request_id.clone(), "accept", Some(content));
             }
-            live.status.set(AgentStatus::Running);
-            shell.update_agent(id, |a| a.status = AgentStatus::Running);
+            sync_interactive_status(shell, id, live);
         }
         QuestionSource::ReplyPrompt => {
+            live.question.set(None);
             let reply = prompt.format_reply_text();
             if !reply.trim().is_empty() {
                 let _ = send_prompt_with_attachments(shell, id, &reply, Vec::new());
@@ -3538,17 +3712,23 @@ fn dismiss_question(shell: Shell, id: u64, live: &LiveAgent) {
         return;
     };
     live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
-    live.question.set(None);
     if let QuestionSource::Elicitation { request_id } = prompt.source {
+        let next = {
+            let mut q = live.pending_elicitations.borrow_mut();
+            if let Some(pos) = q.iter().position(|p| elicitation_request_id(p) == Some(&request_id)) {
+                q.remove(pos);
+            }
+            q.front().cloned()
+        };
+        live.question.set(next);
         live.turn_had_elicitation.set(true);
         mark_active_ask_tools_answered(live);
         if let Some(client) = live.client.as_ref() {
             client.respond_elicitation(request_id, "cancel", None);
         }
-        if live.status.get_untracked() == AgentStatus::Permission {
-            live.status.set(AgentStatus::Running);
-            shell.update_agent(id, |a| a.status = AgentStatus::Running);
-        }
+        sync_interactive_status(shell, id, live);
+    } else {
+        live.question.set(None);
     }
 }
 
@@ -7840,6 +8020,7 @@ fn permission_option_hint(opt: &PermissionOption, all: &[PermissionOption]) -> O
 /// action headers, unified diffs, command blocks, and clickable file paths.
 fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let perm = live.permission;
+    let queue_len = live.permission_queue_len;
     let cwd = live.cwd.clone();
     dynamic(move || {
         let req = perm.get()?;
@@ -7855,6 +8036,24 @@ fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             .pt(px(10.0))
             .pb_2()
             .child(chip("✋", vm.action_label.clone(), warning))
+            .child(dynamic(move || {
+                let total = queue_len.get();
+                (total > 1).then(|| {
+                    view()
+                        .rounded_full()
+                        .px_2()
+                        .py(px(1.0))
+                        .bg(rgba(0xf59e0b26))
+                        .flex_shrink_0()
+                        .child(
+                            text(format!("1 / {total}"))
+                                .font_family(terminals::font_family())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(warning()),
+                        )
+                })
+            }))
             .child(
                 svg(ImageSrc::svg_markup(icon.svg()))
                     .w(px(14.0))
@@ -13037,7 +13236,9 @@ Which loader style do you want on the card?
                     kind: "allow_once".into(),
                 }],
             }),
+            pending_permissions: Vec::new(),
             pending_elicitation: None,
+            pending_elicitations: Vec::new(),
             supports_steering: false,
             queued_prompts: vec![DaemonQueuedPrompt {
                 id: 501,
@@ -13415,7 +13616,10 @@ Which loader style do you want on the card?
                     entries: owner.run(|| signal(Vec::new())),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: owner.run(|| signal(None)),
+                    permission_queue_len: owner.run(|| signal(0)),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                     question: owner.run(|| signal(None)),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
                     pending_ask_input: Rc::new(RefCell::new(None)),
                     turn_had_ask_tool: Rc::new(Cell::new(false)),
                     turn_had_elicitation: Rc::new(Cell::new(false)),
@@ -13857,7 +14061,10 @@ Which loader style do you want on the card?
                 entries,
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
                 pending_ask_input: Rc::new(RefCell::new(None)),
                 turn_had_ask_tool: Rc::new(Cell::new(false)),
                 turn_had_elicitation: Rc::new(Cell::new(false)),
@@ -14109,7 +14316,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     entries: owner.run(|| signal(Vec::new())),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: owner.run(|| signal(None)),
+                    permission_queue_len: owner.run(|| signal(0)),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                     question: owner.run(|| signal(None)),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
                     pending_ask_input: Rc::new(RefCell::new(None)),
                     turn_had_ask_tool: Rc::new(Cell::new(false)),
                     turn_had_elicitation: Rc::new(Cell::new(false)),
@@ -14229,7 +14439,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     entries: owner.run(|| signal(Vec::new())),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: owner.run(|| signal(None)),
+                    permission_queue_len: owner.run(|| signal(0)),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                     question: owner.run(|| signal(None)),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
                     pending_ask_input: Rc::new(RefCell::new(None)),
                     turn_had_ask_tool: Rc::new(Cell::new(false)),
                     turn_had_elicitation: Rc::new(Cell::new(false)),
@@ -14439,7 +14652,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         entries: signal(Vec::new()),
                         tool_calls: Rc::new(RefCell::new(HashMap::new())),
                         permission: signal(None),
+                        permission_queue_len: signal(0),
+                        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                         question: signal(None),
+                        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
                         pending_ask_input: Rc::new(RefCell::new(None)),
                         turn_had_ask_tool: Rc::new(Cell::new(false)),
                         turn_had_elicitation: Rc::new(Cell::new(false)),
@@ -14646,7 +14862,10 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         }]),
                         tool_calls: Rc::new(RefCell::new(HashMap::new())),
                         permission: signal(None),
+                        permission_queue_len: signal(0),
+                        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                         question: signal(None),
+                        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
                         pending_ask_input: Rc::new(RefCell::new(None)),
                         turn_had_ask_tool: Rc::new(Cell::new(false)),
                         turn_had_elicitation: Rc::new(Cell::new(false)),
@@ -14738,4 +14957,334 @@ Active phase 2/2 \"Verify & Push\" (0/2).
         .expect("parked q strict walk test passes");
     }
 
+    #[test]
+    fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let owner = Owner::detached();
+                let tab_id = 91_u64;
+                let shell = owner.run(|| Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(vec![crate::state::AgentTab {
+                        id: tab_id,
+                        cwd: "/tmp".into(),
+                        program: "omp".into(),
+                        args: vec!["acp".into()],
+                        label: "omp".into(),
+                        command: "omp acp".into(),
+                        status: AgentStatus::Running,
+                        session_id: None,
+                        daemon_session_id: None,
+                        model: None,
+                        prompt: None,
+                    }]),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                let live = owner.run(|| LiveAgent {
+                    owner,
+                    agent_name: signal("omp".into()),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: None,
+                    entries: signal(Vec::new()),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    queue_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, true)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Running),
+                    model: signal(None),
+                    modes: signal(None),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    parked_walk: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                });
+
+                let mk_perm = |id: u64, tc_id: &str, title: &str| PermissionRequest {
+                    request_id: serde_json::json!(id),
+                    tool_call_id: Some(tc_id.into()),
+                    title: title.into(),
+                    name: Some("bash".into()),
+                    kind: Some("execute".into()),
+                    locations: Vec::new(),
+                    diffs: Vec::new(),
+                    raw_input: None,
+                    detail: None,
+                    options: vec![PermissionOption {
+                        option_id: "allow".into(),
+                        name: "Allow".into(),
+                        kind: "allow_once".into(),
+                    }],
+                };
+
+                // Three concurrent permission requests arrive back-to-back.
+                apply_event(shell, tab_id, &live, AcpEvent::PermissionRequest(mk_perm(1, "tc_1", "cmd 1")));
+                apply_event(shell, tab_id, &live, AcpEvent::PermissionRequest(mk_perm(2, "tc_2", "cmd 2")));
+                apply_event(shell, tab_id, &live, AcpEvent::PermissionRequest(mk_perm(3, "tc_3", "cmd 3")));
+
+                assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+                assert_eq!(shell.agent(tab_id).unwrap().status, AgentStatus::Permission);
+                assert_eq!(live.permission_queue_len.get_untracked(), 3);
+                assert_eq!(live.permission.get_untracked().unwrap().request_id, serde_json::json!(1));
+
+                // Superseded tool call #2 finishes as Failed -> pruned from queue without clobbering #1 or #3.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                        id: "tc_2".into(),
+                        title: None,
+                        name: None,
+                        kind: None,
+                        status: Some(ToolStatus::Failed),
+                        output: Some("Permission request superseded by user steering".into()),
+                        raw_input: None,
+                    }),
+                );
+                assert_eq!(live.permission_queue_len.get_untracked(), 2);
+                assert_eq!(live.permission.get_untracked().unwrap().request_id, serde_json::json!(1));
+                assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+
+                // Answering #1 advances straight to #3 and stays in Permission status.
+                answer_permission(shell, tab_id, &live, Some("allow"));
+                assert_eq!(live.permission_queue_len.get_untracked(), 1);
+                assert_eq!(live.permission.get_untracked().unwrap().request_id, serde_json::json!(3));
+                assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+                assert_eq!(shell.agent(tab_id).unwrap().status, AgentStatus::Permission);
+
+                // Answering #3 drains the queue and returns to Running.
+                answer_permission(shell, tab_id, &live, Some("allow"));
+                assert_eq!(live.permission_queue_len.get_untracked(), 0);
+                assert!(live.permission.get_untracked().is_none());
+                assert_eq!(live.status.get_untracked(), AgentStatus::Running);
+                assert_eq!(shell.agent(tab_id).unwrap().status, AgentStatus::Running);
+
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("concurrent permissions queue test passes");
+    }
+
+    #[test]
+    fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answered() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let owner = Owner::detached();
+                let tab_id = 92_u64;
+                let shell = owner.run(|| Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(vec![crate::state::AgentTab {
+                        id: tab_id,
+                        cwd: "/tmp".into(),
+                        program: "omp".into(),
+                        args: vec!["acp".into()],
+                        label: "omp".into(),
+                        command: "omp acp".into(),
+                        status: AgentStatus::Running,
+                        session_id: None,
+                        daemon_session_id: None,
+                        model: None,
+                        prompt: None,
+                    }]),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                let live = owner.run(|| LiveAgent {
+                    owner,
+                    agent_name: signal("omp".into()),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: None,
+                    entries: signal(Vec::new()),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    queue_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, true)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Running),
+                    model: signal(None),
+                    modes: signal(None),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    parked_walk: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                });
+
+                let mk_elic = |id: u64, msg: &str| crate::acp::ElicitationRequest {
+                    request_id: serde_json::json!(id),
+                    message: msg.into(),
+                    fields: vec![crate::acp::ElicitationField {
+                        key: "confirm".into(),
+                        label: msg.into(),
+                        description: None,
+                        required: true,
+                        kind: ElicitationFieldKind::Boolean,
+                    }],
+                };
+
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::PermissionRequest(PermissionRequest {
+                        request_id: serde_json::json!(10),
+                        tool_call_id: Some("tc_p".into()),
+                        title: "run cmd".into(),
+                        name: Some("bash".into()),
+                        kind: Some("execute".into()),
+                        locations: Vec::new(),
+                        diffs: Vec::new(),
+                        raw_input: None,
+                        detail: None,
+                        options: vec![PermissionOption {
+                            option_id: "allow".into(),
+                            name: "Allow".into(),
+                            kind: "allow_once".into(),
+                        }],
+                    }),
+                );
+                apply_event(shell, tab_id, &live, AcpEvent::ElicitationRequest(mk_elic(20, "First?")));
+                apply_event(shell, tab_id, &live, AcpEvent::ElicitationRequest(mk_elic(21, "Second?")));
+
+                // Answering the permission must keep Permission status while elicitations remain.
+                answer_permission(shell, tab_id, &live, Some("allow"));
+                assert!(live.permission.get_untracked().is_none());
+                assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+                assert_eq!(
+                    live.question.get_untracked().unwrap().source,
+                    QuestionSource::Elicitation { request_id: serde_json::json!(20) }
+                );
+
+                // Submitting elicitation 20 advances to elicitation 21 and stays in Permission status.
+                submit_question_prompt(shell, tab_id, &live);
+                assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+                assert_eq!(
+                    live.question.get_untracked().unwrap().source,
+                    QuestionSource::Elicitation { request_id: serde_json::json!(21) }
+                );
+
+                // Dismissing elicitation 21 drains the last pending interaction -> Running.
+                dismiss_question(shell, tab_id, &live);
+                assert!(live.question.get_untracked().is_none());
+                assert_eq!(live.status.get_untracked(), AgentStatus::Running);
+                assert_eq!(shell.agent(tab_id).unwrap().status, AgentStatus::Running);
+
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("mixed permission and parallel elicitations test passes");
+    }
 }
