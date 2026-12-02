@@ -56,7 +56,7 @@ pub fn servers_for_tab(tab_id: u64, harness: &str) -> Vec<McpServerConfig> {
     servers_for_tab_from(&path(), tab_id, harness)
 }
 
-fn servers_for_tab_from(config_path: &Path, tab_id: u64, harness: &str) -> Vec<McpServerConfig> {
+pub(crate) fn servers_for_tab_from(config_path: &Path, tab_id: u64, harness: &str) -> Vec<McpServerConfig> {
     let target_harness = harness_key(harness);
     let mut out = vec![super::acp_server_for_tab(tab_id)];
     let mut seen: HashSet<String> = HashSet::from(["rivet".to_owned()]);

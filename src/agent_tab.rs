@@ -910,6 +910,14 @@ enum ParkedOverlay {
     Notice(String),
 }
 
+#[derive(Debug, Clone)]
+struct PendingReload {
+    previous_session_id: Option<String>,
+    cleared_entries: bool,
+    mcp_count: usize,
+    previous_mode: Option<String>,
+}
+
 #[derive(Clone)]
 struct LiveAgent {
     /// Dedicated reactive root for this session's lifetime so signals and
@@ -919,7 +927,10 @@ struct LiveAgent {
     agent_name: Signal<String>,
     harness: String,
     cwd: String,
-    client: Option<Arc<AcpClient>>,
+    client: Rc<RefCell<Option<Arc<AcpClient>>>>,
+    /// Monotonic client generation bumped on `/reload` so stale event loops
+    /// and batcher ticks from a replaced subprocess exit immediately.
+    generation: Rc<Cell<u64>>,
     entries: Signal<Vec<ThreadEntry>>,
     tool_calls: Rc<RefCell<HashMap<String, ToolSignals>>>,
     permission: Signal<Option<PermissionRequest>>,
@@ -989,6 +1000,14 @@ struct LiveAgent {
     parked_count: Signal<usize>,
     /// Queue file path to delete once a `/q plan` turn finishes without error or cancel.
     pending_queue_clear: Rc<RefCell<Option<PathBuf>>>,
+    /// Active `/reload` transition waiting for the replacement subprocess to replay or reach `Ready`.
+    pending_reload: Rc<RefCell<Option<PendingReload>>>,
+}
+
+impl LiveAgent {
+    fn client(&self) -> Option<Arc<AcpClient>> {
+        self.client.borrow().clone()
+    }
 }
 
 /// Picks the byte length of the next progressive slice to reveal from buffered
@@ -1104,6 +1123,7 @@ struct StreamBatcher {
     shell: Shell,
     id: u64,
     live: LiveAgent,
+    generation: u64,
     queue: RefCell<VecDeque<QueuedItem>>,
     last_text_flush_ms: Cell<f64>,
     last_tool_reveal_ms: Cell<f64>,
@@ -1111,16 +1131,21 @@ struct StreamBatcher {
 }
 
 impl StreamBatcher {
-    fn new(shell: Shell, id: u64, live: LiveAgent) -> Rc<Self> {
+    fn new(shell: Shell, id: u64, live: LiveAgent, generation: u64) -> Rc<Self> {
         Rc::new(Self {
             shell,
             id,
             live,
+            generation,
             queue: RefCell::new(VecDeque::new()),
             last_text_flush_ms: Cell::new(0.0),
             last_tool_reveal_ms: Cell::new(0.0),
             tick_scheduled: Cell::new(false),
         })
+    }
+
+    fn is_current(&self) -> bool {
+        self.live.generation.get() == self.generation && SESSIONS.with(|s| s.borrow().contains_key(&self.id))
     }
 
     fn is_replaying(&self) -> bool {
@@ -1241,6 +1266,10 @@ impl StreamBatcher {
     }
 
     fn flush_all(&self) {
+        if !self.is_current() {
+            self.queue.borrow_mut().clear();
+            return;
+        }
         while let Some(item) = self.queue.borrow_mut().pop_front() {
             match item {
                 QueuedItem::Thought(t) if !t.is_empty() => append_thought(&self.live, t),
@@ -1376,7 +1405,7 @@ impl StreamBatcher {
     }
 
     fn flush_or_schedule(self: &Rc<Self>) {
-        if self.tick_scheduled.get() || self.queue.borrow().is_empty() {
+        if !self.is_current() || self.tick_scheduled.get() || self.queue.borrow().is_empty() {
             return;
         }
         let now = nsh_core::time::unix_ms();
@@ -1391,7 +1420,7 @@ impl StreamBatcher {
             spawn(async move {
                 timer(Duration::from_millis(wait_ms)).await;
                 this.tick_scheduled.set(false);
-                if SESSIONS.with(|s| s.borrow().contains_key(&this.id)) {
+                if this.is_current() {
                     this.flush_or_schedule();
                 }
             });
@@ -1402,6 +1431,41 @@ impl StreamBatcher {
 thread_local! {
     static SESSIONS: RefCell<HashMap<u64, LiveAgent>> = RefCell::new(HashMap::new());
     static NEXT_KEY: Cell<u64> = const { Cell::new(1) };
+    #[cfg(test)]
+    static TEST_MCP_CONFIG_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn mcp_servers_for_tab(id: u64, program: &str) -> Vec<crate::acp::McpServerConfig> {
+    #[cfg(test)]
+    if let Some(path) = TEST_MCP_CONFIG_PATH.with(|p| p.borrow().clone()) {
+        return crate::mcp::config::servers_for_tab_from(&path, id, program);
+    }
+    if cfg!(test) {
+        vec![crate::mcp::acp_server_for_tab(id)]
+    } else {
+        crate::mcp::config::servers_for_tab(id, program)
+    }
+}
+
+fn spawn_acp_client(
+    cwd: &str,
+    program: &str,
+    args: &[String],
+    display: &str,
+    mcp_servers: Vec<crate::acp::McpServerConfig>,
+    resume_session: Option<String>,
+) -> Result<(Arc<AcpClient>, tokio::sync::mpsc::UnboundedReceiver<AcpEvent>), String> {
+    if cfg!(test) {
+        AcpClient::spawn(cwd, program, args, mcp_servers, resume_session)
+    } else {
+        match AcpClient::spawn_daemon(cwd, program, args, display, mcp_servers.clone(), resume_session.clone()) {
+            Ok(pair) => Ok(pair),
+            Err(e) => {
+                eprintln!("rivet: acpd spawn failed ({e}); falling back to direct ACP subprocess");
+                AcpClient::spawn(cwd, program, args, mcp_servers, resume_session)
+            }
+        }
+    }
 }
 
 fn next_key() -> u64 {
@@ -1475,22 +1539,8 @@ pub fn start(
     let follow_tail = Rc::new(Cell::new(true));
     let started_at_ms = nsh_core::time::unix_ms();
 
-    let mcp_servers = if cfg!(test) {
-        vec![crate::mcp::acp_server_for_tab(id)]
-    } else {
-        crate::mcp::config::servers_for_tab(id, &program)
-    };
-    let spawned = if cfg!(test) {
-        AcpClient::spawn(&cwd, &program, &args, mcp_servers, resume_session)
-    } else {
-        match AcpClient::spawn_daemon(&cwd, &program, &args, &display, mcp_servers.clone(), resume_session.clone()) {
-            Ok(pair) => Ok(pair),
-            Err(e) => {
-                eprintln!("rivet: acpd spawn failed ({e}); falling back to direct ACP subprocess");
-                AcpClient::spawn(&cwd, &program, &args, mcp_servers, resume_session)
-            }
-        }
-    };
+    let mcp_servers = mcp_servers_for_tab(id, &program);
+    let spawned = spawn_acp_client(&cwd, &program, &args, &display, mcp_servers, resume_session);
 
     match spawned {
         Ok((client, rx)) => {
@@ -1506,7 +1556,8 @@ pub fn start(
                 agent_name,
                 harness,
                 cwd,
-                client: Some(client),
+                client: Rc::new(RefCell::new(Some(client))),
+                generation: Rc::new(Cell::new(1)),
                 entries,
                 tool_calls,
                 permission,
@@ -1545,10 +1596,11 @@ pub fn start(
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
             refresh_parked_count_async(live.clone());
-            spawn_event_loop(shell, id, live, rx);
+            spawn_event_loop(shell, id, live, 1, rx);
         }
         Err(msg) => {
             status.set(AgentStatus::Exited);
@@ -1564,7 +1616,8 @@ pub fn start(
                         agent_name,
                         harness,
                         cwd,
-                        client: None,
+                        client: Rc::new(RefCell::new(None)),
+                        generation: Rc::new(Cell::new(1)),
                         entries,
                         tool_calls,
                         permission,
@@ -1603,6 +1656,7 @@ pub fn start(
                         parked_overlay: owner.run(|| signal(None)),
                         parked_count: owner.run(|| signal(0)),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
+                        pending_reload: Rc::new(RefCell::new(None)),
                     },
                 )
             });
@@ -1664,7 +1718,8 @@ pub fn attach(
         agent_name,
         harness,
         cwd: snapshot.cwd.clone(),
-        client: Some(client),
+        client: Rc::new(RefCell::new(Some(client))),
+        generation: Rc::new(Cell::new(1)),
         entries,
         tool_calls: Rc::new(RefCell::new(HashMap::new())),
         permission,
@@ -1704,6 +1759,7 @@ pub fn attach(
         parked_overlay: owner.run(|| signal(None)),
         parked_count: owner.run(|| signal(0)),
         pending_queue_clear: Rc::new(RefCell::new(None)),
+        pending_reload: Rc::new(RefCell::new(None)),
     };
 
     refresh_parked_count_async(live.clone());
@@ -1838,33 +1894,36 @@ pub fn attach(
     });
 
     SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
-    spawn_event_loop(shell, id, live, rx);
+    spawn_event_loop(shell, id, live, 1, rx);
 }
 
 fn spawn_event_loop(
     shell: Shell,
     id: u64,
     live: LiveAgent,
+    generation: u64,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<AcpEvent>,
 ) {
-    let batcher = StreamBatcher::new(shell, id, live.clone());
+    let batcher = StreamBatcher::new(shell, id, live.clone(), generation);
     let owner = live.owner;
     owner.run(|| {
         spawn(async move {
             while let Some(first) = rx.recv().await {
-                if !SESSIONS.with(|s| s.borrow().contains_key(&id)) {
+                if !batcher.is_current() {
                     break;
                 }
                 ingest_event(shell, id, &live, &batcher, first);
                 while let Ok(next) = rx.try_recv() {
-                    if !SESSIONS.with(|s| s.borrow().contains_key(&id)) {
+                    if !batcher.is_current() {
                         return;
                     }
                     ingest_event(shell, id, &live, &batcher, next);
                 }
                 batcher.flush_or_schedule();
             }
-            batcher.flush_all();
+            if batcher.is_current() {
+                batcher.flush_all();
+            }
         });
     });
 }
@@ -1935,7 +1994,7 @@ fn enqueue_prompt(live: &LiveAgent, text: String, attachments: Vec<Attachment>) 
         queued_at_ms,
     };
     live.queued_prompts.update(|q| q.push(item));
-    if let Some(client) = live.client.as_ref() {
+    if let Some(client) = live.client() {
         if let Err(e) = client.enqueue_prompt(&DaemonQueuedPrompt {
             id: queued_id,
             text: trimmed,
@@ -1954,7 +2013,7 @@ fn remove_queued_prompt(live: &LiveAgent, queued_id: u64) {
     if live.queued_prompts.with_untracked(Vec::is_empty) {
         live.queue_nav.set(None);
     }
-    if let Some(client) = live.client.as_ref() {
+    if let Some(client) = live.client() {
         client.remove_queued_prompt(queued_id);
     }
 }
@@ -2058,7 +2117,7 @@ fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64) -> bool {
     let Some(item) = pulled else {
         return false;
     };
-    if let Some(client) = live.client.as_ref() {
+    if let Some(client) = live.client() {
         client.remove_queued_prompt(item.id);
     }
     let next_img = item
@@ -2089,7 +2148,7 @@ fn dispatch_next_queued(shell: Shell, id: u64, live: &LiveAgent) -> bool {
     let Some(item) = next else {
         return false;
     };
-    if let Some(client) = live.client.as_ref() {
+    if let Some(client) = live.client() {
         client.remove_queued_prompt(item.id);
     }
     send_prompt_with_attachments(shell, id, &item.text, item.attachments).is_ok()
@@ -2107,7 +2166,7 @@ fn force_dispatch_queued(shell: Shell, id: u64, live: &LiveAgent, queued_id: u64
     if matches!(status, AgentStatus::Starting | AgentStatus::Exited) {
         return;
     }
-    let Some(client) = live.client.as_ref() else {
+    let Some(client) = live.client() else {
         return;
     };
     if client.is_daemon() {
@@ -2217,7 +2276,7 @@ fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: 
     if display_text.is_empty() && attachments.is_empty() {
         return Err("Prompt text is empty".into());
     }
-    let client = live.client.as_ref().ok_or_else(|| "Agent connection unavailable".to_owned())?;
+    let client = live.client().ok_or_else(|| "Agent connection unavailable".to_owned())?;
     let blocks = build_prompt_blocks(&display_text, &attachments);
     let attachments_json = serialize_attachments(&attachments);
     live.error.set(None);
@@ -2262,7 +2321,8 @@ fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: 
 /// Closes tab `id`'s ACP subprocess and drops its state.
 pub fn close(id: u64) {
     if let Some(live) = SESSIONS.with(|s| s.borrow_mut().remove(&id)) {
-        if let Some(client) = live.client {
+        live.generation.set(live.generation.get().wrapping_add(1));
+        if let Some(client) = live.client.borrow_mut().take() {
             client.close();
         }
         live.owner.dispose();
@@ -2270,6 +2330,26 @@ pub fn close(id: u64) {
 }
 
 fn ingest_event(shell: Shell, id: u64, live: &LiveAgent, batcher: &StreamBatcher, event: AcpEvent) {
+    let is_non_empty_replay = match &event {
+        AcpEvent::UserChunk(s) | AcpEvent::TextChunk(s) | AcpEvent::ThoughtChunk(s) => !s.is_empty(),
+        AcpEvent::ToolCall(_) => true,
+        _ => false,
+    };
+    if is_non_empty_replay {
+        let should_clear = {
+            let mut guard = live.pending_reload.borrow_mut();
+            match guard.as_mut() {
+                Some(pending) if !pending.cleared_entries => {
+                    pending.cleared_entries = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if should_clear {
+            clear_transcript_for_reload(live);
+        }
+    }
     match event {
         AcpEvent::TextChunk(chunk) => batcher.push_text(chunk),
         AcpEvent::ThoughtChunk(chunk) => batcher.push_thought(chunk),
@@ -2454,7 +2534,7 @@ fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<
         let force = live.force_dispatch_on_cancel.replace(false);
         if (force || (!had_error && !cancelled))
             && live.local_steering_in_flight.borrow().is_empty()
-            && !live.client.as_ref().is_some_and(|c| c.is_daemon())
+            && !live.client().is_some_and(|c| c.is_daemon())
         {
             dispatch_next_queued(shell, id, live);
         }
@@ -2533,6 +2613,18 @@ fn append_thought(live: &LiveAgent, chunk: String) {
 fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
     match event {
         AcpEvent::Ready { session_id, agent_name, model, modes } => {
+            let pending_reload = live.pending_reload.borrow_mut().take();
+            let reload_fresh_fallback = pending_reload
+                .as_ref()
+                .and_then(|p| p.previous_session_id.as_deref())
+                .is_some_and(|prev| prev != session_id.as_str());
+            if let Some(ref pending) = pending_reload {
+                if reload_fresh_fallback && !pending.cleared_entries {
+                    clear_transcript_for_reload(live);
+                    live.usage.set(None);
+                    shell.update_agent(id, |a| a.prompt = None);
+                }
+            }
             finish_assistant(live);
             settle_running_tools(live, ToolStatus::Completed);
             clear_pending_permissions(live);
@@ -2542,12 +2634,29 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             live.turn_pr_refreshed.set(false);
             *live.pending_ask_input.borrow_mut() = None;
             live.status.set(AgentStatus::Idle);
-            if let Some(client) = live.client.as_ref() {
+            if let Some(client) = live.client() {
                 live.supports_steering.set(client.refresh_supports_steering());
             }
             live.model.set(model.clone());
             live.modes.set(modes.clone());
             live.agent_name.set(friendly_agent_name(agent_name.as_deref(), &live.harness));
+            if let Some(ref pending) = pending_reload {
+                if let (Some(prev_mode), Some(m)) = (pending.previous_mode.as_deref(), modes.as_ref()) {
+                    if let Some(opt) = m.available.iter().find(|o| o.id == prev_mode) {
+                        if opt.id != m.current_id {
+                            set_mode(live, &opt.id);
+                        }
+                    }
+                }
+                let n = pending.mcp_count;
+                let noun = if n == 1 { "MCP server" } else { "MCP servers" };
+                let notice = if reload_fresh_fallback {
+                    format!("Reloaded as fresh session ({n} {noun})")
+                } else {
+                    format!("Reloaded session ({n} {noun})")
+                };
+                live.parked_overlay.set(Some(ParkedOverlay::Notice(notice)));
+            }
             if !live.applied_default_mode.replace(true) {
                 if let Some(m) = modes.as_ref() {
                     let configured = shell.settings.with_untracked(|s| crate::acp::default_mode_for(s, &live.harness));
@@ -2586,7 +2695,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     a.prompt = replayed_prompt;
                 }
             });
-            if !live.client.as_ref().is_some_and(|c| c.is_daemon()) {
+            if !live.client().is_some_and(|c| c.is_daemon()) {
                 dispatch_next_queued(shell, id, live);
             }
         }
@@ -2739,7 +2848,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 live.turn_had_elicitation.set(true);
                 mark_active_ask_tools_answered(live);
                 enqueue_elicitation(shell, id, live, prompt);
-            } else if let Some(client) = live.client.as_ref() {
+            } else if let Some(client) = live.client() {
                 client.respond_elicitation(fallback_id, "cancel", None);
             }
         }
@@ -2797,7 +2906,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             if let Some(msg) = error {
                 live.error.set(Some(msg));
             } else if prompt_required {
-                if let Some(client) = live.client.as_ref() {
+                if let Some(client) = live.client() {
                     if client.is_daemon() {
                         if live.status.get_untracked() == AgentStatus::Idle {
                             live.status.set(AgentStatus::Running);
@@ -2817,6 +2926,13 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             }
         }
         AcpEvent::Exited { code, stderr } => {
+            if live.pending_reload.borrow_mut().take().is_some()
+                && live
+                    .parked_overlay
+                    .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(m)) if m == "Reloading session…"))
+            {
+                live.parked_overlay.set(None);
+            }
             let was_starting = live.status.get_untracked() == AgentStatus::Starting;
             finish_assistant(live);
             settle_running_tools(live, ToolStatus::Failed);
@@ -3075,6 +3191,113 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, has_attach
     true
 }
 
+fn is_reload_command(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("/reload")
+}
+
+fn clear_transcript_for_reload(live: &LiveAgent) {
+    live.entries.set(Vec::new());
+    live.tool_calls.borrow_mut().clear();
+    live.answered_ask_tools.borrow_mut().clear();
+    live.pr_refreshed_tools.borrow_mut().clear();
+}
+
+/// Restarts the tab's ACP subprocess in place with freshly loaded `mcp.json`
+/// servers (and any updated agent config), resuming the current `session_id`
+/// when the harness supports `session/load`.
+fn reload_session(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(tab) = shell.agent(id) else {
+        live.error.set(Some("Agent session metadata unavailable".into()));
+        return;
+    };
+    let previous_mode = live
+        .modes
+        .with_untracked(|m| m.as_ref().map(|sm| sm.current_id.clone()));
+    let generation = live.generation.get().wrapping_add(1);
+    live.generation.set(generation);
+
+    finish_assistant(live);
+    settle_running_tools(live, ToolStatus::Cancelled);
+    clear_pending_permissions(live);
+    clear_pending_elicitations(live, true);
+    live.turn_had_ask_tool.set(false);
+    live.turn_had_elicitation.set(false);
+    live.turn_pr_refreshed.set(false);
+    *live.pending_ask_input.borrow_mut() = None;
+    live.force_dispatch_on_cancel.set(false);
+    live.local_steering_in_flight.borrow_mut().clear();
+    live.error.set(None);
+    live.commands.set(Vec::new());
+    if let Some(old_client) = live.client.borrow_mut().take() {
+        old_client.close();
+    }
+
+    let mcp_servers = mcp_servers_for_tab(id, &tab.program);
+    let mcp_count = mcp_servers.len();
+    let resume_session = tab.session_id.filter(|s| !s.is_empty());
+
+    live.status.set(AgentStatus::Starting);
+    shell.update_agent(id, |a| {
+        a.status = AgentStatus::Starting;
+        a.daemon_session_id = None;
+    });
+    live.parked_overlay
+        .set(Some(ParkedOverlay::Notice("Reloading session…".into())));
+    *live.pending_reload.borrow_mut() = Some(PendingReload {
+        previous_session_id: resume_session.clone(),
+        cleared_entries: false,
+        mcp_count,
+        previous_mode,
+    });
+
+    match spawn_acp_client(&tab.cwd, &tab.program, &tab.args, &tab.command, mcp_servers, resume_session) {
+        Ok((client, rx)) => {
+            if let Some(did) = client.daemon_session_id() {
+                let did = did.to_owned();
+                shell.update_agent(id, |a| a.daemon_session_id = Some(did));
+            }
+            live.supports_steering.set(client.supports_steering());
+            if client.is_daemon() {
+                for item in live.queued_prompts.get_untracked() {
+                    let blocks = build_prompt_blocks(&item.text, &item.attachments);
+                    let attachments_json = serialize_attachments(&item.attachments);
+                    let _ = client.enqueue_prompt(&DaemonQueuedPrompt {
+                        id: item.id,
+                        text: item.text,
+                        attachments: attachments_json,
+                        blocks,
+                        queued_at_ms: item.queued_at_ms,
+                    });
+                }
+            }
+            *live.client.borrow_mut() = Some(client);
+            spawn_event_loop(shell, id, live.clone(), generation, rx);
+        }
+        Err(msg) => {
+            *live.pending_reload.borrow_mut() = None;
+            live.parked_overlay.set(None);
+            live.status.set(AgentStatus::Exited);
+            live.error.set(Some(msg));
+            shell.update_agent(id, |a| a.status = AgentStatus::Exited);
+        }
+    }
+}
+
+fn try_handle_reload_command(shell: Shell, id: u64, live: &LiveAgent, has_attachments: bool) -> bool {
+    if has_attachments {
+        return false;
+    }
+    let Some(plain) = composer_single_plain_text(live) else {
+        return false;
+    };
+    if !is_reload_command(&plain) {
+        return false;
+    }
+    clear_composer(live, true);
+    reload_session(shell, id, live);
+    true
+}
+
 fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     let status = live.status.get_untracked();
     if status == AgentStatus::Permission {
@@ -3091,6 +3314,9 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
         }
     }
     let attachments = live.attachments.get_untracked();
+    if try_handle_reload_command(shell, id, live, !attachments.is_empty()) {
+        return;
+    }
     if try_handle_parked_command(shell, id, live, !attachments.is_empty()) {
         return;
     }
@@ -3264,7 +3490,7 @@ fn cancel_turn_inner(shell: Shell, id: u64, live: &LiveAgent, preserve_force: bo
     if !elic_ids.is_empty() {
         mark_active_ask_tools_answered(live);
     }
-    if let Some(client) = live.client.as_ref() {
+    if let Some(client) = live.client() {
         for req in perms {
             client.respond_permission(req.request_id, None);
         }
@@ -3287,7 +3513,7 @@ fn answer_permission(shell: Shell, id: u64, live: &LiveAgent, option_id: Option<
         return;
     };
     sync_permission_signals(live);
-    if let Some(client) = live.client.as_ref() {
+    if let Some(client) = live.client() {
         client.respond_permission(req.request_id, option_id);
     }
     sync_interactive_status(shell, id, live);
@@ -3696,7 +3922,7 @@ fn submit_question_prompt(shell: Shell, id: u64, live: &LiveAgent) {
             live.turn_had_elicitation.set(true);
             mark_active_ask_tools_answered(live);
             let content = prompt.build_elicitation_content();
-            if let Some(client) = live.client.as_ref() {
+            if let Some(client) = live.client() {
                 client.respond_elicitation(request_id.clone(), "accept", Some(content));
             }
             sync_interactive_status(shell, id, live);
@@ -3727,7 +3953,7 @@ fn dismiss_question(shell: Shell, id: u64, live: &LiveAgent) {
         live.question.set(next);
         live.turn_had_elicitation.set(true);
         mark_active_ask_tools_answered(live);
-        if let Some(client) = live.client.as_ref() {
+        if let Some(client) = live.client() {
             client.respond_elicitation(request_id, "cancel", None);
         }
         sync_interactive_status(shell, id, live);
@@ -3737,7 +3963,7 @@ fn dismiss_question(shell: Shell, id: u64, live: &LiveAgent) {
 }
 
 fn set_mode(live: &LiveAgent, mode_id: &str) {
-    let Some(client) = live.client.as_ref() else {
+    let Some(client) = live.client() else {
         return;
     };
     match client.set_mode(mode_id) {
@@ -9562,7 +9788,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                             return "";
                         }
                         return match status.get() {
-                            AgentStatus::Exited => "Session exited",
+                            AgentStatus::Exited => "Session exited — type /reload to restart",
                             _ => "Continue typing or $tag…",
                         };
                     }
@@ -9578,7 +9804,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                         AgentStatus::Idle => "Message…",
                         AgentStatus::Running => "Queue a follow-up…",
                         AgentStatus::Permission => "Type option number + Enter, or queue a follow-up…",
-                        AgentStatus::Exited => "Session exited",
+                        AgentStatus::Exited => "Session exited — type /reload to restart",
                     }
                 })
                 .placeholder_color(rgba(0xffffff80))
@@ -10120,11 +10346,18 @@ fn walk_answer_line(answer: &WalkAnswer) -> View {
 }
 
 fn client_slash_commands(in_walk: bool) -> Vec<SlashCommand> {
-    let mut out = vec![SlashCommand {
-        name: "q".into(),
-        description: "Park an item for later, or walk a list one item at a time".into(),
-        hint: Some("[description | list | plan | clear]".into()),
-    }];
+    let mut out = vec![
+        SlashCommand {
+            name: "q".into(),
+            description: "Park an item for later, or walk a list one item at a time".into(),
+            hint: Some("[description | list | plan | clear]".into()),
+        },
+        SlashCommand {
+            name: "reload".into(),
+            description: "Restart session to reload MCP servers and agent config".into(),
+            hint: None,
+        },
+    ];
     if in_walk {
         out.push(SlashCommand {
             name: "end".into(),
@@ -10441,7 +10674,22 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let stop_live = live;
 
     let has_draft = move || composer_has_draft(segments, attachments);
-    let can_submit = move || status.get() != AgentStatus::Exited && has_draft();
+    let can_submit = move || {
+        if !has_draft() {
+            return false;
+        }
+        if status.get() != AgentStatus::Exited {
+            return true;
+        }
+        attachments.with(Vec::is_empty)
+            && segments.with(|segs| {
+                segs.len() == 1
+                    && match &segs[0].kind {
+                        ComposerSegmentKind::Text { text } => text.with(|t| is_reload_command(t)),
+                        ComposerSegmentKind::Block { .. } => false,
+                    }
+            })
+    };
     let is_busy = move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission);
 
     // Intercept Cmd+V and Cmd+Enter while any composer input has focus.
@@ -13616,7 +13864,8 @@ Which loader style do you want on the card?
                     agent_name: owner.run(|| signal("Agent".into())),
                     harness: "omp".into(),
                     cwd: "/tmp".into(),
-                    client: None,
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
                     entries: owner.run(|| signal(Vec::new())),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: owner.run(|| signal(None)),
@@ -13655,6 +13904,7 @@ Which loader style do you want on the card?
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
                 };
 
                 // 1. Typing `$role ` at start creates [Block(role), Text("")], focusing role.
@@ -14061,7 +14311,8 @@ Which loader style do you want on the card?
                 agent_name: owner.run(|| signal("Agent".into())),
                 harness: "omp".into(),
                 cwd: "/tmp".into(),
-                client: None,
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
                 entries,
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: owner.run(|| signal(None)),
@@ -14100,6 +14351,7 @@ Which loader style do you want on the card?
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live.clone()));
             TEST_LIVE.with(|c| *c.borrow_mut() = Some(live));
@@ -14316,7 +14568,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     agent_name: owner.run(|| signal("Agent".into())),
                     harness: "omp".into(),
                     cwd: "/tmp".into(),
-                    client: None,
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
                     entries: owner.run(|| signal(Vec::new())),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: owner.run(|| signal(None)),
@@ -14355,6 +14608,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
                 };
 
                 let mk_tool = |name: &str| {
@@ -14439,7 +14693,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     agent_name: owner.run(|| signal("Agent".into())),
                     harness: "omp".into(),
                     cwd: "/tmp".into(),
-                    client: None,
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
                     entries: owner.run(|| signal(Vec::new())),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: owner.run(|| signal(None)),
@@ -14478,6 +14733,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
                 };
 
                 let raw_ask_input = serde_json::json!({
@@ -14652,7 +14908,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         agent_name: signal("omp".into()),
                         harness: "omp".into(),
                         cwd: "/tmp".into(),
-                        client: None,
+                        client: Rc::new(RefCell::new(None)),
+                        generation: Rc::new(Cell::new(1)),
                         entries: signal(Vec::new()),
                         tool_calls: Rc::new(RefCell::new(HashMap::new())),
                         permission: signal(None),
@@ -14691,6 +14948,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         parked_overlay: signal(None),
                         parked_count: signal(0),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
+                        pending_reload: Rc::new(RefCell::new(None)),
                     }
                 });
 
@@ -14856,7 +15114,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         agent_name: signal("Claude".into()),
                         harness: "claude".into(),
                         cwd: "/tmp".into(),
-                        client: None,
+                        client: Rc::new(RefCell::new(None)),
+                        generation: Rc::new(Cell::new(1)),
                         entries: signal(vec![ThreadEntry {
                             key: 1,
                             kind: EntryKind::Assistant {
@@ -14901,6 +15160,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         parked_overlay: signal(None),
                         parked_count: signal(0),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
+                        pending_reload: Rc::new(RefCell::new(None)),
                     }
                 });
 
@@ -15020,7 +15280,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     agent_name: signal("omp".into()),
                     harness: "omp".into(),
                     cwd: "/tmp".into(),
-                    client: None,
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
                     entries: signal(Vec::new()),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: signal(None),
@@ -15059,6 +15320,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_overlay: signal(None),
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
                 });
 
                 let mk_perm = |id: u64, tc_id: &str, title: &str| PermissionRequest {
@@ -15186,7 +15448,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     agent_name: signal("omp".into()),
                     harness: "omp".into(),
                     cwd: "/tmp".into(),
-                    client: None,
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
                     entries: signal(Vec::new()),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: signal(None),
@@ -15225,6 +15488,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_overlay: signal(None),
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
                 });
 
                 let mk_elic = |id: u64, msg: &str| crate::acp::ElicitationRequest {
@@ -15290,5 +15554,409 @@ Active phase 2/2 \"Verify & Push\" (0/2).
             })),
         }))
         .expect("mixed permission and parallel elicitations test passes");
+    }
+
+    #[test]
+    fn reload_slash_command_parsing_and_autocomplete() {
+        assert!(is_reload_command("/reload"));
+        assert!(is_reload_command("  /RELOAD \n"));
+        assert!(!is_reload_command("/reload now"));
+        assert!(!is_reload_command("reload"));
+        assert!(!is_reload_command("please /reload"));
+
+        let merged = merged_slash_commands(&[], false);
+        let reload = merged.iter().find(|c| c.name == "reload").expect("/reload in client commands");
+        assert!(reload.hint.is_none());
+
+        let m = slash_suggestions("/rel", 4, &merged).expect("autocomplete matches /reload");
+        assert_eq!(m.items[0].name, "reload");
+        assert_eq!(m.items[0].insert, "/reload");
+
+        // Server advertising its own `reload` does not create a duplicate menu item.
+        let dup = merged_slash_commands(
+            &[SlashCommand {
+                name: "reload".into(),
+                description: "server reload".into(),
+                hint: None,
+            }],
+            false,
+        );
+        assert_eq!(dup.iter().filter(|c| c.name.eq_ignore_ascii_case("reload")).count(), 1);
+    }
+
+    #[test]
+    fn reload_command_restarts_session_with_updated_mcp_json_and_replays_without_duplicates() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!("rivet-agent-reload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mcp_path = tmp_dir.join("mcp.json");
+        let log_path = tmp_dir.join("acp.log");
+        std::fs::write(&mcp_path, "{\n  \"mcpServers\": {}\n}\n").unwrap();
+
+        let script = format!(
+            r#"
+log="{log}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"mock-acp","title":"Mock ACP","version":"0.1"}},"agentCapabilities":{{"loadSession":true,"mcpCapabilities":{{"http":true}}}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" >> "$log"
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess_reload_1"}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' "$line" >> "$log"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":"replayed question"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"replayed answer"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+      ;;
+  esac
+done
+"#,
+            log = log_path.display()
+        );
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        let tab_id: u64 = 99210;
+        let shell_holder: Rc<RefCell<Option<Shell>>> = Rc::new(RefCell::new(None));
+        let owner_holder: Rc<RefCell<Option<Owner>>> = Rc::new(RefCell::new(None));
+
+        let mcp_path_start = mcp_path.clone();
+        let script_start = script.clone();
+        let shell_out = shell_holder.clone();
+        let owner_out = owner_holder.clone();
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                TEST_MCP_CONFIG_PATH.with(|p| *p.borrow_mut() = Some(mcp_path_start));
+                let owner = Owner::detached();
+                let shell = owner.run(|| Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: std::collections::BTreeMap::new(),
+                        bookmarks: std::collections::BTreeMap::new(),
+                        commands: std::collections::BTreeMap::new(),
+                        extra: serde_json::Map::new(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(vec![crate::state::AgentTab {
+                        id: tab_id,
+                        cwd: "/tmp".into(),
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), script_start.clone()],
+                        label: "mock".into(),
+                        command: "mock".into(),
+                        status: AgentStatus::Starting,
+                        session_id: None,
+                        daemon_session_id: None,
+                        model: None,
+                        prompt: None,
+                    }]),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(std::collections::HashMap::new()),
+                    statuses: signal(std::collections::HashMap::new()),
+                    pr_refresh: signal(std::collections::HashMap::new()),
+                    sidebar_open: signal(false),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                start(
+                    shell,
+                    tab_id,
+                    "/tmp".into(),
+                    "/bin/sh".into(),
+                    vec!["-c".into(), script_start],
+                    "mock".into(),
+                    None,
+                );
+                *shell_out.borrow_mut() = Some(shell);
+                *owner_out.borrow_mut() = Some(owner);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("starts mock ACP tab");
+
+        let wait_idle = |core: &mut Core<ApproxTextEngine>, call_base: u32| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut n = 0_u32;
+            loop {
+                core.run_component_tasks();
+                let ready = Rc::new(Cell::new(false));
+                let ready_out = ready.clone();
+                core.apply(Op::Rust(RustOp {
+                    call: call_base + n,
+                    run: RustCall::Op(Box::new(move |_| {
+                        let st = SESSIONS.with(|s| {
+                            s.borrow()
+                                .get(&tab_id)
+                                .map(|l| l.status.get_untracked())
+                        });
+                        ready_out.set(st == Some(AgentStatus::Idle));
+                        Ok(Box::new(()) as Box<dyn ToJs>)
+                    })),
+                }))
+                .unwrap();
+                if ready.get() {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for Idle");
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                n += 1;
+            }
+        };
+
+        wait_idle(&mut core, 100);
+
+        // Verify initial session/new saw only built-in rivet (not context7).
+        let first_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(first_log.contains("\"method\":\"session/new\""), "got: {first_log}");
+        assert!(!first_log.contains("context7"), "got: {first_log}");
+
+        // Add a new MCP server to mcp.json, seed an existing transcript entry, and run `/reload`.
+        std::fs::write(
+            &mcp_path,
+            r#"{
+  "mcpServers": {
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let shell_for_reload = shell_holder.borrow().unwrap();
+        core.apply(Op::Rust(RustOp {
+            call: 500,
+            run: RustCall::Op(Box::new(move |_| {
+                let live = SESSIONS.with(|s| s.borrow().get(&tab_id).cloned()).unwrap();
+                append_user(&live, "old stale prompt".into());
+                append_assistant(&live, "old stale reply".into());
+                assert_eq!(live.entries.with_untracked(Vec::len), 2);
+                set_composer_plain_text(&live, "/reload".into(), false);
+                send_draft(shell_for_reload, tab_id, &live);
+                assert!(composer_strictly_empty(live.composer_segments));
+                assert_eq!(live.status.get_untracked(), AgentStatus::Starting);
+                assert_eq!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::Notice("Reloading session…".into()))
+                );
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("triggers /reload");
+
+        wait_idle(&mut core, 600);
+
+        // Verify reloaded session used session/load with the new MCP server and replaced entries cleanly.
+        let full_log = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = full_log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected session/new then session/load, got: {full_log}");
+        assert!(lines[1].contains("\"method\":\"session/load\""), "got: {}", lines[1]);
+        assert!(lines[1].contains("\"sessionId\":\"sess_reload_1\""), "got: {}", lines[1]);
+        assert!(lines[1].contains("\"name\":\"context7\""), "got: {}", lines[1]);
+
+        core.apply(Op::Rust(RustOp {
+            call: 900,
+            run: RustCall::Op(Box::new(move |_| {
+                let live = SESSIONS.with(|s| s.borrow().get(&tab_id).cloned()).unwrap();
+                let entries: Vec<String> = live.entries.with_untracked(|list| {
+                    list.iter()
+                        .map(|e| match e.kind {
+                            EntryKind::User { text, .. } => format!("U:{}", text.get_untracked()),
+                            EntryKind::Assistant { text, .. } => format!("A:{}", text.get_untracked()),
+                            _ => "OTHER".into(),
+                        })
+                        .collect()
+                });
+                assert_eq!(entries, vec!["U:replayed question", "A:replayed answer"]);
+                assert_eq!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::Notice("Reloaded session (2 MCP servers)".into()))
+                );
+                close(tab_id);
+                TEST_MCP_CONFIG_PATH.with(|p| *p.borrow_mut() = None);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("verifies reload state");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let owner = Owner::detached();
+                let tab_id = 99211;
+                let shell = owner.run(|| Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: std::collections::BTreeMap::new(),
+                        bookmarks: std::collections::BTreeMap::new(),
+                        commands: std::collections::BTreeMap::new(),
+                        extra: serde_json::Map::new(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(vec![crate::state::AgentTab {
+                        id: tab_id,
+                        cwd: "/tmp".into(),
+                        program: "mock".into(),
+                        args: Vec::new(),
+                        label: "mock".into(),
+                        command: "mock".into(),
+                        status: AgentStatus::Starting,
+                        session_id: Some("sess_a".into()),
+                        daemon_session_id: None,
+                        model: None,
+                        prompt: Some("keep me".into()),
+                    }]),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(std::collections::HashMap::new()),
+                    statuses: signal(std::collections::HashMap::new()),
+                    pr_refresh: signal(std::collections::HashMap::new()),
+                    sidebar_open: signal(false),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                let live = owner.run(|| LiveAgent {
+                    owner,
+                    agent_name: signal("Mock".into()),
+                    harness: "mock".into(),
+                    cwd: "/tmp".into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: signal(Vec::new()),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    queue_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, false)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Starting),
+                    model: signal(None),
+                    modes: signal(None),
+                    usage: signal(Some(ContextUsage { used: 1200, size: Some(10000) })),
+                    applied_default_mode: Rc::new(Cell::new(true)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    parked_walk: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                });
+
+                // 1. Silent session/load (same session_id, zero replay chunks) keeps existing entries.
+                append_user(&live, "kept prompt".into());
+                *live.pending_reload.borrow_mut() = Some(PendingReload {
+                    previous_session_id: Some("sess_a".into()),
+                    cleared_entries: false,
+                    mcp_count: 1,
+                    previous_mode: None,
+                });
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::Ready {
+                        session_id: "sess_a".into(),
+                        agent_name: None,
+                        model: None,
+                        modes: None,
+                    },
+                );
+                assert_eq!(live.entries.with_untracked(Vec::len), 1);
+                assert_eq!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::Notice("Reloaded session (1 MCP server)".into()))
+                );
+
+                // 2. Fresh-session fallback (different session_id) clears stale entries and usage.
+                *live.pending_reload.borrow_mut() = Some(PendingReload {
+                    previous_session_id: Some("sess_a".into()),
+                    cleared_entries: false,
+                    mcp_count: 3,
+                    previous_mode: None,
+                });
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::Ready {
+                        session_id: "sess_b".into(),
+                        agent_name: None,
+                        model: None,
+                        modes: None,
+                    },
+                );
+                assert_eq!(live.entries.with_untracked(Vec::len), 0);
+                assert!(live.usage.get_untracked().is_none());
+                assert_eq!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::Notice("Reloaded as fresh session (3 MCP servers)".into()))
+                );
+
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("reload resume/fallback semantics test passes");
     }
 }
