@@ -82,10 +82,6 @@ const SUBMIT_GLOW_MS: f32 = 360.0;
 const QUEUE_ENTER_MS: f32 = 220.0;
 /// Starting vertical offset (pt) of the 1-line queued prompt card rising from the composer.
 const QUEUE_ENTER_OFFSET_Y: f32 = 10.0;
-/// Running job card's sweeping top loader bar share of the card's width (matches palette `cards::LOADER`).
-const JOB_LOADER_WIDTH: f32 = 0.33;
-/// Sweep period (ms) for a running job card's top loader bar.
-const JOB_LOADER_MS: f32 = 1200.0;
 /// Same corner radius as the palette frame, cards, and terminal boxes.
 const RADIUS: f32 = 12.0;
 const FG: u32 = 0xffffff;
@@ -4627,43 +4623,6 @@ fn subagent_status_label(status: ToolStatus) -> &'static str {
     }
 }
 
-/// Sweeping 2px top bar tinted in the subagent's accent hue while running.
-fn subagent_card_loader(palette: Memo<(u32, u32, u32)>) -> View {
-    if reduce_motion() {
-        return view()
-            .absolute()
-            .top_0()
-            .left(px(3.0))
-            .right_0()
-            .h(px(2.0))
-            .child(
-                view()
-                    .h_full()
-                    .w(relative(JOB_LOADER_WIDTH))
-                    .bg(move || Hsla::from(rgb(palette.get().0)).opacity(0.85)),
-            );
-    }
-    let width = animated_value(0.0);
-    let at = animated_value(-JOB_LOADER_WIDTH);
-    let sweep = Animation::timing(&at, 1.0, Timing::new(JOB_LOADER_MS, Easing::EaseInOut)).looped(None);
-    let _ = sweep.start();
-    cleanup(move || sweep.stop());
-    view()
-        .absolute()
-        .top_0()
-        .left(px(3.0))
-        .right_0()
-        .h(px(2.0))
-        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
-        .child(
-            view()
-                .h_full()
-                .w(relative(JOB_LOADER_WIDTH))
-                .bg(move || Hsla::from(rgb(palette.get().0)))
-                .bind_translate_x(&at.mul(&width)),
-        )
-}
-
 /// Circular tinted bot avatar badge with a concentric orbital spinner ring while
 /// the subagent is active.
 fn subagent_avatar(palette: Memo<(u32, u32, u32)>, status: Signal<ToolStatus>) -> View {
@@ -4744,38 +4703,6 @@ fn subagent_avatar(palette: Memo<(u32, u32, u32)>, status: Signal<ToolStatus>) -
                     .bind_rotate(&angle)
             },
         ))
-}
-
-/// Sweeping 2px top bar for a running job card, matching `src/hub/palette/cards.rs::loader`.
-fn job_card_loader() -> View {
-    if reduce_motion() {
-        return view()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h(px(2.0))
-            .child(view().h_full().w(relative(JOB_LOADER_WIDTH)).bg(rgba(0xffffffa6)));
-    }
-    let width = animated_value(0.0);
-    let at = animated_value(-JOB_LOADER_WIDTH);
-    let sweep = Animation::timing(&at, 1.0, Timing::new(JOB_LOADER_MS, Easing::EaseInOut)).looped(None);
-    let _ = sweep.start();
-    cleanup(move || sweep.stop());
-    view()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(px(2.0))
-        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
-        .child(
-            view()
-                .h_full()
-                .w(relative(JOB_LOADER_WIDTH))
-                .bg(rgb(FG))
-                .bind_translate_x(&at.mul(&width)),
-        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5445,7 +5372,6 @@ fn tool_todo_card(tool: ToolSignals) -> impl IntoElement {
         .bg(rgba(0x00000059))
         .border_1()
         .border_color(rgba(0xffffff14))
-        .child(when(move || job_is_running(tool.status.get()), job_card_loader))
         // Clickable header row: always visible, summarizes progress and active task when collapsed.
         .child(
             view()
@@ -5987,8 +5913,6 @@ fn tool_subagent_card(shell: Shell, cwd: String, tool: ToolSignals) -> impl Into
                     }
                 }),
         )
-        // Accent-tinted sweeping top bar while running.
-        .child(when(move || job_is_running(tool.status.get()), move || subagent_card_loader(palette)))
         // Main clickable header: circular bot avatar + identity/pills/brief + status/chevron.
         .child(
             view()
@@ -6293,7 +6217,6 @@ fn tool_job_card(tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoE
                 panel()
             }
         })
-        .child(when(move || job_is_running(tool.status.get()), job_card_loader))
         .child(
             view()
                 .w_full()
