@@ -992,6 +992,12 @@ struct LiveAgent {
     started_at_ms: f64,
     /// True once the one-shot `/r` load dot-wave animation has been triggered.
     wave_played: Rc<Cell<bool>>,
+    /// Latest TODO tool card, anchored at the top of the composer until all items complete.
+    active_todo: Signal<Option<ToolSignals>>,
+    /// Whether the anchored TODO header at the top of the composer is expanded.
+    active_todo_expanded: Signal<bool>,
+    /// Keys of older incomplete TODO tool cards superseded by a newer update (kept hidden inline).
+    superseded_todos: Signal<HashSet<u64>>,
     /// Active sticky `/q` walk rendered as a borderless top extension of the composer.
     parked_walk: Signal<Option<WalkState>>,
     /// Transient `/q` composer header (`list`, `clear` confirmation, or one-line notice).
@@ -1592,6 +1598,9 @@ pub fn start(
                 follow_tail,
                 started_at_ms,
                 wave_played: Rc::new(Cell::new(false)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(false)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
@@ -1652,6 +1661,9 @@ pub fn start(
                         follow_tail,
                         started_at_ms,
                         wave_played: Rc::new(Cell::new(true)),
+                        active_todo: owner.run(|| signal(None)),
+                        active_todo_expanded: owner.run(|| signal(false)),
+                        superseded_todos: owner.run(|| signal(HashSet::new())),
                         parked_walk: owner.run(|| signal(None)),
                         parked_overlay: owner.run(|| signal(None)),
                         parked_count: owner.run(|| signal(0)),
@@ -1755,6 +1767,9 @@ pub fn attach(
         follow_tail: Rc::new(Cell::new(true)),
         started_at_ms: nsh_core::time::unix_ms(),
         wave_played: Rc::new(Cell::new(true)),
+        active_todo: owner.run(|| signal(None)),
+        active_todo_expanded: owner.run(|| signal(false)),
+        superseded_todos: owner.run(|| signal(HashSet::new())),
         parked_walk: owner.run(|| signal(None)),
         parked_overlay: owner.run(|| signal(None)),
         parked_count: owner.run(|| signal(0)),
@@ -2374,8 +2389,54 @@ fn tool_icon_untracked(tool: ToolSignals) -> ToolIcon {
     ToolIcon::resolve(name.as_deref(), kind.as_deref(), &title)
 }
 
-/// Keeps the newest todo card expanded while collapsing older todo snapshots so
-/// repeated updates in a long turn stay compact without hiding current progress.
+/// Returns whether a TODO tool call should remain anchored at the top of the
+/// composer (true while it has open items or is still running, false once all
+/// items are complete or the tool was cancelled without a live checklist).
+fn todo_snapshot_is_active(status: ToolStatus, snap: Option<&TodoSnapshot>) -> bool {
+    if let Some(s) = snap {
+        if s.all_complete() {
+            return false;
+        }
+        return status != ToolStatus::Cancelled;
+    }
+    job_is_running(status)
+}
+
+fn todo_tool_snapshot_untracked(tool: ToolSignals) -> Option<TodoSnapshot> {
+    let out = tool.output.get_untracked();
+    tool.raw_input.with_untracked(|raw| parse_todo_snapshot(&out, raw.as_ref()))
+}
+
+fn is_todo_tool_anchored(tool: ToolSignals) -> bool {
+    let status = tool.status.get();
+    let out = tool.output.get();
+    let snap = tool.raw_input.with(|raw| parse_todo_snapshot(&out, raw.as_ref()));
+    todo_snapshot_is_active(status, snap.as_ref())
+}
+
+fn is_todo_tool_anchored_untracked(tool: ToolSignals) -> bool {
+    let status = tool.status.get_untracked();
+    let snap = todo_tool_snapshot_untracked(tool);
+    todo_snapshot_is_active(status, snap.as_ref())
+}
+
+fn is_todo_hidden_inline(
+    tool: ToolSignals,
+    active_todo: Option<ToolSignals>,
+    superseded_todos: Signal<HashSet<u64>>,
+) -> bool {
+    if !tool_icon_of(tool).is_todo() {
+        return false;
+    }
+    if superseded_todos.with(|set| set.contains(&tool.key)) {
+        return true;
+    }
+    active_todo == Some(tool) && is_todo_tool_anchored(tool)
+}
+
+/// Keeps the newest todo card focused, anchors it at the top of the composer
+/// while incomplete, and marks superseded incomplete snapshots hidden inline
+/// while preserving previously completed TODO cards in the transcript.
 fn focus_latest_todo_card(live: &LiveAgent, latest: ToolSignals) {
     if !tool_icon_untracked(latest).is_todo() {
         return;
@@ -2387,10 +2448,29 @@ fn focus_latest_todo_card(live: &LiveAgent, latest: ToolSignals) {
         .copied()
         .filter(|t| t.key != latest.key && tool_icon_untracked(*t).is_todo())
         .collect();
-    for prev in others {
+    for prev in &others {
         prev.expanded.set(false);
     }
     latest.expanded.set(true);
+
+    // Don't let a failed/cancelled todo call with no parseable checklist clobber an active anchored todo.
+    let latest_status = latest.status.get_untracked();
+    let latest_snap = todo_tool_snapshot_untracked(latest);
+    if matches!(latest_status, ToolStatus::Failed | ToolStatus::Cancelled) && latest_snap.is_none() {
+        return;
+    }
+
+    if let Some(prev) = live.active_todo.get_untracked() {
+        if prev.key != latest.key {
+            let prev_complete = todo_tool_snapshot_untracked(prev).is_some_and(|s| s.all_complete());
+            if !prev_complete {
+                live.superseded_todos.update(|set| {
+                    set.insert(prev.key);
+                });
+            }
+        }
+    }
+    live.active_todo.set(Some(latest));
 }
 
 fn reveal_tool(live: &LiveAgent, tool: ToolSignals, animate_at_ms: Option<f64>) {
@@ -2735,6 +2815,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             record_ask_tool_call(live, &tc.id, tc.name.as_deref(), &tc.title, Some(tc.status), tc.raw_input.as_ref());
             let existing = live.tool_calls.borrow().get(&tc.id).copied();
             if let Some(tool) = existing {
+                let was_todo = tool_icon_untracked(tool).is_todo();
                 tool.title.set(tc.title);
                 if tc.name.is_some() {
                     tool.name.set(tc.name);
@@ -2748,6 +2829,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 }
                 if tc.raw_input.is_some() {
                     tool.raw_input.set(tc.raw_input);
+                }
+                if !was_todo && tool_icon_untracked(tool).is_todo() {
+                    focus_latest_todo_card(live, tool);
                 }
                 maybe_refresh_pr_for_tool(shell, live, &tc.id, tool);
                 if !job_is_running(tc.status) {
@@ -3200,6 +3284,9 @@ fn clear_transcript_for_reload(live: &LiveAgent) {
     live.tool_calls.borrow_mut().clear();
     live.answered_ask_tools.borrow_mut().clear();
     live.pr_refreshed_tools.borrow_mut().clear();
+    live.active_todo.set(None);
+    live.active_todo_expanded.set(false);
+    live.superseded_todos.set(HashSet::new());
 }
 
 /// Restarts the tab's ACP subprocess in place with freshly loaded `mcp.json`
@@ -4716,7 +4803,19 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                     |e| e.key,
                                     {
                                         let cwd = live.cwd.clone();
-                                        move |entry, _| entry_row(shell, cwd.clone(), entry.get_untracked(), user_bounds, sticky_prompt)
+                                        let active_todo = live.active_todo;
+                                        let superseded_todos = live.superseded_todos;
+                                        move |entry, _| {
+                                            entry_row(
+                                                shell,
+                                                cwd.clone(),
+                                                entry.get_untracked(),
+                                                user_bounds,
+                                                sticky_prompt,
+                                                active_todo,
+                                                superseded_todos,
+                                            )
+                                        }
                                     },
                                 ))
                                 .child(chat_spinner(live.status)),
@@ -5009,6 +5108,8 @@ fn entry_row(
     entry: ThreadEntry,
     user_bounds: Signal<HashMap<u64, (f32, f32)>>,
     sticky_prompt: Memo<Option<(u64, Signal<String>, Signal<Vec<Attachment>>)>>,
+    active_todo: Signal<Option<ToolSignals>>,
+    superseded_todos: Signal<HashSet<u64>>,
 ) -> AnyElement {
     let size = move || shell.font_size_tracked();
     match entry.kind {
@@ -5220,7 +5321,7 @@ fn entry_row(
 
         // Consecutive tool calls rendered as compact 52×52 square tiles (plus a
         // detail drawer) and full-width job cards for execution/subagent tools.
-        EntryKind::ToolGroup(group) => tool_group_row(shell, cwd, group),
+        EntryKind::ToolGroup(group) => tool_group_row(shell, cwd, group, active_todo, superseded_todos),
     }
 }
 
@@ -6307,6 +6408,196 @@ fn todo_card_title(name: Option<&str>, title: &str) -> &'static str {
     }
 }
 
+fn render_todo_snapshot_body(snap: &TodoSnapshot, compact: bool) -> AnyElement {
+    let section_gap = if compact { px(10.0) } else { px(18.0) };
+    let list_gap = if compact { px(4.0) } else { px(6.0) };
+    let row_py = if compact { px(5.0) } else { px(8.0) };
+    let item_size = if compact { px(12.5) } else { px(13.5) };
+    let item_lh = if compact { px(18.0) } else { px(20.0) };
+    let phase_size = if compact { px(12.5) } else { px(14.0) };
+    let phase_lh = if compact { px(18.0) } else { px(20.0) };
+
+    let mut sections = view().w_full().gap(section_gap);
+    for phase in &snap.phases {
+        let mut section = view().w_full().gap(if compact { px(4.0) } else { px(8.0) });
+        let phase_total = phase.items.len();
+        let phase_done = phase.items.iter().filter(|i| i.status == TodoStatus::Completed).count();
+        let phase_complete = phase_total > 0 && phase_done == phase_total;
+
+        if let Some(title) = phase.title.as_ref() {
+            let heading = view()
+                .w_full()
+                .flex_row()
+                .items_baseline()
+                .gap_2()
+                .px(px(10.0))
+                .child(
+                    text(title.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(phase_size)
+                        .line_height(phase_lh)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if phase_complete { muted() } else { rgb(FG) }),
+                )
+                .child(
+                    text(format!("{phase_done}/{phase_total}"))
+                        .text_size(px(11.0))
+                        .text_color(if phase_complete { success() } else { faint() }),
+                );
+            section = section.child(heading);
+        }
+
+        let mut list = view().w_full().gap(list_gap);
+        for item in &phase.items {
+            let indicator = match item.status {
+                TodoStatus::InProgress => view()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .mt(px(1.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .items_center()
+                    .justify_center()
+                    .border_color(move || Hsla::from(rgb(theme::current().vars.accent)))
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(move || Hsla::from(rgb(theme::current().vars.accent))),
+                    ),
+                TodoStatus::Completed => view()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .mt(px(1.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .items_center()
+                    .justify_center()
+                    .border_color(Hsla::from(success()).opacity(0.65))
+                    .bg(Hsla::from(success()).opacity(0.16))
+                    .child(
+                        text("✓")
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(success()),
+                    ),
+                TodoStatus::Pending => view()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .mt(px(1.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .items_center()
+                    .justify_center()
+                    .border_color(rgba(0xffffff33)),
+                TodoStatus::Blocked => view()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .mt(px(1.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .items_center()
+                    .justify_center()
+                    .border_color(Hsla::from(warning()).opacity(0.75))
+                    .bg(Hsla::from(warning()).opacity(0.14))
+                    .child(
+                        text("!")
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(warning()),
+                    ),
+                TodoStatus::Cancelled => view()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .mt(px(1.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .items_center()
+                    .justify_center()
+                    .border_color(rgba(0xffffff26))
+                    .child(text("–").text_size(px(9.5)).text_color(faint())),
+            };
+
+            let mut label = text(item.text.clone())
+                .text_size(item_size)
+                .line_height(item_lh)
+                .text_color(match item.status {
+                    TodoStatus::InProgress => rgb(FG),
+                    TodoStatus::Pending => muted(),
+                    TodoStatus::Completed | TodoStatus::Cancelled => faint(),
+                    TodoStatus::Blocked => warning(),
+                });
+            if item.status == TodoStatus::Cancelled {
+                label = label.line_through();
+            }
+
+            let mut label_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(label);
+            if let Some(details) = item.details.as_ref() {
+                label_col = label_col.child(
+                    text(details.clone())
+                        .text_size(if compact { px(11.5) } else { px(12.0) })
+                        .line_height(if compact { px(16.0) } else { px(17.0) })
+                        .text_color(faint()),
+                );
+            }
+
+            let row = view()
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .px(px(10.0))
+                .py(row_py)
+                .rounded(px(8.0))
+                .bg(if item.status == TodoStatus::InProgress {
+                    rgba(0xffffff1a)
+                } else {
+                    rgba(0x00000000)
+                })
+                .child(indicator)
+                .child(label_col);
+
+            list = list.child(row);
+        }
+
+        section = section.child(list);
+        sections = sections.child(section);
+    }
+
+    let mut body = if compact {
+        view().w_full().pb(px(6.0)).gap(px(8.0))
+    } else {
+        view().w_full().p(px(16.0)).gap(px(14.0))
+    };
+    if let Some(note) = snap.summary_note.as_ref() {
+        body = body.child(
+            text(note.clone())
+                .px(px(10.0))
+                .text_size(if compact { px(11.5) } else { px(12.0) })
+                .line_height(if compact { px(16.0) } else { px(17.0) })
+                .text_color(faint()),
+        );
+    }
+    body = body.child(sections);
+    if !compact {
+        body = body.child(
+            text(snap.footer_summary())
+                .px(px(10.0))
+                .pt(px(2.0))
+                .text_size(px(11.0))
+                .text_color(faint()),
+        );
+    }
+    body.into_element()
+}
+
 /// Full-width collapsible checklist card for `todo` / `todowrite` / `plan` tool calls,
 /// following the understated visual language of [`question_bar`]: translucent dark surface,
 /// hairline border, stacked phase sections, circular status indicators, active-row highlight,
@@ -6547,179 +6838,7 @@ fn tool_todo_card(tool: ToolSignals) -> impl IntoElement {
                     );
                 };
 
-                let mut sections = view().w_full().gap(px(18.0));
-                for phase in &snap.phases {
-                    let mut section = view().w_full().gap(px(8.0));
-                    let phase_total = phase.items.len();
-                    let phase_done = phase.items.iter().filter(|i| i.status == TodoStatus::Completed).count();
-                    let phase_complete = phase_total > 0 && phase_done == phase_total;
-
-                    if let Some(title) = phase.title.as_ref() {
-                        let heading = view()
-                            .w_full()
-                            .flex_row()
-                            .items_baseline()
-                            .gap_2()
-                            .px(px(10.0))
-                            .child(
-                                text(title.clone())
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .text_size(px(14.0))
-                                    .line_height(px(20.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if phase_complete { muted() } else { rgb(FG) }),
-                            )
-                            .child(
-                                text(format!("{phase_done}/{phase_total}"))
-                                    .text_size(px(11.0))
-                                    .text_color(if phase_complete { success() } else { faint() }),
-                            );
-                        section = section.child(heading);
-                    }
-
-                    let mut list = view().w_full().gap(px(6.0));
-                    for item in &phase.items {
-                        let indicator = match item.status {
-                            TodoStatus::InProgress => view()
-                                .w(px(15.0))
-                                .h(px(15.0))
-                                .mt(px(2.5))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .border_1()
-                                .items_center()
-                                .justify_center()
-                                .border_color(move || Hsla::from(rgb(theme::current().vars.accent)))
-                                .child(
-                                    view()
-                                        .w(px(7.0))
-                                        .h(px(7.0))
-                                        .rounded_full()
-                                        .bg(move || Hsla::from(rgb(theme::current().vars.accent))),
-                                ),
-                            TodoStatus::Completed => view()
-                                .w(px(15.0))
-                                .h(px(15.0))
-                                .mt(px(2.5))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .border_1()
-                                .items_center()
-                                .justify_center()
-                                .border_color(Hsla::from(success()).opacity(0.65))
-                                .bg(Hsla::from(success()).opacity(0.16))
-                                .child(
-                                    text("✓")
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(success()),
-                                ),
-                            TodoStatus::Pending => view()
-                                .w(px(15.0))
-                                .h(px(15.0))
-                                .mt(px(2.5))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .border_1()
-                                .items_center()
-                                .justify_center()
-                                .border_color(rgba(0xffffff33)),
-                            TodoStatus::Blocked => view()
-                                .w(px(15.0))
-                                .h(px(15.0))
-                                .mt(px(2.5))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .border_1()
-                                .items_center()
-                                .justify_center()
-                                .border_color(Hsla::from(warning()).opacity(0.75))
-                                .bg(Hsla::from(warning()).opacity(0.14))
-                                .child(
-                                    text("!")
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(warning()),
-                                ),
-                            TodoStatus::Cancelled => view()
-                                .w(px(15.0))
-                                .h(px(15.0))
-                                .mt(px(2.5))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .border_1()
-                                .items_center()
-                                .justify_center()
-                                .border_color(rgba(0xffffff26))
-                                .child(text("–").text_size(px(9.5)).text_color(faint())),
-                        };
-
-                        let mut label = text(item.text.clone())
-                            .text_size(px(13.5))
-                            .line_height(px(20.0))
-                            .text_color(match item.status {
-                                TodoStatus::InProgress => rgb(FG),
-                                TodoStatus::Pending => muted(),
-                                TodoStatus::Completed | TodoStatus::Cancelled => faint(),
-                                TodoStatus::Blocked => warning(),
-                            });
-                        if item.status == TodoStatus::Cancelled {
-                            label = label.line_through();
-                        }
-
-                        let mut label_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(label);
-                        if let Some(details) = item.details.as_ref() {
-                            label_col = label_col.child(
-                                text(details.clone())
-                                    .text_size(px(12.0))
-                                    .line_height(px(17.0))
-                                    .text_color(faint()),
-                            );
-                        }
-
-                        let row = view()
-                            .w_full()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(10.0))
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(if item.status == TodoStatus::InProgress {
-                                rgba(0xffffff1a)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .child(indicator)
-                            .child(label_col);
-
-                        list = list.child(row);
-                    }
-
-                    section = section.child(list);
-                    sections = sections.child(section);
-                }
-
-                let mut body = view().w_full().p(px(16.0)).gap(px(14.0));
-                if let Some(note) = snap.summary_note.as_ref() {
-                    body = body.child(
-                        text(note.clone())
-                            .px(px(10.0))
-                            .text_size(px(12.0))
-                            .line_height(px(17.0))
-                            .text_color(faint()),
-                    );
-                }
-                body = body.child(sections).child(
-                    text(snap.footer_summary())
-                        .px(px(10.0))
-                        .pt(px(2.0))
-                        .text_size(px(11.0))
-                        .text_color(faint()),
-                );
-
-                Some(body.into_element())
+                Some(render_todo_snapshot_body(&snap, false))
             }))
         }));
 
@@ -6734,33 +6853,56 @@ fn tool_todo_card(tool: ToolSignals) -> impl IntoElement {
     }
 }
 
-fn tool_group_row(shell: Shell, cwd: String, group: ToolGroupSignals) -> AnyElement {
-    let item_cwd = cwd.clone();
-    view()
-        .w_full()
-        .gap_2()
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .gap_2()
-                .child(each(
-                    move || group.tools.get(),
-                    |t| t.key,
-                    move |item, _| tool_item(shell, item_cwd.clone(), item.get_untracked(), group.selected),
-                )),
-        )
-        .child(dynamic(move || {
-            let sel_key = group.selected.get()?;
-            let tool = group.tools.with_untracked(|list| list.iter().find(|t| t.key == sel_key).copied())?;
-            let ic = tool_icon_of(tool);
-            if ic.is_job() || ic.is_todo() {
-                return None;
-            }
-            Some(tool_detail_drawer(shell, cwd.clone(), tool, group.selected))
-        }))
-        .into_element()
+fn tool_group_row(
+    shell: Shell,
+    cwd: String,
+    group: ToolGroupSignals,
+    active_todo: Signal<Option<ToolSignals>>,
+    superseded_todos: Signal<HashSet<u64>>,
+) -> AnyElement {
+    let has_visible = computed(move || {
+        let active = active_todo.get();
+        group
+            .tools
+            .with(|list| list.iter().copied().any(|t| !is_todo_hidden_inline(t, active, superseded_todos)))
+    });
+    when(move || has_visible.get(), move || {
+        let item_cwd = cwd.clone();
+        let drawer_cwd = cwd.clone();
+        view()
+            .w_full()
+            .gap_2()
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(each(
+                        move || {
+                            let active = active_todo.get();
+                            group.tools.with(|list| {
+                                list.iter()
+                                    .copied()
+                                    .filter(|t| !is_todo_hidden_inline(*t, active, superseded_todos))
+                                    .collect::<Vec<_>>()
+                            })
+                        },
+                        |t| t.key,
+                        move |item, _| tool_item(shell, item_cwd.clone(), item.get_untracked(), group.selected),
+                    )),
+            )
+            .child(dynamic(move || {
+                let sel_key = group.selected.get()?;
+                let tool = group.tools.with_untracked(|list| list.iter().find(|t| t.key == sel_key).copied())?;
+                let ic = tool_icon_of(tool);
+                if ic.is_job() || ic.is_todo() {
+                    return None;
+                }
+                Some(tool_detail_drawer(shell, drawer_cwd.clone(), tool, group.selected))
+            }))
+    })
+    .into_element()
 }
 
 fn tool_item(shell: Shell, cwd: String, tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoElement {
@@ -11217,6 +11359,225 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
         .into_element()
 }
 
+/// Active incomplete TODO checklist anchored at the top of the composer as a
+/// borderless top extension (matching `/q`'s `parked_queue_header`). Stays
+/// pinned across streaming output and collapses/expands on click, then unanchors
+/// automatically once all items are complete.
+fn active_todo_header(live: LiveAgent) -> impl IntoElement {
+    let active_sig = live.active_todo;
+    let expanded_sig = live.active_todo_expanded;
+
+    dynamic(move || {
+        let tool = active_sig.get()?;
+        let status = tool.status.get();
+        let out = tool.output.get();
+        let snap = tool.raw_input.with(|raw| parse_todo_snapshot(&out, raw.as_ref()));
+        if !todo_snapshot_is_active(status, snap.as_ref()) {
+            return None;
+        }
+
+        let expanded = expanded_sig.get();
+        let name = tool.name.get();
+        let title = tool.title.get();
+        let heading = todo_card_title(name.as_deref(), &title);
+        let is_running = job_is_running(status);
+        let has_in_progress = snap
+            .as_ref()
+            .and_then(TodoSnapshot::active_item)
+            .is_some_and(|(_, it)| it.status == TodoStatus::InProgress);
+
+        let icon_color = move || {
+            if status == ToolStatus::Failed {
+                Hsla::from(error_tone())
+            } else if has_in_progress || is_running {
+                Hsla::from(rgb(theme::current().vars.accent))
+            } else {
+                Hsla::from(muted())
+            }
+        };
+
+        let mut summary_row = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .on_press(move || expanded_sig.update(|open| *open = !*open))
+            .child(
+                svg(ImageSrc::svg_markup(ToolIcon::Todo.svg()))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            );
+
+        if expanded {
+            summary_row = summary_row.child(
+                text(heading)
+                    .flex_shrink_0()
+                    .text_size(px(12.5))
+                    .line_height(px(18.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(FG)),
+            );
+            if let Some(ref s) = snap {
+                summary_row = summary_row
+                    .child(
+                        view()
+                            .rounded_full()
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .bg(rgba(0xffffff12))
+                            .flex_shrink_0()
+                            .child(
+                                text(format!("{}/{}", s.overall_done, s.overall_total))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted()),
+                            ),
+                    )
+                    .child(
+                        text(s.footer_summary())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_size(px(11.0))
+                            .text_color(faint()),
+                    );
+            } else {
+                summary_row = summary_row.child(
+                    text("Updating todos…")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_size(px(11.5))
+                        .text_color(faint()),
+                );
+            }
+        } else if let Some(ref s) = snap {
+            summary_row = summary_row.child(
+                text(format!("{}/{}", s.overall_done, s.overall_total))
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(faint()),
+            );
+            if let Some((_, item)) = s.active_item() {
+                let is_active = item.status == TodoStatus::InProgress;
+                if is_active {
+                    summary_row = summary_row.child(
+                        view()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(move || Hsla::from(rgb(theme::current().vars.accent))),
+                    );
+                }
+                summary_row = summary_row.child(
+                    text(item.text.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(if is_active { rgb(FG) } else { muted() }),
+                );
+            } else {
+                summary_row = summary_row.child(
+                    text(heading)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(muted()),
+                );
+            }
+        } else {
+            let fallback = single_line_summary(&out).unwrap_or_else(|| "Updating todos…".to_owned());
+            summary_row = summary_row
+                .child(
+                    text(heading)
+                        .flex_shrink_0()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted()),
+                )
+                .child(
+                    text(fallback)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(faint()),
+                );
+        }
+
+        summary_row = summary_row.child(
+            text(if expanded { "▾" } else { "▸" })
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(faint()),
+        );
+
+        let header_row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .pt(px(6.0))
+            .pb(px(6.0))
+            .child(summary_row)
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .px_1()
+                    .cursor_pointer()
+                    .on_press(move || {
+                        active_sig.set(None);
+                        expanded_sig.set(false);
+                    })
+                    .child(text("×").text_size(px(12.0)).text_color(faint())),
+            );
+
+        let mut container = view()
+            .w_full()
+            .border_b_1()
+            .border_color(rgba(0xffffff0f))
+            .child(header_row);
+
+        if expanded {
+            let body: AnyElement = if let Some(ref s) = snap {
+                render_todo_snapshot_body(s, true)
+            } else {
+                let placeholder = if out.trim().is_empty() {
+                    "Updating todos…".to_owned()
+                } else {
+                    out
+                };
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .pb(px(8.0))
+                    .child(
+                        text(placeholder)
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(faint()),
+                    )
+                    .into_element()
+            };
+            container = container.child(scroll().w_full().max_h(px(260.0)).child(body));
+        }
+
+        Some(container.into_element())
+    })
+}
+
 /// Floating dark composer box + semantic block cards + inline attachments
 /// + circular send/stop button + Bolt block caret matching `src/hub/palette/`.
 fn parked_queue_header(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
@@ -11812,6 +12173,13 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                         state.expanded = false;
                     }
                 });
+            } else if esc_live.active_todo_expanded.get_untracked()
+                && esc_live
+                    .active_todo
+                    .get_untracked()
+                    .is_some_and(is_todo_tool_anchored_untracked)
+            {
+                esc_live.active_todo_expanded.set(false);
             } else if question.with_untracked(Option::is_some) {
                 dismiss_question(shell, id, &esc_live);
             } else if matches!(status.get_untracked(), AgentStatus::Running | AgentStatus::Permission)
@@ -12268,6 +12636,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                         })),
                 )
         }))
+        .child(active_todo_header(parked_header_live.clone()))
         .child(parked_queue_header(shell, id, parked_header_live))
         .child(
             scroll()
@@ -15344,6 +15713,9 @@ Which loader style do you want on the card?
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    active_todo: owner.run(|| signal(None)),
+                    active_todo_expanded: owner.run(|| signal(false)),
+                    superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
@@ -15791,6 +16163,9 @@ Which loader style do you want on the card?
                 follow_tail: Rc::new(Cell::new(true)),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(false)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
@@ -16048,6 +16423,9 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    active_todo: owner.run(|| signal(None)),
+                    active_todo_expanded: owner.run(|| signal(false)),
+                    superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
@@ -16089,6 +16467,132 @@ Active phase 2/2 \"Verify & Push\" (0/2).
             })),
         }))
         .expect("todo lifecycle test passes");
+    }
+
+    #[test]
+    fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let owner = Owner::detached();
+                let live = LiveAgent {
+                    owner,
+                    agent_name: owner.run(|| signal("Agent".into())),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: owner.run(|| signal(Vec::new())),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: owner.run(|| signal(None)),
+                    permission_queue_len: owner.run(|| signal(0)),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: owner.run(|| signal(None)),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: owner.run(|| signal(None)),
+                    composer_segments: owner.run(|| signal(Vec::new())),
+                    attachments: owner.run(|| signal(Vec::new())),
+                    queued_prompts: owner.run(|| signal(Vec::new())),
+                    queue_nav: owner.run(|| signal(None)),
+                    supports_steering: owner.run(|| signal(false)),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: owner.run(|| signal((0, false))),
+                    pending_focus: owner.run(|| signal(None)),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: owner.run(|| signal(AgentStatus::Running)),
+                    model: owner.run(|| signal(None)),
+                    modes: owner.run(|| signal(None)),
+                    usage: owner.run(|| signal(None)),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: owner.run(|| signal(Vec::new())),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    active_todo: owner.run(|| signal(None)),
+                    active_todo_expanded: owner.run(|| signal(false)),
+                    superseded_todos: owner.run(|| signal(HashSet::new())),
+                    parked_walk: owner.run(|| signal(None)),
+                    parked_overlay: owner.run(|| signal(None)),
+                    parked_count: owner.run(|| signal(0)),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                };
+
+                let mk_todo = |status: ToolStatus, out: &str| {
+                    owner.run(|| ToolSignals {
+                        key: next_key(),
+                        title: signal("todo_write".to_owned()),
+                        name: signal(Some("todo_write".to_owned())),
+                        kind: signal(None),
+                        status: signal(status),
+                        output: signal(out.to_owned()),
+                        raw_input: signal(None),
+                        expanded: signal(false),
+                        animate_in: signal(None),
+                    })
+                };
+
+                // 1. First incomplete todo anchors in composer and hides inline.
+                let todo1 = mk_todo(ToolStatus::Completed, "- [~] Build parser\n- [ ] Add tests");
+                live.tool_calls.borrow_mut().insert("tc_1".into(), todo1);
+                reveal_tool(&live, todo1, None);
+                assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo1.key));
+                assert!(is_todo_tool_anchored_untracked(todo1));
+                assert!(is_todo_hidden_inline(todo1, live.active_todo.get_untracked(), live.superseded_todos));
+
+                // 2. Updated incomplete todo supersedes #1 and stays anchored.
+                let todo2 = mk_todo(ToolStatus::Completed, "- [x] Build parser\n- [~] Add tests");
+                live.tool_calls.borrow_mut().insert("tc_2".into(), todo2);
+                reveal_tool(&live, todo2, None);
+                assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo2.key));
+                assert!(is_todo_hidden_inline(todo1, live.active_todo.get_untracked(), live.superseded_todos));
+                assert!(is_todo_hidden_inline(todo2, live.active_todo.get_untracked(), live.superseded_todos));
+
+                // 3. A failed todo call without a snapshot must not clobber active #2.
+                let failed = mk_todo(ToolStatus::Failed, "invalid schema");
+                live.tool_calls.borrow_mut().insert("tc_err".into(), failed);
+                reveal_tool(&live, failed, None);
+                assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo2.key));
+
+                // 4. Completing all items unanchors #3 from the composer and reveals it inline.
+                let todo3 = mk_todo(ToolStatus::Completed, "- [x] Build parser\n- [x] Add tests");
+                live.tool_calls.borrow_mut().insert("tc_3".into(), todo3);
+                reveal_tool(&live, todo3, None);
+                assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo3.key));
+                assert!(!is_todo_tool_anchored_untracked(todo3));
+                assert!(is_todo_hidden_inline(todo2, live.active_todo.get_untracked(), live.superseded_todos));
+                assert!(!is_todo_hidden_inline(todo3, live.active_todo.get_untracked(), live.superseded_todos));
+
+                // 5. Starting a fresh todo later keeps completed #3 visible inline and anchors #4.
+                let todo4 = mk_todo(ToolStatus::Completed, "- [~] Ship release\n- [ ] Announce");
+                live.tool_calls.borrow_mut().insert("tc_4".into(), todo4);
+                reveal_tool(&live, todo4, None);
+                assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo4.key));
+                assert!(is_todo_tool_anchored_untracked(todo4));
+                assert!(!is_todo_hidden_inline(todo3, live.active_todo.get_untracked(), live.superseded_todos));
+                assert!(is_todo_hidden_inline(todo4, live.active_todo.get_untracked(), live.superseded_todos));
+
+                // 6. Manually dismissing #4 unanchors it and reveals it inline.
+                live.active_todo.set(None);
+                assert!(!is_todo_hidden_inline(todo4, live.active_todo.get_untracked(), live.superseded_todos));
+
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("anchored todo lifecycle test passes");
     }
 
     #[test]
@@ -16173,6 +16677,9 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    active_todo: owner.run(|| signal(None)),
+                    active_todo_expanded: owner.run(|| signal(false)),
+                    superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
@@ -16388,6 +16895,9 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         follow_tail: Rc::new(Cell::new(true)),
                         started_at_ms: 0.0,
                         wave_played: Rc::new(Cell::new(true)),
+                        active_todo: signal(None),
+                        active_todo_expanded: signal(false),
+                        superseded_todos: signal(HashSet::new()),
                         parked_walk: signal(None),
                         parked_overlay: signal(None),
                         parked_count: signal(0),
@@ -16600,6 +17110,9 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         follow_tail: Rc::new(Cell::new(true)),
                         started_at_ms: 0.0,
                         wave_played: Rc::new(Cell::new(true)),
+                        active_todo: signal(None),
+                        active_todo_expanded: signal(false),
+                        superseded_todos: signal(HashSet::new()),
                         parked_walk: signal(None),
                         parked_overlay: signal(None),
                         parked_count: signal(0),
@@ -16760,6 +17273,9 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(false),
+                    superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
                     parked_overlay: signal(None),
                     parked_count: signal(0),
@@ -16928,6 +17444,9 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(false),
+                    superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
                     parked_overlay: signal(None),
                     parked_count: signal(0),
@@ -17341,6 +17860,9 @@ done
                     follow_tail: Rc::new(Cell::new(true)),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(false),
+                    superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
                     parked_overlay: signal(None),
                     parked_count: signal(0),
