@@ -180,6 +180,25 @@ enum AttachmentKind {
         name: String,
         content: String,
     },
+    Link {
+        url: String,
+    },
+}
+
+impl Attachment {
+    fn shows_in_strip(&self) -> bool {
+        !matches!(self.kind, AttachmentKind::Link { .. })
+    }
+}
+
+fn link_tags_from_attachments(attachments: &[Attachment]) -> Vec<(String, String)> {
+    attachments
+        .iter()
+        .filter_map(|a| match &a.kind {
+            AttachmentKind::Link { url } => Some((a.tag.clone(), url.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 fn serialize_attachments(attachments: &[Attachment]) -> Option<serde_json::Value> {
@@ -973,10 +992,12 @@ struct LiveAgent {
     /// Prompts queued while a turn (or startup) is in progress; dispatched FIFO
     /// when the session returns to `AgentStatus::Idle`.
     queued_prompts: Signal<Vec<QueuedPrompt>>,
-    /// Keyboard focus state on the queued prompt bar: `Some(action_idx)` when the
-    /// user moved up from the composer into the queue controls (Left/Right selects
-    /// Steer / Force / Cancel, Enter executes, Down/Esc returns to the composer).
-    queue_nav: Signal<Option<usize>>,
+    /// Keyboard prompt-selection state entered by pressing Up from the top of the
+    /// composer: walks upward through queued prompts (bottom-to-top) and then sent
+    /// user prompts in the transcript (newest-to-oldest). Hitting Enter edits the
+    /// highlighted prompt in the composer; Left/Right cycles queue actions on a
+    /// queued prompt; Down/Esc returns to the composer.
+    prompt_nav: Signal<Option<PromptNav>>,
     /// Whether the underlying harness advertises non-destructive mid-turn steering
     /// (`_session/steering` in ACP or `steer` in `rho --mode rpc`).
     supports_steering: Signal<bool>,
@@ -1869,7 +1890,7 @@ pub fn start(
                 composer_segments,
                 attachments,
                 queued_prompts,
-                queue_nav: owner.run(|| signal(None)),
+                prompt_nav: owner.run(|| signal(None)),
                 supports_steering,
                 force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -1934,7 +1955,7 @@ pub fn start(
                         composer_segments,
                         attachments,
                         queued_prompts,
-                        queue_nav: owner.run(|| signal(None)),
+                        prompt_nav: owner.run(|| signal(None)),
                         supports_steering: owner.run(|| signal(false)),
                         force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                         local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -2044,7 +2065,7 @@ pub fn attach(
         composer_segments,
         attachments,
         queued_prompts,
-        queue_nav: owner.run(|| signal(None)),
+        prompt_nav: owner.run(|| signal(None)),
         supports_steering: owner.run(|| signal(snapshot.supports_steering)),
         force_dispatch_on_cancel: Rc::new(Cell::new(false)),
         local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -2324,19 +2345,28 @@ fn enqueue_prompt(live: &LiveAgent, text: String, attachments: Vec<Attachment>) 
     }
 }
 
+fn clear_nav_if_queued_removed(live: &LiveAgent, removed_id: u64) {
+    if matches!(
+        live.prompt_nav.get_untracked(),
+        Some(PromptNav::Queued { queued_id, .. }) if queued_id == removed_id
+    ) {
+        live.prompt_nav.set(None);
+    }
+}
+
 fn remove_queued_prompt(live: &LiveAgent, queued_id: u64) {
     live.queued_prompts.update(|q| q.retain(|item| item.id != queued_id));
-    if live.queued_prompts.with_untracked(Vec::is_empty) {
-        live.queue_nav.set(None);
-    }
+    clear_nav_if_queued_removed(live, queued_id);
     if let Some(client) = live.client() {
         client.remove_queued_prompt(queued_id);
     }
 }
 
-/// Action selectable on the queued prompt bar (via click or Left/Right + Enter).
+/// Action selectable on a queued prompt row (via click or Left/Right + Enter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueAction {
+    /// Pull the queued prompt back into the composer to edit (default on Up).
+    Edit,
     /// Non-destructive mid-turn steer (`_session/steering` or `rho` `steer`).
     Steer,
     /// Cancel/interrupt the running turn and dispatch this queued prompt immediately.
@@ -2347,82 +2377,253 @@ enum QueueAction {
     Cancel,
 }
 
+/// Highlighted prompt target when navigating upward from the composer with arrow keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptNav {
+    /// A queued prompt card above the composer (`action` defaults to `QueueAction::Edit`).
+    Queued { queued_id: u64, action: QueueAction },
+    /// A sent user prompt bubble in the chat transcript.
+    Sent { entry_key: u64 },
+}
+
 fn queue_actions_for(status: AgentStatus, supports_steering: bool) -> &'static [QueueAction] {
     match status {
-        AgentStatus::Idle => &[QueueAction::Send, QueueAction::Cancel],
-        AgentStatus::Running if supports_steering => &[QueueAction::Steer, QueueAction::Force, QueueAction::Cancel],
-        AgentStatus::Running | AgentStatus::Permission => &[QueueAction::Force, QueueAction::Cancel],
-        AgentStatus::Starting => &[QueueAction::Cancel],
-        AgentStatus::Exited => &[],
+        AgentStatus::Idle => &[QueueAction::Edit, QueueAction::Send, QueueAction::Cancel],
+        AgentStatus::Running if supports_steering => {
+            &[QueueAction::Edit, QueueAction::Steer, QueueAction::Force, QueueAction::Cancel]
+        }
+        AgentStatus::Running | AgentStatus::Permission => {
+            &[QueueAction::Edit, QueueAction::Force, QueueAction::Cancel]
+        }
+        AgentStatus::Starting | AgentStatus::Exited => &[QueueAction::Edit, QueueAction::Cancel],
     }
 }
 
-fn selected_queue_action(nav: Option<usize>, status: AgentStatus, supports_steering: bool) -> Option<QueueAction> {
-    let idx = nav?;
+fn resolve_queue_action(action: QueueAction, status: AgentStatus, supports_steering: bool) -> QueueAction {
     let actions = queue_actions_for(status, supports_steering);
-    actions.get(idx).or_else(|| actions.first()).copied()
+    if actions.contains(&action) {
+        action
+    } else {
+        actions.first().copied().unwrap_or(QueueAction::Edit)
+    }
+}
+
+fn selected_queue_action(
+    nav: Option<PromptNav>,
+    queued_id: u64,
+    status: AgentStatus,
+    supports_steering: bool,
+) -> Option<QueueAction> {
+    match nav {
+        Some(PromptNav::Queued { queued_id: qid, action }) if qid == queued_id => {
+            Some(resolve_queue_action(action, status, supports_steering))
+        }
+        _ => None,
+    }
+}
+
+/// Ordered list of selectable prompts from top (oldest sent prompt) to bottom
+/// (newest queued prompt immediately above the composer).
+fn navigable_prompt_targets(live: &LiveAgent) -> Vec<PromptNav> {
+    let mut targets = live.entries.with_untracked(|entries| {
+        entries
+            .iter()
+            .filter_map(|e| match e.kind {
+                EntryKind::User { text, attachments, .. }
+                    if !text.with_untracked(String::is_empty)
+                        || !attachments.with_untracked(Vec::is_empty) =>
+                {
+                    Some(PromptNav::Sent { entry_key: e.key })
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    live.queued_prompts.with_untracked(|queued| {
+        for item in queued {
+            targets.push(PromptNav::Queued {
+                queued_id: item.id,
+                action: QueueAction::Edit,
+            });
+        }
+    });
+    targets
+}
+
+fn has_sent_prompts_tracked(entries: Signal<Vec<ThreadEntry>>) -> bool {
+    entries.with(|list| {
+        list.iter().any(|e| match e.kind {
+            EntryKind::User { text, attachments, .. } => {
+                !text.with(String::is_empty) || !attachments.with(Vec::is_empty)
+            }
+            _ => false,
+        })
+    })
+}
+
+fn prompt_nav_same_item(a: PromptNav, b: PromptNav) -> bool {
+    match (a, b) {
+        (PromptNav::Queued { queued_id: x, .. }, PromptNav::Queued { queued_id: y, .. }) => x == y,
+        (PromptNav::Sent { entry_key: x }, PromptNav::Sent { entry_key: y }) => x == y,
+        _ => false,
+    }
+}
+
+/// Moves prompt selection up (`delta < 0`) or down (`delta > 0`) through the
+/// vertical stack `[sent prompts (oldest..newest), queued prompts (front..back)]`.
+/// Returns `true` if a prompt remains highlighted, or `false` if navigation exited
+/// downward back into the composer.
+fn move_prompt_nav_vertical(live: &LiveAgent, delta: isize) -> bool {
+    let targets = navigable_prompt_targets(live);
+    if targets.is_empty() {
+        live.prompt_nav.set(None);
+        return false;
+    }
+    let Some(cur) = live.prompt_nav.get_untracked() else {
+        if delta < 0 {
+            if let Some(&last) = targets.last() {
+                live.prompt_nav.set(Some(last));
+                return true;
+            }
+        }
+        return false;
+    };
+    let Some(pos) = targets.iter().position(|&t| prompt_nav_same_item(t, cur)) else {
+        if delta < 0 {
+            if let Some(&last) = targets.last() {
+                live.prompt_nav.set(Some(last));
+                return true;
+            }
+        }
+        live.prompt_nav.set(None);
+        return false;
+    };
+    if delta < 0 {
+        let next_pos = pos.saturating_sub((-delta) as usize);
+        if next_pos != pos {
+            live.prompt_nav.set(Some(targets[next_pos]));
+        }
+        true
+    } else if delta > 0 {
+        let next_pos = pos.saturating_add(delta as usize);
+        if next_pos < targets.len() {
+            live.prompt_nav.set(Some(targets[next_pos]));
+            true
+        } else {
+            live.prompt_nav.set(None);
+            false
+        }
+    } else {
+        true
+    }
 }
 
 fn move_queue_action(live: &LiveAgent, delta: isize) {
-    let actions = queue_actions_for(live.status.get_untracked(), live.supports_steering.get_untracked());
-    if actions.is_empty() || live.queued_prompts.with_untracked(Vec::is_empty) {
-        live.queue_nav.set(None);
+    let Some(PromptNav::Queued { queued_id, action }) = live.prompt_nav.get_untracked() else {
+        return;
+    };
+    if !live.queued_prompts.with_untracked(|q| q.iter().any(|i| i.id == queued_id)) {
+        live.prompt_nav.set(None);
         return;
     }
+    let actions = queue_actions_for(live.status.get_untracked(), live.supports_steering.get_untracked());
+    if actions.is_empty() {
+        return;
+    }
+    let resolved = resolve_queue_action(action, live.status.get_untracked(), live.supports_steering.get_untracked());
+    let cur = actions.iter().position(|&a| a == resolved).unwrap_or(0);
     let n = actions.len();
-    live.queue_nav.update(|nav| {
-        let cur = nav.unwrap_or(0).min(n - 1);
-        let next = if delta >= 0 {
-            (cur + delta as usize) % n
-        } else {
-            (cur + n - ((-delta) as usize % n)) % n
-        };
-        *nav = Some(next);
-    });
+    let next = if delta >= 0 {
+        (cur + delta as usize) % n
+    } else {
+        (cur + n - ((-delta) as usize % n)) % n
+    };
+    live.prompt_nav.set(Some(PromptNav::Queued {
+        queued_id,
+        action: actions[next],
+    }));
 }
 
-fn activate_queue_action(shell: Shell, id: u64, live: &LiveAgent) {
-    let Some(action) = selected_queue_action(
-        live.queue_nav.get_untracked(),
-        live.status.get_untracked(),
-        live.supports_steering.get_untracked(),
-    ) else {
-        live.queue_nav.set(None);
+fn activate_prompt_nav(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(nav) = live.prompt_nav.get_untracked() else {
         return;
     };
-    let Some(front_id) = live.queued_prompts.with_untracked(|q| q.first().map(|item| item.id)) else {
-        live.queue_nav.set(None);
-        return;
-    };
-    match action {
-        QueueAction::Steer => {
-            force_dispatch_queued(shell, id, live, front_id, QueueForceMode::Steer);
-            live.queue_nav.set(None);
+    match nav {
+        PromptNav::Sent { entry_key } => {
+            live.prompt_nav.set(None);
+            pull_sent_prompt_to_draft(live, entry_key);
         }
-        QueueAction::Force => {
-            force_dispatch_queued(shell, id, live, front_id, QueueForceMode::Interrupt);
-            live.queue_nav.set(None);
-        }
-        QueueAction::Send => {
-            dispatch_next_queued(shell, id, live);
-            live.queue_nav.set(None);
-        }
-        QueueAction::Cancel => {
-            remove_queued_prompt(live, front_id);
-            if live.queued_prompts.with_untracked(Vec::is_empty) {
-                live.queue_nav.set(None);
-            } else {
-                live.queue_nav.set(Some(0));
+        PromptNav::Queued { queued_id, action } => {
+            if !live.queued_prompts.with_untracked(|q| q.iter().any(|item| item.id == queued_id)) {
+                live.prompt_nav.set(None);
+                return;
+            }
+            let resolved = resolve_queue_action(
+                action,
+                live.status.get_untracked(),
+                live.supports_steering.get_untracked(),
+            );
+            match resolved {
+                QueueAction::Edit => {
+                    live.prompt_nav.set(None);
+                    pull_queued_prompt_to_draft(live, queued_id, true);
+                }
+                QueueAction::Steer => {
+                    force_dispatch_queued(shell, id, live, queued_id, QueueForceMode::Steer);
+                    live.prompt_nav.set(None);
+                }
+                QueueAction::Force => {
+                    force_dispatch_queued(shell, id, live, queued_id, QueueForceMode::Interrupt);
+                    live.prompt_nav.set(None);
+                }
+                QueueAction::Send => {
+                    dispatch_queued_prompt(shell, id, live, Some(queued_id));
+                    live.prompt_nav.set(None);
+                }
+                QueueAction::Cancel => {
+                    let next_queued = live.queued_prompts.with_untracked(|q| {
+                        let pos = q.iter().position(|item| item.id == queued_id)?;
+                        if pos + 1 < q.len() {
+                            Some(q[pos + 1].id)
+                        } else if pos > 0 {
+                            Some(q[pos - 1].id)
+                        } else {
+                            None
+                        }
+                    });
+                    remove_queued_prompt(live, queued_id);
+                    if let Some(next_id) = next_queued {
+                        live.prompt_nav.set(Some(PromptNav::Queued {
+                            queued_id: next_id,
+                            action: QueueAction::Edit,
+                        }));
+                    } else {
+                        live.prompt_nav.set(None);
+                    }
+                }
             }
         }
     }
 }
 
-fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64) -> bool {
-    let composer_empty = composer_is_empty_untracked(live)
-        && live.attachments.with_untracked(Vec::is_empty);
-    if !composer_empty {
-        return false;
+fn load_prompt_into_composer(live: &LiveAgent, text: String, attachments: Vec<Attachment>) {
+    let next_img = attachments
+        .iter()
+        .filter(|a| matches!(a.kind, AttachmentKind::Image { .. }))
+        .count() as u32
+        + 1;
+    set_composer_plain_text(live, text, true);
+    live.attachments.set(attachments);
+    live.next_image_num.set(next_img);
+}
+
+fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64, allow_replace: bool) -> bool {
+    if !allow_replace {
+        let composer_empty = composer_is_empty_untracked(live)
+            && live.attachments.with_untracked(Vec::is_empty);
+        if !composer_empty {
+            return false;
+        }
     }
     let mut pulled = None;
     live.queued_prompts.update(|q| {
@@ -2433,22 +2634,45 @@ fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64) -> bool {
     let Some(item) = pulled else {
         return false;
     };
+    clear_nav_if_queued_removed(live, item.id);
     if let Some(client) = live.client() {
         client.remove_queued_prompt(item.id);
     }
-    let next_img = item
-        .attachments
-        .iter()
-        .filter(|a| matches!(a.kind, AttachmentKind::Image { .. }))
-        .count() as u32
-        + 1;
-    set_composer_plain_text(live, item.text, true);
-    live.attachments.set(item.attachments);
-    live.next_image_num.set(next_img);
+    load_prompt_into_composer(live, item.text, item.attachments);
     true
 }
 
-fn dispatch_next_queued(shell: Shell, id: u64, live: &LiveAgent) -> bool {
+fn pull_sent_prompt_to_draft(live: &LiveAgent, entry_key: u64) -> bool {
+    let found = live.entries.with_untracked(|entries| {
+        entries.iter().find_map(|e| {
+            if e.key != entry_key {
+                return None;
+            }
+            match e.kind {
+                EntryKind::User { text, attachments, .. } => {
+                    let body = text.get_untracked();
+                    let cloned_attachments = attachments
+                        .get_untracked()
+                        .into_iter()
+                        .map(|mut a| {
+                            a.id = next_key();
+                            a
+                        })
+                        .collect::<Vec<_>>();
+                    Some((body, cloned_attachments))
+                }
+                _ => None,
+            }
+        })
+    });
+    let Some((text, attachments)) = found else {
+        return false;
+    };
+    load_prompt_into_composer(live, text, attachments);
+    true
+}
+
+fn dispatch_queued_prompt(shell: Shell, id: u64, live: &LiveAgent, queued_id: Option<u64>) -> bool {
     if live.status.get_untracked() != AgentStatus::Idle {
         return false;
     }
@@ -2457,17 +2681,26 @@ fn dispatch_next_queued(shell: Shell, id: u64, live: &LiveAgent) -> bool {
     }
     let mut next = None;
     live.queued_prompts.update(|q| {
-        if !q.is_empty() {
-            next = Some(q.remove(0));
+        let pos = match queued_id {
+            Some(qid) => q.iter().position(|item| item.id == qid),
+            None => (!q.is_empty()).then_some(0),
+        };
+        if let Some(pos) = pos {
+            next = Some(q.remove(pos));
         }
     });
     let Some(item) = next else {
         return false;
     };
+    clear_nav_if_queued_removed(live, item.id);
     if let Some(client) = live.client() {
         client.remove_queued_prompt(item.id);
     }
     send_prompt_with_attachments(shell, id, &item.text, item.attachments).is_ok()
+}
+
+fn dispatch_next_queued(shell: Shell, id: u64, live: &LiveAgent) -> bool {
+    dispatch_queued_prompt(shell, id, live, None)
 }
 
 /// Immediately pushes a queued prompt using the requested `mode`:
@@ -2513,10 +2746,8 @@ fn force_dispatch_queued(shell: Shell, id: u64, live: &LiveAgent, queued_id: u64
                     target = Some(q.remove(pos));
                 }
             });
-            if live.queued_prompts.with_untracked(Vec::is_empty) {
-                live.queue_nav.set(None);
-            }
             if let Some(item) = target {
+                clear_nav_if_queued_removed(live, item.id);
                 let _ = send_prompt_with_attachments(shell, id, &item.text, item.attachments);
             }
         }
@@ -2532,10 +2763,8 @@ fn force_dispatch_queued(shell: Shell, id: u64, live: &LiveAgent, queued_id: u64
                     target = Some(q.remove(pos));
                 }
             });
-            if live.queued_prompts.with_untracked(Vec::is_empty) {
-                live.queue_nav.set(None);
-            }
             let Some(item) = target else { return };
+            clear_nav_if_queued_removed(live, item.id);
             let blocks = build_prompt_blocks(&item.text, &item.attachments);
             live.error.set(None);
             live.follow_tail.set(true);
@@ -3348,9 +3577,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
         }
         AcpEvent::QueuedPromptDispatched { queued_id, text, attachments } => {
             live.queued_prompts.update(|q| q.retain(|item| item.id != queued_id));
-            if live.queued_prompts.with_untracked(Vec::is_empty) {
-                live.queue_nav.set(None);
-            }
+            clear_nav_if_queued_removed(live, queued_id);
             live.error.set(None);
             touch_model_activity(live, true);
             if live.pending_elicitations.borrow().is_empty() {
@@ -3599,18 +3826,22 @@ fn start_parked_plan(shell: Shell, id: u64, live: &LiveAgent) {
     }
 }
 
-fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, has_attachments: bool) -> bool {
-    if has_attachments {
+fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachments: &[Attachment]) -> bool {
+    if attachments.iter().any(Attachment::shows_in_strip) {
         return false;
     }
     let Some(plain) = composer_single_plain_text(live) else {
         return false;
     };
+    let expanded = expand_link_tags(&plain, attachments);
     let in_walk = live.parked_walk.with_untracked(Option::is_some);
-    let Some(cmd) = parked_queue::parse_command(&plain, in_walk) else {
+    let Some(cmd) = parked_queue::parse_command(&expanded, in_walk) else {
         return false;
     };
     clear_composer(live, true);
+    if !attachments.is_empty() {
+        live.attachments.set(Vec::new());
+    }
     match cmd {
         QCommand::Walk { pasted } => {
             if pasted.is_none() && in_walk {
@@ -3921,6 +4152,7 @@ fn try_handle_unknown_rivet_command(live: &LiveAgent, has_attachments: bool) -> 
 }
 
 fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
+    live.prompt_nav.set(None);
     let status = live.status.get_untracked();
     if status == AgentStatus::Permission {
         if let Some(plain) = composer_single_plain_text(live) {
@@ -3939,7 +4171,7 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     if try_handle_session_command(shell, id, live, !attachments.is_empty()) {
         return;
     }
-    if try_handle_parked_command(shell, id, live, !attachments.is_empty()) {
+    if try_handle_parked_command(shell, id, live, &attachments) {
         return;
     }
     if try_handle_unknown_rivet_command(live, !attachments.is_empty()) {
@@ -5308,6 +5540,8 @@ fn chat_spinner(status: Signal<AgentStatus>, outage: OutageSignals) -> impl Into
 pub struct AgentViewProps {
     /// The Agent tab ([`crate::state::AgentTab::id`]).
     pub tab: Prop<u32>,
+    /// The column showing it ([`crate::panes::Group::id`]).
+    pub group: Prop<u32>,
 }
 
 /// The mounted view for an Agent tab. A component: `TextView` descendants adopt
@@ -5317,6 +5551,7 @@ pub struct AgentViewProps {
 pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     let shell = crate::state::shell();
     let id = u64::from(props.tab.get_untracked());
+    let group = u64::from(props.group.get_untracked());
     let Some(live) = SESSIONS.with(|s| s.borrow().get(&id).cloned()) else {
         return view()
             .flex_1()
@@ -5328,11 +5563,70 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     };
     provide_context(markdown_parts(shell));
 
+    let column_active = computed(move || {
+        let dir = shell.directory();
+        shell.columns.with(|c| c.get(&dir).map_or(0, |cols| cols.active_group)) == group
+    });
+    let hub_ctx = use_context::<crate::hub::Hub>();
+    let palette_open = computed(move || hub_ctx.is_some_and(|h| h.palette.with(Option::is_some)));
+    let composer_focus = ComposerFocus::new(shell, group, column_active, live.composer_segments);
+    let should_auto_focus = column_active.get_untracked()
+        && !shell.panes_overlay.get_untracked()
+        && (!palette_open.get_untracked() || shell.focus_pending.get_untracked());
+
+    // Focus the composer input when this column becomes active, when a tab/column
+    // click requests focus (`focus_pending`), or when the palette / panes overlay
+    // closes over it — mirroring `TermView`.
+    let was_open = Cell::new(palette_open.get_untracked());
+    {
+        let focus = composer_focus.clone();
+        effect(move || {
+            let ready = column_active.get() && !shell.panes_overlay.get();
+            let pending = shell.focus_pending.get();
+            let open = palette_open.get();
+            let prev_open = was_open.replace(open);
+            if open && !prev_open {
+                untracked(|| shell.focus_pending.set(false));
+                return;
+            }
+            if ready && (!open || pending) {
+                focus.focus();
+                untracked(|| shell.focus_pending.set(false));
+            }
+        });
+    }
+
+    // Re-focus the composer input whenever the Rivet window regains OS focus
+    // while this ACP tab is in the active column.
+    {
+        let focus = composer_focus.clone();
+        nsh_core::element::desktop::current_window().on_focus_change(move |focused| {
+            if !focused {
+                return;
+            }
+            let palette_focused = hub_ctx.is_some_and(|h| h.palette_focused.get_untracked());
+            if column_active.get_untracked() && !shell.panes_overlay.get_untracked() && !palette_focused {
+                focus.focus();
+                shell.focus_pending.set(false);
+            }
+        });
+    }
+
 
     let scroll_ref = element_ref();
-    let last_scroll_y = Rc::new(Cell::new(0.0_f32));
-    let last_content_h = Rc::new(Cell::new(0.0_f32));
     let scroll_y = signal(0.0_f32);
+    let content_h = signal(0.0_f32);
+    let viewport_h = signal(0.0_f32);
+    let tail_state = Rc::new(RefCell::new(TailSeekState::new()));
+    let seek_gen = Rc::new(Cell::new(0_u64));
+    let view_alive = Rc::new(Cell::new(true));
+    // Mounting a fresh AgentView always starts its scroll view at y = 0; reset
+    // follow_tail so switching back from another worktree/tab lands at the bottom.
+    live.follow_tail.set(true);
+    {
+        let alive = view_alive.clone();
+        cleanup(move || alive.set(false));
+    }
     let user_bounds: Signal<HashMap<u64, (f32, f32)>> = signal(HashMap::new());
     let last_user = computed({
         let entries = live.entries;
@@ -5350,9 +5644,45 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
         let (y, h) = user_bounds.with(|m| m.get(&key).copied())?;
         should_float_prompt(scroll_y.get(), y, h).then_some((key, text, attachments))
     });
+    let show_scroll_down = computed(move || can_scroll_down(scroll_y.get(), content_h.get(), viewport_h.get()));
+    let follow_on_viewport = live.follow_tail.clone();
     let follow_on_scroll = live.follow_tail.clone();
+    let follow_on_drag = live.follow_tail.clone();
     let follow_on_content = live.follow_tail.clone();
+    let status_on_viewport = live.status;
     let status_on_content = live.status;
+
+    // Keep any keyboard-highlighted sent user prompt scrolled cleanly into view.
+    {
+        let prompt_nav = live.prompt_nav;
+        let follow_on_nav = live.follow_tail.clone();
+        let tail_on_nav = tail_state.clone();
+        let gen_on_nav = seek_gen.clone();
+        let alive_on_nav = view_alive.clone();
+        effect(move || {
+            let Some(PromptNav::Sent { entry_key }) = prompt_nav.get() else {
+                return;
+            };
+            let Some((y, h)) = user_bounds.with_untracked(|m| m.get(&entry_key).copied()) else {
+                return;
+            };
+            let hidden_by_sticky = sticky_prompt
+                .get_untracked()
+                .is_some_and(|(k, _, _)| k == entry_key);
+            if let Some(target_y) = prompt_nav_scroll_target(
+                y,
+                h,
+                scroll_y.get_untracked(),
+                viewport_h.get_untracked(),
+                hidden_by_sticky,
+            ) {
+                follow_on_nav.set(false);
+                let action = tail_on_nav.borrow_mut().cancel();
+                apply_tail_seek_action(action, scroll_ref, scroll_y, &tail_on_nav, &gen_on_nav, &alive_on_nav);
+                scroll_ref.scroll_to(point(px(0.0), px(target_y)), true);
+            }
+        });
+    }
 
     // Watch for an unresponsive model or slow session startup while this tab is mounted.
     // On the initial transition into a stall, trigger an immediate provider status check.
@@ -5391,10 +5721,16 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     // Keep the component root as a plain `Tag::View` so `nsh-core`'s
     // `Core::retag` (which omits `node.shader` when retagging a `View` host
     // into a `Shader`) does not drop the dot-wave shader layer and uniforms.
+    let press_focus = composer_focus.clone();
     view()
         .flex_1()
         .min_h(px(0.0))
         .flex_col()
+        .on_press(move |_: &PressEvent| {
+            shell.focus_column(group);
+            press_focus.focus();
+            shell.focus_pending.set(false);
+        })
         .child(
             dot_wave_backdrop(play_wave)
                 .flex_1()
@@ -5413,21 +5749,111 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                 .element_ref(&scroll_ref)
                                 .flex_1()
                                 .min_h(px(0.0))
-                                .on_scroll(move |ev: &ScrollEvent| {
-                                    let y = ev.offset.y.0;
-                                    let clamped = y.max(0.0);
-                                    if (scroll_y.get_untracked() - clamped).abs() >= 0.5 {
-                                        scroll_y.set(clamped);
+                                .on_layout({
+                                    let tail_state = tail_state.clone();
+                                    let seek_gen = seek_gen.clone();
+                                    let alive = view_alive.clone();
+                                    move |b: &Bounds<Points>| {
+                                        let vh = b.size.height.0;
+                                        if (viewport_h.get_untracked() - vh).abs() >= 0.5 {
+                                            viewport_h.set(vh);
+                                        }
+                                        let active = matches!(
+                                            status_on_viewport.get_untracked(),
+                                            AgentStatus::Starting
+                                                | AgentStatus::Running
+                                                | AgentStatus::Permission
+                                        );
+                                        let action = tail_state.borrow_mut().on_viewport_layout(
+                                            vh,
+                                            follow_on_viewport.get(),
+                                            active,
+                                        );
+                                        apply_tail_seek_action(
+                                            action,
+                                            scroll_ref,
+                                            scroll_y,
+                                            &tail_state,
+                                            &seek_gen,
+                                            &alive,
+                                        );
                                     }
-                                    let prev_y = last_scroll_y.replace(y);
-                                    let next = next_follow_tail(
-                                        follow_on_scroll.get(),
-                                        y,
-                                        prev_y,
-                                        ev.content_size.height.0,
-                                        ev.size.height.0,
-                                    );
-                                    follow_on_scroll.set(next);
+                                })
+                                .on_scroll({
+                                    let tail_state = tail_state.clone();
+                                    let seek_gen = seek_gen.clone();
+                                    let alive = view_alive.clone();
+                                    move |ev: &ScrollEvent| {
+                                        let y = ev.offset.y.0;
+                                        let clamped = y.max(0.0);
+                                        if (scroll_y.get_untracked() - clamped).abs() >= 0.5 {
+                                            scroll_y.set(clamped);
+                                        }
+                                        let ch = ev.content_size.height.0;
+                                        if ch > 0.5 && (content_h.get_untracked() - ch).abs() >= 0.5 {
+                                            content_h.set(ch);
+                                        }
+                                        let vh = ev.size.height.0;
+                                        if vh > 0.5 && (viewport_h.get_untracked() - vh).abs() >= 0.5 {
+                                            viewport_h.set(vh);
+                                        }
+                                        let (next, action) = tail_state.borrow_mut().on_scroll(
+                                            y,
+                                            ch,
+                                            vh,
+                                            follow_on_scroll.get(),
+                                        );
+                                        follow_on_scroll.set(next);
+                                        apply_tail_seek_action(
+                                            action,
+                                            scroll_ref,
+                                            scroll_y,
+                                            &tail_state,
+                                            &seek_gen,
+                                            &alive,
+                                        );
+                                    }
+                                })
+                                .on_scroll_drag_start({
+                                    let tail_state = tail_state.clone();
+                                    let seek_gen = seek_gen.clone();
+                                    let alive = view_alive.clone();
+                                    move |_: &Point<Points>| {
+                                        let (next, action) = tail_state
+                                            .borrow_mut()
+                                            .on_scroll_drag_start(follow_on_drag.get());
+                                        follow_on_drag.set(next);
+                                        apply_tail_seek_action(
+                                            action,
+                                            scroll_ref,
+                                            scroll_y,
+                                            &tail_state,
+                                            &seek_gen,
+                                            &alive,
+                                        );
+                                    }
+                                })
+                                .on_scroll_drag_end({
+                                    let tail_state = tail_state.clone();
+                                    move |_: &Point<Points>| {
+                                        tail_state.borrow_mut().on_scroll_drag_end();
+                                    }
+                                })
+                                .on_scroll_end({
+                                    let tail_state = tail_state.clone();
+                                    let seek_gen = seek_gen.clone();
+                                    let alive = view_alive.clone();
+                                    move |offset: &Point<Points>| {
+                                        let action = tail_state.borrow_mut().on_scroll_end(offset.y.0);
+                                        apply_tail_seek_action(
+                                            action,
+                                            scroll_ref,
+                                            scroll_y,
+                                            &tail_state,
+                                            &seek_gen,
+                                            &alive,
+                                        );
+                                    }
                                 })
                                 .child(
                                     view()
@@ -5438,20 +5864,34 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                         .pt_4()
                                         .pb_4()
                                         .gap_3()
-                                        .on_layout(move |b: &Bounds<Points>| {
-                                            let h = b.size.height.0;
-                                            let prev = last_content_h.replace(h);
-                                            if h > prev + 0.5
-                                                && follow_on_content.get()
-                                                && (prev <= 0.5
-                                                    || matches!(
-                                                        status_on_content.get_untracked(),
-                                                        AgentStatus::Starting
-                                                            | AgentStatus::Running
-                                                            | AgentStatus::Permission
-                                                    ))
-                                            {
-                                                scroll_ref.scroll_to_end(false);
+                                        .on_layout({
+                                            let tail_state = tail_state.clone();
+                                            let seek_gen = seek_gen.clone();
+                                            let alive = view_alive.clone();
+                                            move |b: &Bounds<Points>| {
+                                                let h = b.size.height.0;
+                                                if (content_h.get_untracked() - h).abs() >= 0.5 {
+                                                    content_h.set(h);
+                                                }
+                                                let active = matches!(
+                                                    status_on_content.get_untracked(),
+                                                    AgentStatus::Starting
+                                                        | AgentStatus::Running
+                                                        | AgentStatus::Permission
+                                                );
+                                                let action = tail_state.borrow_mut().on_content_layout(
+                                                    h,
+                                                    follow_on_content.get(),
+                                                    active,
+                                                );
+                                                apply_tail_seek_action(
+                                                    action,
+                                                    scroll_ref,
+                                                    scroll_y,
+                                                    &tail_state,
+                                                    &seek_gen,
+                                                    &alive,
+                                                );
                                             }
                                         })
                                         .child(each(
@@ -5461,18 +5901,14 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                             },
                                             |e| e.key,
                                             {
-                                                let cwd = live.cwd.clone();
-                                                let active_todo = live.active_todo;
-                                                let superseded_todos = live.superseded_todos;
+                                                let live_entry = live.clone();
                                                 move |entry, _| {
                                                     entry_row(
                                                         shell,
-                                                        cwd.clone(),
+                                                        live_entry.clone(),
                                                         entry.get_untracked(),
                                                         user_bounds,
                                                         sticky_prompt,
-                                                        active_todo,
-                                                        superseded_todos,
                                                     )
                                                 }
                                             },
@@ -5486,6 +5922,43 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                             user_bounds,
                             scroll_ref,
                             live.follow_tail.clone(),
+                            {
+                                let tail_state = tail_state.clone();
+                                let seek_gen = seek_gen.clone();
+                                let alive = view_alive.clone();
+                                Rc::new(move || {
+                                    let action = tail_state.borrow_mut().cancel();
+                                    apply_tail_seek_action(
+                                        action,
+                                        scroll_ref,
+                                        scroll_y,
+                                        &tail_state,
+                                        &seek_gen,
+                                        &alive,
+                                    );
+                                })
+                            },
+                        ))
+                        .child(scroll_to_bottom_overlay(
+                            show_scroll_down,
+                            {
+                                let follow = live.follow_tail.clone();
+                                let tail_state = tail_state.clone();
+                                let seek_gen = seek_gen.clone();
+                                let alive = view_alive.clone();
+                                Rc::new(move || {
+                                    follow.set(true);
+                                    let action = tail_state.borrow_mut().start_animate_to_bottom();
+                                    apply_tail_seek_action(
+                                        action,
+                                        scroll_ref,
+                                        scroll_y,
+                                        &tail_state,
+                                        &seek_gen,
+                                        &alive,
+                                    );
+                                })
+                            },
                         )),
                 )
                 .child(
@@ -5500,13 +5973,53 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                         .child(outage_bar(shell, id, live.clone()))
                         .child(error_bar(live.error, live.outage))
                         .child(queued_prompt_bar(shell, id, live.clone()))
-                        .child(composer(shell, id, live)),
+                        .child(composer(shell, id, live, composer_focus, should_auto_focus)),
                 ),
         )
         .into_element()
 }
 
 const TAIL_SLOP: f32 = 24.0;
+const SCROLL_DOWN_THRESHOLD: f32 = 4.0;
+const SCROLL_DOWN_ARROW_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>"#;
+
+/// Returns whether the chat transcript has remaining scrollable content below
+/// the current viewport position.
+fn can_scroll_down(scroll_y: f32, content_h: f32, viewport_h: f32) -> bool {
+    if viewport_h <= 0.5 || content_h <= 0.5 {
+        return false;
+    }
+    let max_y = (content_h - viewport_h).max(0.0);
+    max_y - scroll_y.max(0.0) > SCROLL_DOWN_THRESHOLD
+}
+
+/// Computes the target `scroll_y` needed to keep a keyboard-highlighted sent
+/// user prompt at `[prompt_y, prompt_y + prompt_h]` comfortably inside the
+/// viewport `[scroll_y, scroll_y + viewport_h]`, returning `None` when it is
+/// already visible and not hidden behind the sticky prompt overlay.
+fn prompt_nav_scroll_target(
+    prompt_y: f32,
+    prompt_h: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+    hidden_by_sticky: bool,
+) -> Option<f32> {
+    if viewport_h <= 0.5 {
+        return None;
+    }
+    let pad = 24.0_f32.min(viewport_h * 0.15);
+    if hidden_by_sticky || prompt_y < scroll_y + pad {
+        return Some((prompt_y - pad).max(0.0));
+    }
+    if prompt_h > viewport_h - 2.0 * pad {
+        let target = (prompt_y - pad).max(0.0);
+        return ((target - scroll_y).abs() >= 1.0).then_some(target);
+    }
+    if prompt_y + prompt_h > scroll_y + viewport_h - pad {
+        return Some((prompt_y + prompt_h - viewport_h + pad).max(0.0));
+    }
+    None
+}
 
 fn next_follow_tail(follow: bool, y: f32, prev_y: f32, content_h: f32, viewport_h: f32) -> bool {
     let max_y = (content_h - viewport_h).max(0.0);
@@ -5523,6 +6036,427 @@ fn next_follow_tail(follow: bool, y: f32, prev_y: f32, content_h: f32, viewport_
         true
     } else {
         follow
+    }
+}
+
+/// Quiet duration (ms) with no further layout growth or snap re-issues before
+/// a `BottomSeek::Snap` concludes that culled content has finished measuring
+/// and the transcript has settled at the true bottom.
+const BOTTOM_SEEK_SETTLE_MS: u64 = 220;
+/// Fallback deadline (ms) for an animated scroll-to-bottom (`nsh`'s native
+/// scroll animation is 300ms) in case `on_scroll_end` is delayed or omitted.
+const BOTTOM_SEEK_ANIMATE_TIMEOUT_MS: u64 = 450;
+/// Safety cap on consecutive snap re-issues for an unchanged `max_y`.
+const BOTTOM_SEEK_MAX_REISSUES: u8 = 8;
+
+/// Programmatic scroll-to-bottom mode for an ACP transcript.
+///
+/// `nsh-core` culls offscreen scroll content and lays out culled text with
+/// heuristic size estimates (`cull.rs` / `estimate_text`). A one-shot
+/// `scroll_to_end` resolves against that estimated height; once the viewport
+/// approaches the bottom, culled nodes mount, measure for real
+/// (`measure_for_real`), and grow the transcript downward while `resize_anchor`
+/// keeps the top of the viewport pinned — stopping the scroll short of the true
+/// bottom. Keeping a seek active until layout settles lets both initial tab
+/// switches and down-arrow clicks land all the way at the bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BottomSeek {
+    Idle,
+    /// Instant snap to bottom (initial mount / tab switch, large jump on prompt
+    /// submit, or brief post-arrival settle after an animated seek).
+    Snap,
+    /// Animated scroll to bottom (down-arrow button click).
+    Animate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollCmd {
+    None,
+    SnapToEnd,
+    AnimateToEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SeekAction {
+    cmd: ScrollCmd,
+    optimistic_y: Option<f32>,
+    arm_settle_ms: Option<u64>,
+    cancel_timer: bool,
+}
+
+impl SeekAction {
+    const fn none() -> Self {
+        Self {
+            cmd: ScrollCmd::None,
+            optimistic_y: None,
+            arm_settle_ms: None,
+            cancel_timer: false,
+        }
+    }
+
+    const fn cancel_timer() -> Self {
+        Self {
+            cmd: ScrollCmd::None,
+            optimistic_y: None,
+            arm_settle_ms: None,
+            cancel_timer: true,
+        }
+    }
+
+    const fn settle(ms: u64) -> Self {
+        Self {
+            cmd: ScrollCmd::None,
+            optimistic_y: None,
+            arm_settle_ms: Some(ms),
+            cancel_timer: false,
+        }
+    }
+
+    const fn snap(max_y: f32) -> Self {
+        Self {
+            cmd: ScrollCmd::SnapToEnd,
+            optimistic_y: Some(max_y),
+            arm_settle_ms: Some(BOTTOM_SEEK_SETTLE_MS),
+            cancel_timer: false,
+        }
+    }
+
+    const fn snap_unknown_vh() -> Self {
+        Self {
+            cmd: ScrollCmd::SnapToEnd,
+            optimistic_y: None,
+            arm_settle_ms: Some(BOTTOM_SEEK_SETTLE_MS),
+            cancel_timer: false,
+        }
+    }
+
+    const fn snap_no_timer(max_y: f32) -> Self {
+        Self {
+            cmd: ScrollCmd::SnapToEnd,
+            optimistic_y: Some(max_y),
+            arm_settle_ms: None,
+            cancel_timer: false,
+        }
+    }
+
+    const fn snap_no_timer_unknown_vh() -> Self {
+        Self {
+            cmd: ScrollCmd::SnapToEnd,
+            optimistic_y: None,
+            arm_settle_ms: None,
+            cancel_timer: false,
+        }
+    }
+
+    const fn animate() -> Self {
+        Self {
+            cmd: ScrollCmd::AnimateToEnd,
+            optimistic_y: None,
+            arm_settle_ms: Some(BOTTOM_SEEK_ANIMATE_TIMEOUT_MS),
+            cancel_timer: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TailSeekState {
+    seek: BottomSeek,
+    dragging: bool,
+    actual_y: f32,
+    last_scroll_ch: f32,
+    content_h: f32,
+    viewport_h: f32,
+    last_target_max_y: f32,
+    reissues: u8,
+}
+
+impl TailSeekState {
+    fn new() -> Self {
+        Self {
+            seek: BottomSeek::Snap,
+            dragging: false,
+            actual_y: 0.0,
+            last_scroll_ch: 0.0,
+            content_h: 0.0,
+            viewport_h: 0.0,
+            last_target_max_y: -1.0,
+            reissues: 0,
+        }
+    }
+
+    fn record_target(&mut self, max_y: f32) {
+        if (max_y - self.last_target_max_y).abs() >= 0.5 {
+            self.last_target_max_y = max_y;
+            self.reissues = 1;
+        } else {
+            self.reissues = self.reissues.saturating_add(1);
+        }
+    }
+
+    fn on_viewport_layout(&mut self, vh: f32, follow_tail: bool, _active_status: bool) -> SeekAction {
+        let prev_vh = self.viewport_h;
+        self.viewport_h = vh;
+        if vh <= 0.5 || self.content_h <= 0.5 || self.dragging {
+            return SeekAction::none();
+        }
+        let max_y = (self.content_h - vh).max(0.0);
+        let shrank = prev_vh > 0.5 && vh < prev_vh - 0.5;
+        match self.seek {
+            BottomSeek::Snap => {
+                if max_y > 0.5 && (prev_vh <= 0.5 || shrank || max_y - self.actual_y.max(0.0) > 0.5) {
+                    if (max_y - self.last_target_max_y).abs() >= 0.5 || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                        self.record_target(max_y);
+                        return SeekAction::snap(max_y);
+                    }
+                }
+                SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+            }
+            BottomSeek::Animate => {
+                if shrank && max_y > self.last_target_max_y + 1.0 {
+                    self.record_target(max_y);
+                    return SeekAction::animate();
+                }
+                SeekAction::none()
+            }
+            BottomSeek::Idle => {
+                if shrank && follow_tail && max_y > 0.5 {
+                    self.seek = BottomSeek::Snap;
+                    self.record_target(max_y);
+                    return SeekAction::snap(max_y);
+                }
+                SeekAction::none()
+            }
+        }
+    }
+
+    fn on_content_layout(&mut self, h: f32, follow_tail: bool, active_status: bool) -> SeekAction {
+        let prev_h = self.content_h;
+        self.content_h = h;
+        if self.dragging {
+            return SeekAction::none();
+        }
+        let vh = self.viewport_h;
+        let max_y = if vh > 0.5 { (h - vh).max(0.0) } else { 0.0 };
+        match self.seek {
+            BottomSeek::Snap => {
+                if vh <= 0.5 {
+                    if prev_h <= 0.5 && h > 0.5 {
+                        self.reissues = 0;
+                        return SeekAction::snap_unknown_vh();
+                    }
+                    return SeekAction::settle(BOTTOM_SEEK_SETTLE_MS);
+                }
+                if max_y > 0.5 && (prev_h <= 0.5 || h > prev_h + 0.5 || max_y - self.actual_y.max(0.0) > 0.5) {
+                    if (max_y - self.last_target_max_y).abs() >= 0.5 || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                        self.record_target(max_y);
+                        return SeekAction::snap(max_y);
+                    }
+                }
+                SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+            }
+            BottomSeek::Animate => {
+                if vh > 0.5 && max_y > self.last_target_max_y + 4.0 {
+                    self.record_target(max_y);
+                    return SeekAction::animate();
+                }
+                SeekAction::none()
+            }
+            BottomSeek::Idle => {
+                if h > prev_h + 0.5 && follow_tail && (prev_h <= 0.5 || active_status) {
+                    let large_jump = vh > 0.5 && max_y - self.actual_y.max(0.0) > vh * 0.5;
+                    if prev_h <= 0.5 || large_jump {
+                        self.seek = BottomSeek::Snap;
+                        if vh > 0.5 {
+                            self.record_target(max_y);
+                            return SeekAction::snap(max_y);
+                        }
+                        return SeekAction::snap_unknown_vh();
+                    }
+                    if vh > 0.5 {
+                        return SeekAction::snap_no_timer(max_y);
+                    }
+                    return SeekAction::snap_no_timer_unknown_vh();
+                }
+                SeekAction::none()
+            }
+        }
+    }
+
+    fn on_scroll(&mut self, y: f32, ch: f32, vh: f32, follow_tail: bool) -> (bool, SeekAction) {
+        let clamped = y.max(0.0);
+        let prev_y = self.actual_y;
+        let prev_ch = self.last_scroll_ch;
+        self.actual_y = y;
+        self.last_scroll_ch = ch;
+        if ch > 0.5 {
+            self.content_h = ch;
+        }
+        if vh > 0.5 {
+            self.viewport_h = vh;
+        }
+        let effective_ch = if ch > 0.5 { ch } else { self.content_h };
+        let effective_vh = if vh > 0.5 { vh } else { self.viewport_h };
+        let max_y = (effective_ch - effective_vh).max(0.0);
+
+        match self.seek {
+            BottomSeek::Idle => (next_follow_tail(follow_tail, y, prev_y, effective_ch, effective_vh), SeekAction::none()),
+            BottomSeek::Snap => {
+                // Detect a manual upward scroll (e.g. mouse wheel or PageUp)
+                // without ScrollDragStart. Require stable content height so
+                // `resize_anchor` shifting y upward when an estimated block
+                // shrinks does not falsely abort the mount snap.
+                let content_stable = prev_ch > 0.5 && (ch - prev_ch).abs() < 0.5;
+                if y < prev_y - 0.5 && y < max_y - 1.0 && content_stable {
+                    self.seek = BottomSeek::Idle;
+                    return (false, SeekAction::cancel_timer());
+                }
+                if effective_vh > 0.5 && max_y - clamped > 0.5 {
+                    let target_grew = max_y > self.last_target_max_y + 0.5;
+                    if target_grew || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                        self.record_target(max_y);
+                        return (true, SeekAction::snap(max_y));
+                    }
+                }
+                (true, SeekAction::settle(BOTTOM_SEEK_SETTLE_MS))
+            }
+            BottomSeek::Animate => {
+                let content_stable = prev_ch > 0.5 && (ch - prev_ch).abs() < 0.5;
+                if y < prev_y - 0.5 && y < max_y - 1.0 && content_stable {
+                    self.seek = BottomSeek::Idle;
+                    return (false, SeekAction::cancel_timer());
+                }
+                if effective_vh > 0.5 && max_y > self.last_target_max_y + 4.0 {
+                    self.record_target(max_y);
+                    return (true, SeekAction::animate());
+                }
+                (true, SeekAction::none())
+            }
+        }
+    }
+
+    fn on_scroll_drag_start(&mut self, follow_tail: bool) -> (bool, SeekAction) {
+        self.dragging = true;
+        let was_seeking = self.seek != BottomSeek::Idle;
+        self.seek = BottomSeek::Idle;
+        let next = if was_seeking && can_scroll_down(self.actual_y, self.content_h, self.viewport_h) {
+            false
+        } else {
+            follow_tail
+        };
+        (next, SeekAction::cancel_timer())
+    }
+
+    fn on_scroll_drag_end(&mut self) {
+        self.dragging = false;
+    }
+
+    fn on_scroll_end(&mut self, y: f32) -> SeekAction {
+        self.dragging = false;
+        self.actual_y = y;
+        if self.seek != BottomSeek::Animate {
+            return SeekAction::none();
+        }
+        let clamped = y.max(0.0);
+        let max_y = if self.viewport_h > 0.5 {
+            (self.content_h - self.viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        if self.viewport_h > 0.5 && max_y - clamped > SCROLL_DOWN_THRESHOLD {
+            if (max_y - self.last_target_max_y).abs() >= 0.5 || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                self.record_target(max_y);
+                return SeekAction::animate();
+            }
+        }
+        // Arrived at the current bottom: keep a brief Snap settle window so any
+        // newly unculled bottom content that finishes measuring right after
+        // landing snaps cleanly to the final bottom.
+        self.seek = BottomSeek::Snap;
+        self.reissues = 0;
+        if self.viewport_h > 0.5 && max_y - clamped > 0.5 {
+            self.record_target(max_y);
+            return SeekAction::snap(max_y);
+        }
+        SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+    }
+
+    fn start_animate_to_bottom(&mut self) -> SeekAction {
+        self.dragging = false;
+        self.seek = BottomSeek::Animate;
+        let max_y = if self.viewport_h > 0.5 {
+            (self.content_h - self.viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        self.last_target_max_y = max_y;
+        self.reissues = 1;
+        SeekAction::animate()
+    }
+
+    fn cancel(&mut self) -> SeekAction {
+        self.seek = BottomSeek::Idle;
+        self.dragging = false;
+        SeekAction::cancel_timer()
+    }
+
+    fn on_settle_timeout(&mut self) -> SeekAction {
+        if self.seek == BottomSeek::Idle || self.dragging {
+            return SeekAction::none();
+        }
+        let max_y = if self.viewport_h > 0.5 {
+            (self.content_h - self.viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        let clamped = self.actual_y.max(0.0);
+        if self.viewport_h > 0.5 && max_y - clamped > 0.5 {
+            let target_grew = max_y > self.last_target_max_y + 0.5;
+            if target_grew || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                self.seek = BottomSeek::Snap;
+                self.record_target(max_y);
+                return SeekAction::snap(max_y);
+            }
+        }
+        self.seek = BottomSeek::Idle;
+        SeekAction::none()
+    }
+}
+
+fn apply_tail_seek_action(
+    action: SeekAction,
+    scroll_ref: ElementRef,
+    scroll_y: Signal<f32>,
+    tail_state: &Rc<RefCell<TailSeekState>>,
+    seek_gen: &Rc<Cell<u64>>,
+    alive: &Rc<Cell<bool>>,
+) {
+    if let Some(y) = action.optimistic_y {
+        if (scroll_y.get_untracked() - y).abs() >= 0.5 {
+            scroll_y.set(y);
+        }
+    }
+    match action.cmd {
+        ScrollCmd::None => {}
+        ScrollCmd::SnapToEnd => scroll_ref.scroll_to_end(false),
+        ScrollCmd::AnimateToEnd => scroll_ref.scroll_to_end(true),
+    }
+    if action.cancel_timer {
+        seek_gen.set(seek_gen.get().wrapping_add(1));
+    }
+    if let Some(ms) = action.arm_settle_ms {
+        let token = seek_gen.get().wrapping_add(1);
+        seek_gen.set(token);
+        let tail_state = tail_state.clone();
+        let seek_gen = seek_gen.clone();
+        let alive = alive.clone();
+        spawn(async move {
+            timer(Duration::from_millis(ms)).await;
+            if !alive.get() || seek_gen.get() != token {
+                return;
+            }
+            let next = tail_state.borrow_mut().on_settle_timeout();
+            apply_tail_seek_action(next, scroll_ref, scroll_y, &tail_state, &seek_gen, &alive);
+        });
     }
 }
 
@@ -5545,6 +6479,7 @@ fn sticky_prompt_overlay(
     user_bounds: Signal<HashMap<u64, (f32, f32)>>,
     scroll_ref: ElementRef,
     follow_tail: Rc<Cell<bool>>,
+    on_cancel_seek: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let size = move || shell.font_size_tracked();
     dynamic(move || {
@@ -5552,13 +6487,15 @@ fn sticky_prompt_overlay(
             return None;
         };
         let has_text = !body.with(String::is_empty);
-        let has_attachments = !attachments.with(Vec::is_empty);
+        let has_attachments = attachments.with(|list| list.iter().any(Attachment::shows_in_strip));
         if !has_text && !has_attachments {
             return None;
         }
         let follow = follow_tail.clone();
+        let cancel_seek = on_cancel_seek.clone();
         let jump_to_prompt = Rc::new(move || {
             follow.set(false);
+            cancel_seek();
             if let Some((y, _)) = user_bounds.with_untracked(|m| m.get(&key).copied()) {
                 scroll_ref.scroll_to(point(px(0.0), px((y - 16.0).max(0.0))), true);
             }
@@ -5570,6 +6507,7 @@ fn sticky_prompt_overlay(
                 if t.is_empty() {
                     return None;
                 }
+                let links = attachments.with(|list| link_tags_from_attachments(list));
                 let jump_click = jump.clone();
                 let parts = parse_semantic_parts(&t, false);
                 let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
@@ -5588,7 +6526,7 @@ fn sticky_prompt_overlay(
                             .shadow_lg()
                             .cursor_pointer()
                             .on_press(move || jump_click())
-                            .child(paint_tagged_text(&t, size(), Some(size() * 1.65), Some(2)))
+                            .child(paint_tagged_text(&t, size(), Some(size() * 1.65), Some(2), &links, None))
                             .into_element(),
                     );
                 }
@@ -5613,12 +6551,19 @@ fn sticky_prompt_overlay(
                                         .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
                                         .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
                                         .shadow_lg()
-                                        .child(paint_tagged_text(trimmed, size(), Some(size() * 1.65), Some(1))),
+                                        .child(paint_tagged_text(
+                                            trimmed,
+                                            size(),
+                                            Some(size() * 1.65),
+                                            Some(1),
+                                            &links,
+                                            None,
+                                        )),
                                 );
                             }
                         }
                         ComposerPart::Block { tag, content } => {
-                            col = col.child(semantic_text_card(tag, content, size(), Some(1)).shadow_lg());
+                            col = col.child(semantic_text_card(tag, content, size(), Some(1), &links, None).shadow_lg());
                         }
                     }
                 }
@@ -5653,6 +6598,46 @@ fn sticky_prompt_overlay(
     })
 }
 
+/// Floating circular down-arrow button centered horizontally at the bottom of
+/// the chat viewport (just above the chat input) whenever there is remaining
+/// space to scroll down.
+fn scroll_to_bottom_overlay(
+    show: Memo<bool>,
+    on_press_bottom: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    when(move || show.get(), move || {
+        let on_press_bottom = on_press_bottom.clone();
+        view()
+            .absolute()
+            .bottom(px(8.0))
+            .left_0()
+            .right_0()
+            .items_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
+                view()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.08))).opacity(0.92))
+                    .border_1()
+                    .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.16))
+                    .shadow_lg()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff24)))
+                    .on_press(move || on_press_bottom())
+                    .child(
+                        svg(ImageSrc::svg_markup(SCROLL_DOWN_ARROW_SVG))
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .text_color(rgb(FG)),
+                    ),
+            )
+    })
+}
+
 fn tool_glyph(status: ToolStatus) -> &'static str {
     match status {
         ToolStatus::Pending => "○",
@@ -5673,7 +6658,14 @@ fn tool_tone(status: ToolStatus) -> Rgba {
     }
 }
 
-fn semantic_text_card(tag: String, content: String, font_size: f32, max_lines: Option<u32>) -> View {
+fn semantic_text_card(
+    tag: String,
+    content: String,
+    font_size: f32,
+    max_lines: Option<u32>,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+) -> View {
     let mut card = view()
         .max_w(px(520.0))
         .rounded(px(8.0))
@@ -5691,12 +6683,24 @@ fn semantic_text_card(tag: String, content: String, font_size: f32, max_lines: O
                 .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
         );
     if !content.is_empty() {
-        card = card.child(paint_tagged_text(&content, font_size, Some(font_size * 1.55), max_lines));
+        card = card.child(paint_tagged_text(
+            &content,
+            font_size,
+            Some(font_size * 1.55),
+            max_lines,
+            links,
+            on_open_link,
+        ));
     }
     card
 }
 
-fn render_user_prompt_body(body: &str, font_size: f32) -> AnyElement {
+fn render_user_prompt_body(
+    body: &str,
+    font_size: f32,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+) -> AnyElement {
     let parts = parse_semantic_parts(body, false);
     let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
     if !has_blocks {
@@ -5708,7 +6712,7 @@ fn render_user_prompt_body(body: &str, font_size: f32) -> AnyElement {
             .bg_linear_to_br()
             .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
             .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
-            .child(paint_tagged_text(body, font_size, Some(font_size * 1.65), None))
+            .child(paint_tagged_text(body, font_size, Some(font_size * 1.65), None, links, on_open_link))
             .into_element();
     }
     let mut col = view().items_end().gap(px(6.0));
@@ -5726,12 +6730,19 @@ fn render_user_prompt_body(body: &str, font_size: f32) -> AnyElement {
                             .bg_linear_to_br()
                             .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
                             .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
-                            .child(paint_tagged_text(trimmed, font_size, Some(font_size * 1.65), None)),
+                            .child(paint_tagged_text(
+                                trimmed,
+                                font_size,
+                                Some(font_size * 1.65),
+                                None,
+                                links,
+                                on_open_link,
+                            )),
                     );
                 }
             }
             ComposerPart::Block { tag, content } => {
-                col = col.child(semantic_text_card(tag, content, font_size, None));
+                col = col.child(semantic_text_card(tag, content, font_size, None, links, on_open_link));
             }
         }
     }
@@ -5765,13 +6776,15 @@ fn assistant_markdown_view(
 /// directly into leaf text/style signals without tearing down views.
 fn entry_row(
     shell: Shell,
-    cwd: String,
+    live: LiveAgent,
     entry: ThreadEntry,
     user_bounds: Signal<HashMap<u64, (f32, f32)>>,
     sticky_prompt: Memo<Option<(u64, Signal<String>, Signal<Vec<Attachment>>)>>,
-    active_todo: Signal<Option<ToolSignals>>,
-    superseded_todos: Signal<HashSet<u64>>,
 ) -> AnyElement {
+    let cwd = live.cwd.clone();
+    let active_todo = live.active_todo;
+    let superseded_todos = live.superseded_todos;
+    let prompt_nav = live.prompt_nav;
     let size = move || shell.font_size_tracked();
     match entry.kind {
         // Right-aligned user bubble: dark with light diagonal gradient and inline tag pills,
@@ -5783,6 +6796,12 @@ fn entry_row(
                 animate_in.set(None);
             }
             let animate = should_animate_prompt(submitted_at, nsh_core::time::unix_ms(), reduce_motion());
+            let is_sel = move || matches!(prompt_nav.get(), Some(PromptNav::Sent { entry_key: k }) if k == entry_key);
+
+            let open_link: Rc<dyn Fn(String)> = Rc::new({
+                let cwd = cwd.clone();
+                move |url: String| handle_link_press(shell, &cwd, &url)
+            });
 
             let content = view()
                 .items_end()
@@ -5790,19 +6809,80 @@ fn entry_row(
                 .child(when(
                     move || !body.with(String::is_empty),
                     move || {
+                        let open_link = open_link.clone();
                         dynamic(move || {
                             let t = body.get();
                             if t.is_empty() {
                                 return None;
                             }
-                            Some(render_user_prompt_body(&t, size()))
+                            let links = attachments.with(|list| link_tags_from_attachments(list));
+                            Some(render_user_prompt_body(&t, size(), &links, Some(&open_link)))
                         })
                     },
                 ))
                 .child(when(
-                    move || !attachments.with(Vec::is_empty),
+                    move || attachments.with(|list| list.iter().any(Attachment::shows_in_strip)),
                     move || attachment_strip(attachments, None),
                 ));
+
+            let framed = view()
+                .items_end()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .items_end()
+                        .rounded(px(RADIUS + 3.0))
+                        .p(px(2.0))
+                        .border_1()
+                        .border_color(move || {
+                            if is_sel() {
+                                Hsla::from(rgb(theme::current().vars.accent)).opacity(0.80)
+                            } else {
+                                rgba(0x00000000).into()
+                            }
+                        })
+                        .bg(move || {
+                            if is_sel() {
+                                Hsla::from(rgb(theme::current().vars.accent)).opacity(0.10)
+                            } else {
+                                rgba(0x00000000).into()
+                            }
+                        })
+                        .child(content),
+                )
+                .child(when(is_sel, move || {
+                    let live_edit = live.clone();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text("↑↓ select · Esc")
+                                .text_size(px(10.0))
+                                .text_color(faint()),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .h(px(20.0))
+                                .px_2()
+                                .rounded_full()
+                                .bg(move || Hsla::from(rgb(theme::current().vars.accent)))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    live_edit.prompt_nav.set(None);
+                                    pull_sent_prompt_to_draft(&live_edit, entry_key);
+                                })
+                                .child(
+                                    text("↵ Edit")
+                                        .number_of_lines(1)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || rgb(theme::current().xterm.background)),
+                                ),
+                        )
+                }));
 
             let bubble = if animate {
                 let progress = animated_value(0.0);
@@ -5810,12 +6890,12 @@ fn entry_row(
                 let offset_y = progress.interpolate(&[0.0, 1.0], &[PROMPT_ENTER_OFFSET_Y, 0.0]);
                 let _ = progress.timing(1.0, PROMPT_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
                 cleanup(move || progress.stop());
-                content
+                framed
                     .bind_opacity(&progress)
                     .bind_scale(&scale)
                     .bind_translate_y(&offset_y)
             } else {
-                content
+                framed
             };
 
             view()
@@ -10979,371 +12059,424 @@ fn error_bar(error: Signal<Option<String>>, outage: OutageSignals) -> impl IntoE
     })
 }
 
-/// Compact 1-line card above the composer showing the next queued prompt while a
-/// turn (or startup) is running, matching the composer's width, radius, and background.
+/// Compact stack of 1-line cards above the composer showing queued prompts while
+/// a turn (or startup) is running, matching the composer's width, radius, and
+/// background. Each row is selectable with Up/Down (Enter pulls it into the
+/// composer to edit; Left/Right cycles Edit / Steer / Force / Send / Cancel).
 fn queued_prompt_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let queued = live.queued_prompts;
-    let queue_nav = live.queue_nav;
+    let prompt_nav = live.prompt_nav;
     let status = live.status;
     let supports_steering = live.supports_steering;
 
     when(
         move || !queued.with(Vec::is_empty),
         move || {
-            let live_edit = live.clone();
-            let live_send = live.clone();
-            let live_steer = live.clone();
-            let live_force = live.clone();
-            let live_remove = live.clone();
-            let selected = move || selected_queue_action(queue_nav.get(), status.get(), supports_steering.get());
+            let live_row = live.clone();
+            view().w_full().gap(px(6.0)).child(each(
+                move || queued.get(),
+                |item| item.id,
+                move |item_sig, idx_sig| {
+                    let initial = item_sig.get_untracked();
+                    let item_id = initial.id;
+                    let animate = should_animate_prompt(
+                        Some(initial.queued_at_ms),
+                        nsh_core::time::unix_ms(),
+                        reduce_motion(),
+                    );
+                    let live_edit = live_row.clone();
+                    let live_edit_btn = live_row.clone();
+                    let live_send = live_row.clone();
+                    let live_steer = live_row.clone();
+                    let live_force = live_row.clone();
+                    let live_remove = live_row.clone();
+                    let selected = move || {
+                        selected_queue_action(prompt_nav.get(), item_id, status.get(), supports_steering.get())
+                    };
+                    let row_selected = move || selected().is_some();
 
-            let first_at = queued.with_untracked(|q| q.first().map(|item| item.queued_at_ms));
-            let animate = should_animate_prompt(first_at, nsh_core::time::unix_ms(), reduce_motion());
-
-            // Subtle accent pulse whenever additional prompts are queued into an already-visible card.
-            let pulse_glow = animated_value(0.0);
-            let prev_len = Rc::new(Cell::new(queued.with_untracked(Vec::len)));
-            {
-                let prev_len = prev_len.clone();
-                effect(move || {
-                    let len = queued.with(Vec::len);
-                    let prev = prev_len.replace(len);
-                    if len > prev && !reduce_motion() {
-                        pulse_glow.set(1.0);
-                        let _ = pulse_glow.timing(0.0, SUBMIT_GLOW_MS, Easing::EaseOut);
-                    }
-                });
-            }
-            cleanup(move || pulse_glow.stop());
-
-            let card = view()
-                .relative()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .rounded(px(RADIUS))
-                .px_3()
-                .py(px(8.0))
-                .bg(rgba(0x00000059))
-                .border_1()
-                .border_color(move || {
-                    if queue_nav.get().is_some() {
-                        Hsla::from(rgb(theme::current().vars.accent)).opacity(0.65)
-                    } else {
-                        rgba(0x00000000).into()
-                    }
-                })
-                .overflow_hidden()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(RADIUS))
-                        .border_1()
-                        .border_color(move || Hsla::from(rgb(theme::current().vars.accent)).opacity(0.4))
-                        .bg(move || Hsla::from(rgb(theme::current().vars.accent)).opacity(0.12))
-                        .bind_opacity(&pulse_glow)
-                        .pointer_events(PointerEvents::None),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
+                    let card = view()
+                        .relative()
+                        .w_full()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .cursor_pointer()
-                        .on_press(move || {
-                            queue_nav.set(None);
-                            if let Some(front_id) = queued.with_untracked(|q| q.first().map(|item| item.id)) {
-                                pull_queued_prompt_to_draft(&live_edit, front_id);
+                        .rounded(px(RADIUS))
+                        .px_3()
+                        .py(px(8.0))
+                        .bg(rgba(0x00000059))
+                        .border_1()
+                        .border_color(move || {
+                            if row_selected() {
+                                Hsla::from(rgb(theme::current().vars.accent)).opacity(0.75)
+                            } else {
+                                rgba(0x00000000).into()
                             }
                         })
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(RADIUS))
+                                .bg(move || {
+                                    if selected() == Some(QueueAction::Edit) {
+                                        Hsla::from(rgb(theme::current().vars.accent)).opacity(0.11)
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    }
+                                })
+                                .pointer_events(PointerEvents::None),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let was_selected = matches!(
+                                        prompt_nav.get_untracked(),
+                                        Some(PromptNav::Queued { queued_id, .. }) if queued_id == item_id
+                                    );
+                                    prompt_nav.set(None);
+                                    pull_queued_prompt_to_draft(&live_edit, item_id, was_selected);
+                                })
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .bg(rgba(0xffffff24))
+                                        .child(
+                                            text("↳")
+                                                .flex_shrink_0()
+                                                .text_size(px(10.0))
+                                                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                let count = queued.with(Vec::len);
+                                                if count <= 1 {
+                                                    SharedString::from("Queued")
+                                                } else {
+                                                    let pos = idx_sig.get() + 1;
+                                                    SharedString::from(format!("Queued · {pos}/{count}"))
+                                                }
+                                            })
+                                            .number_of_lines(1)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .tabular_nums()
+                                            .text_color(muted()),
+                                        ),
+                                )
+                                .child(
+                                    text(move || {
+                                        let item = item_sig.get();
+                                        SharedString::from(queued_prompt_preview(&item.text, &item.attachments))
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .number_of_lines(1)
+                                    .font_family(terminals::font_family())
+                                    .text_size(move || px(shell.font_size_tracked()))
+                                    .text_color(rgb(FG)),
+                                ),
+                        )
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
                                 .flex_shrink_0()
-                                .rounded_full()
-                                .px_2()
-                                .py(px(2.0))
-                                .bg(rgba(0xffffff24))
-                                .child(
-                                    text("↳")
-                                        .flex_shrink_0()
-                                        .text_size(px(10.0))
-                                        .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
-                                )
-                                .child(
-                                    text(move || {
-                                        let count = queued.with(Vec::len);
-                                        if count <= 1 {
-                                            SharedString::from("Queued")
-                                        } else {
-                                            SharedString::from(format!("Queued · {count}"))
-                                        }
-                                    })
-                                    .number_of_lines(1)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .tabular_nums()
-                                    .text_color(muted()),
-                                ),
-                        )
-                        .child(
-                            text(move || {
-                                queued.with(|q| {
-                                    q.first()
-                                        .map(|item| SharedString::from(queued_prompt_preview(&item.text, &item.attachments)))
-                                        .unwrap_or_default()
-                                })
-                            })
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .number_of_lines(1)
-                            .font_family(terminals::font_family())
-                            .text_size(move || px(shell.font_size_tracked()))
-                            .text_color(rgb(FG)),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .child(when(
-                            move || status.get() == AgentStatus::Idle,
-                            move || {
-                                let live_send = live_send.clone();
-                                let is_sel = move || selected() == Some(QueueAction::Send);
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_1()
-                                    .h(px(22.0))
-                                    .px(move || if queue_nav.get().is_some() { px(8.0) } else { px(0.0) })
-                                    .min_w(px(22.0))
-                                    .rounded_full()
-                                    .bg(move || {
-                                        if is_sel() {
-                                            Hsla::from(rgb(theme::current().vars.accent))
-                                        } else {
-                                            Hsla::from(rgb(FG))
-                                        }
-                                    })
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        queue_nav.set(None);
-                                        dispatch_next_queued(shell, id, &live_send);
-                                    })
-                                    .child(
-                                        text(move || {
-                                            if queue_nav.get().is_some() {
-                                                SharedString::from("↑ Send")
+                                .child(when(row_selected, move || {
+                                    let live_edit_btn = live_edit_btn.clone();
+                                    let is_sel = move || selected() == Some(QueueAction::Edit);
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .h(px(22.0))
+                                        .px_2()
+                                        .rounded_full()
+                                        .bg(move || {
+                                            if is_sel() {
+                                                Hsla::from(rgb(theme::current().vars.accent))
                                             } else {
-                                                SharedString::from("↑")
+                                                rgba(0xffffff14).into()
                                             }
                                         })
-                                        .number_of_lines(1)
-                                        .text_size(move || if queue_nav.get().is_some() { px(10.0) } else { px(12.0) })
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(move || rgb(theme::current().xterm.background)),
-                                    )
-                            },
-                        ))
-                        .child(when(
-                            move || status.get() == AgentStatus::Running && supports_steering.get(),
-                            move || {
-                                let live_steer = live_steer.clone();
-                                let is_sel = move || selected() == Some(QueueAction::Steer);
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .h(px(22.0))
-                                    .px_2()
-                                    .rounded_full()
-                                    .bg(move || {
-                                        if is_sel() {
-                                            Hsla::from(rgb(theme::current().vars.accent))
-                                        } else {
-                                            Hsla::from(rgb(theme::current().vars.accent)).opacity(0.20)
-                                        }
-                                    })
-                                    .hover(move |s| {
-                                        if is_sel() {
-                                            s.bg(Hsla::from(rgb(theme::current().vars.accent)))
-                                        } else {
-                                            s.bg(Hsla::from(rgb(theme::current().vars.accent)).opacity(0.34))
-                                        }
-                                    })
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        queue_nav.set(None);
-                                        if let Some(front_id) = queued.with_untracked(|q| q.first().map(|item| item.id)) {
-                                            force_dispatch_queued(shell, id, &live_steer, front_id, QueueForceMode::Steer);
-                                        }
-                                    })
-                                    .child(
-                                        text("↑")
-                                            .flex_shrink_0()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(move || {
+                                        .hover(move |s| {
+                                            if is_sel() {
+                                                s.bg(Hsla::from(rgb(theme::current().vars.accent)))
+                                            } else {
+                                                s.bg(rgba(0xffffff24))
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .on_press(move || {
+                                            prompt_nav.set(None);
+                                            pull_queued_prompt_to_draft(&live_edit_btn, item_id, true);
+                                        })
+                                        .child(
+                                            text("↵ Edit")
+                                                .number_of_lines(1)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if is_sel() {
+                                                        Hsla::from(rgb(theme::current().xterm.background))
+                                                    } else {
+                                                        Hsla::from(rgb(FG))
+                                                    }
+                                                }),
+                                        )
+                                }))
+                                .child(when(
+                                    move || status.get() == AgentStatus::Idle,
+                                    move || {
+                                        let live_send = live_send.clone();
+                                        let is_sel = move || selected() == Some(QueueAction::Send);
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_1()
+                                            .h(px(22.0))
+                                            .px(move || if row_selected() { px(8.0) } else { px(0.0) })
+                                            .min_w(px(22.0))
+                                            .rounded_full()
+                                            .bg(move || {
                                                 if is_sel() {
-                                                    Hsla::from(rgb(theme::current().xterm.background))
-                                                } else {
                                                     Hsla::from(rgb(theme::current().vars.accent))
+                                                } else {
+                                                    Hsla::from(rgb(FG))
                                                 }
-                                            }),
-                                    )
-                                    .child(
-                                        text("Steer")
+                                            })
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                prompt_nav.set(None);
+                                                dispatch_queued_prompt(shell, id, &live_send, Some(item_id));
+                                            })
+                                            .child(
+                                                text(move || {
+                                                    if row_selected() {
+                                                        SharedString::from("↑ Send")
+                                                    } else {
+                                                        SharedString::from("↑")
+                                                    }
+                                                })
+                                                .number_of_lines(1)
+                                                .text_size(move || if row_selected() { px(10.0) } else { px(12.0) })
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(move || rgb(theme::current().xterm.background)),
+                                            )
+                                    },
+                                ))
+                                .child(when(
+                                    move || status.get() == AgentStatus::Running && supports_steering.get(),
+                                    move || {
+                                        let live_steer = live_steer.clone();
+                                        let is_sel = move || selected() == Some(QueueAction::Steer);
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .rounded_full()
+                                            .bg(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(theme::current().vars.accent))
+                                                } else {
+                                                    Hsla::from(rgb(theme::current().vars.accent)).opacity(0.20)
+                                                }
+                                            })
+                                            .hover(move |s| {
+                                                if is_sel() {
+                                                    s.bg(Hsla::from(rgb(theme::current().vars.accent)))
+                                                } else {
+                                                    s.bg(Hsla::from(rgb(theme::current().vars.accent)).opacity(0.34))
+                                                }
+                                            })
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                prompt_nav.set(None);
+                                                force_dispatch_queued(
+                                                    shell,
+                                                    id,
+                                                    &live_steer,
+                                                    item_id,
+                                                    QueueForceMode::Steer,
+                                                );
+                                            })
+                                            .child(
+                                                text("↑")
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            Hsla::from(rgb(theme::current().xterm.background))
+                                                        } else {
+                                                            Hsla::from(rgb(theme::current().vars.accent))
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                text("Steer")
+                                                    .number_of_lines(1)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            Hsla::from(rgb(theme::current().xterm.background))
+                                                        } else {
+                                                            Hsla::from(rgb(FG))
+                                                        }
+                                                    }),
+                                            )
+                                    },
+                                ))
+                                .child(when(
+                                    move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission),
+                                    move || {
+                                        let live_force = live_force.clone();
+                                        let is_sel = move || selected() == Some(QueueAction::Force);
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .rounded_full()
+                                            .bg(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(FG))
+                                                } else {
+                                                    rgba(0xffffff1f).into()
+                                                }
+                                            })
+                                            .hover(move |s| {
+                                                if is_sel() {
+                                                    s.bg(rgb(FG))
+                                                } else {
+                                                    s.bg(rgba(0xffffff33))
+                                                }
+                                            })
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                prompt_nav.set(None);
+                                                force_dispatch_queued(
+                                                    shell,
+                                                    id,
+                                                    &live_force,
+                                                    item_id,
+                                                    QueueForceMode::Interrupt,
+                                                );
+                                            })
+                                            .child(
+                                                text("↑")
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            Hsla::from(rgb(theme::current().xterm.background))
+                                                        } else {
+                                                            Hsla::from(rgb(FG))
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                text("Force")
+                                                    .number_of_lines(1)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            Hsla::from(rgb(theme::current().xterm.background))
+                                                        } else {
+                                                            Hsla::from(rgb(FG))
+                                                        }
+                                                    }),
+                                            )
+                                    },
+                                ))
+                                .child({
+                                    let is_sel = move || selected() == Some(QueueAction::Cancel);
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1()
+                                        .h(px(22.0))
+                                        .min_w(px(22.0))
+                                        .px(move || if row_selected() { px(8.0) } else { px(0.0) })
+                                        .rounded_full()
+                                        .bg(move || {
+                                            if is_sel() {
+                                                error_tone()
+                                            } else if row_selected() {
+                                                rgba(0xffffff14).into()
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            if is_sel() {
+                                                s.bg(error_tone())
+                                            } else {
+                                                s.bg(rgba(0xffffff1f))
+                                            }
+                                        })
+                                        .on_press(move || {
+                                            remove_queued_prompt(&live_remove, item_id);
+                                        })
+                                        .child(
+                                            text(move || {
+                                                if row_selected() {
+                                                    SharedString::from("× Cancel")
+                                                } else {
+                                                    SharedString::from("×")
+                                                }
+                                            })
                                             .number_of_lines(1)
-                                            .text_size(px(10.0))
+                                            .text_size(move || if row_selected() { px(10.0) } else { px(13.0) })
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(move || {
                                                 if is_sel() {
-                                                    Hsla::from(rgb(theme::current().xterm.background))
-                                                } else {
                                                     Hsla::from(rgb(FG))
+                                                } else {
+                                                    muted().into()
                                                 }
                                             }),
-                                    )
-                            },
-                        ))
-                        .child(when(
-                            move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission),
-                            move || {
-                                let live_force = live_force.clone();
-                                let is_sel = move || selected() == Some(QueueAction::Force);
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .h(px(22.0))
-                                    .px_2()
-                                    .rounded_full()
-                                    .bg(move || {
-                                        if is_sel() {
-                                            Hsla::from(rgb(FG))
-                                        } else {
-                                            rgba(0xffffff1f).into()
-                                        }
-                                    })
-                                    .hover(move |s| {
-                                        if is_sel() {
-                                            s.bg(rgb(FG))
-                                        } else {
-                                            s.bg(rgba(0xffffff33))
-                                        }
-                                    })
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        queue_nav.set(None);
-                                        if let Some(front_id) = queued.with_untracked(|q| q.first().map(|item| item.id)) {
-                                            force_dispatch_queued(shell, id, &live_force, front_id, QueueForceMode::Interrupt);
-                                        }
-                                    })
-                                    .child(
-                                        text("↑")
-                                            .flex_shrink_0()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(move || {
-                                                if is_sel() {
-                                                    Hsla::from(rgb(theme::current().xterm.background))
-                                                } else {
-                                                    Hsla::from(rgb(FG))
-                                                }
-                                            }),
-                                    )
-                                    .child(
-                                        text("Force")
-                                            .number_of_lines(1)
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || {
-                                                if is_sel() {
-                                                    Hsla::from(rgb(theme::current().xterm.background))
-                                                } else {
-                                                    Hsla::from(rgb(FG))
-                                                }
-                                            }),
-                                    )
-                            },
-                        ))
-                        .child({
-                            let is_sel = move || selected() == Some(QueueAction::Cancel);
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .gap_1()
-                                .h(px(22.0))
-                                .min_w(px(22.0))
-                                .px(move || if queue_nav.get().is_some() { px(8.0) } else { px(0.0) })
-                                .rounded_full()
-                                .bg(move || {
-                                    if is_sel() {
-                                        error_tone()
-                                    } else if queue_nav.get().is_some() {
-                                        rgba(0xffffff14).into()
-                                    } else {
-                                        rgba(0x00000000).into()
-                                    }
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    if is_sel() {
-                                        s.bg(error_tone())
-                                    } else {
-                                        s.bg(rgba(0xffffff1f))
-                                    }
-                                })
-                                .on_press(move || {
-                                    if let Some(front_id) = queued.with_untracked(|q| q.first().map(|item| item.id)) {
-                                        remove_queued_prompt(&live_remove, front_id);
-                                    }
-                                })
-                                .child(
-                                    text(move || {
-                                        if queue_nav.get().is_some() {
-                                            SharedString::from("× Cancel")
-                                        } else {
-                                            SharedString::from("×")
-                                        }
-                                    })
-                                    .number_of_lines(1)
-                                    .text_size(move || if queue_nav.get().is_some() { px(10.0) } else { px(13.0) })
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || {
-                                        if is_sel() {
-                                            Hsla::from(rgb(FG))
-                                        } else {
-                                            muted().into()
-                                        }
-                                    }),
-                                )
-                        }),
-                );
+                                        )
+                                }),
+                        );
 
-            if animate {
-                let progress = animated_value(0.0);
-                let offset_y = progress.interpolate(&[0.0, 1.0], &[QUEUE_ENTER_OFFSET_Y, 0.0]);
-                let scale = progress.interpolate(&[0.0, 1.0], &[0.98, 1.0]);
-                let _ = progress.timing(1.0, QUEUE_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
-                cleanup(move || progress.stop());
-                card.bind_opacity(&progress)
-                    .bind_translate_y(&offset_y)
-                    .bind_scale(&scale)
-            } else {
-                card
-            }
+                    if animate {
+                        let progress = animated_value(0.0);
+                        let offset_y = progress.interpolate(&[0.0, 1.0], &[QUEUE_ENTER_OFFSET_Y, 0.0]);
+                        let scale = progress.interpolate(&[0.0, 1.0], &[0.98, 1.0]);
+                        let _ = progress.timing(1.0, QUEUE_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+                        cleanup(move || progress.stop());
+                        card.bind_opacity(&progress)
+                            .bind_translate_y(&offset_y)
+                            .bind_scale(&scale)
+                    } else {
+                        card
+                    }
+                },
+            ))
         },
     )
 }
@@ -11646,10 +12779,10 @@ fn caret_at_segment_edges(
 
 /// Handles pressing Up from the top line of composer segment `focused_seg_id`:
 /// - Moves to the end of the previous segment when `idx > 0`.
-/// - Moves keyboard focus into the queued prompt bar when at segment 0 and queued
-///   prompts are present.
+/// - Highlights the bottom-most queued prompt when queued prompts are present.
 /// - Otherwise, if segment 0 is a semantic block, inserts a leading empty text
 ///   segment above it and focuses it so the user can leave the block upward.
+/// - Otherwise highlights the most recent sent user prompt in the transcript.
 fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> bool {
     let seg_info = live.composer_segments.with_untracked(|segs| {
         let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
@@ -11665,11 +12798,8 @@ fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> bool {
         return true;
     }
     debug_assert_eq!(idx, 0);
-    if !live.queued_prompts.with_untracked(Vec::is_empty)
-        && !queue_actions_for(live.status.get_untracked(), live.supports_steering.get_untracked()).is_empty()
-    {
-        live.queue_nav.set(Some(0));
-        return true;
+    if !live.queued_prompts.with_untracked(Vec::is_empty) {
+        return move_prompt_nav_vertical(live, -1);
     }
     if is_block {
         let leading = ComposerSegment::new_text(live.owner, String::new());
@@ -11680,7 +12810,7 @@ fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> bool {
         });
         return true;
     }
-    false
+    move_prompt_nav_vertical(live, -1)
 }
 
 /// Handles pressing Down from the bottom line of composer segment `focused_seg_id`:
@@ -11713,11 +12843,77 @@ fn navigate_composer_down(live: &LiveAgent, focused_seg_id: u64) -> bool {
     false
 }
 
+/// Coordinates focusing the ACP composer's active/last-used/trailing input
+/// when the ACP pane is clicked, its column becomes active, or the Rivet OS
+/// window regains focus — without disturbing caret position or selection when
+/// an input inside the composer already has focus.
+#[derive(Clone)]
+struct ComposerFocus {
+    shell: Shell,
+    group: u64,
+    column_active: Memo<bool>,
+    focused_seg: Signal<Option<u64>>,
+    last_focused_seg: Rc<Cell<Option<u64>>>,
+    segment_refs: Rc<RefCell<HashMap<u64, ElementRef>>>,
+    segments: Signal<Vec<ComposerSegment>>,
+}
+
+impl ComposerFocus {
+    fn new(
+        shell: Shell,
+        group: u64,
+        column_active: Memo<bool>,
+        segments: Signal<Vec<ComposerSegment>>,
+    ) -> Self {
+        Self {
+            shell,
+            group,
+            column_active,
+            focused_seg: signal(None),
+            last_focused_seg: Rc::new(Cell::new(None)),
+            segment_refs: Rc::new(RefCell::new(HashMap::new())),
+            segments,
+        }
+    }
+
+    fn register(&self, seg_id: u64, input_ref: ElementRef) {
+        self.segment_refs.borrow_mut().insert(seg_id, input_ref);
+        let refs = self.segment_refs.clone();
+        cleanup(move || {
+            refs.borrow_mut().remove(&seg_id);
+        });
+    }
+
+    fn on_segment_focus(&self, seg_id: u64) {
+        self.last_focused_seg.set(Some(seg_id));
+        if !self.column_active.get_untracked() {
+            self.shell.focus_column(self.group);
+        }
+    }
+
+    fn focus(&self) {
+        let input_ref = {
+            let refs = self.segment_refs.borrow();
+            let target = self
+                .focused_seg
+                .get_untracked()
+                .or_else(|| self.last_focused_seg.get())
+                .filter(|seg_id| refs.contains_key(seg_id))
+                .or_else(|| self.segments.with_untracked(|segs| segs.last().map(|s| s.id)));
+            target.and_then(|seg_id| refs.get(&seg_id).copied())
+        };
+        if let Some(input_ref) = input_ref {
+            input_ref.focus();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ComposerCtx {
     shell: Shell,
     id: u64,
     live: LiveAgent,
+    composer_focus: ComposerFocus,
     focused_seg: Signal<Option<u64>>,
     focused_selection: Signal<(usize, usize)>,
     focused_visual: Signal<Option<(f32, f32, f32, f32)>>,
@@ -11735,16 +12931,17 @@ struct ComposerCtx {
 }
 
 /// Editable ordinary text segment inside the composer, preserving inline
-/// `[Image #N]` / `[Note: ...]` pill rendering, Bolt block caret, and `$<tag> `
-/// semantic block trigger detection.
+/// `[Image #N]` / `[Note: ...]` / `[↗ ...]` pill rendering, Bolt block caret,
+/// and `$<tag> ` semantic block trigger detection.
 fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>) -> AnyElement {
     let segments = ctx.live.composer_segments;
+    let attachments = ctx.live.attachments;
     let pending_focus = ctx.live.pending_focus;
-    let queue_nav = ctx.live.queue_nav;
+    let prompt_nav = ctx.live.prompt_nav;
     let status = ctx.live.status;
     let question = ctx.live.question;
     let focused = signal(false);
-    let caret_focused = computed(move || focused.get() && queue_nav.get().is_none());
+    let caret_focused = computed(move || focused.get() && prompt_nav.get().is_none());
     let collapsed = signal(true);
     let selection = signal((0_usize, 0_usize));
     let caret = computed(move || selection.get().0);
@@ -11752,6 +12949,8 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
     let content_h = signal(0.0_f32);
     let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
     let input_ref = element_ref();
+    ctx.composer_focus.register(seg_id, input_ref);
+    let composer_focus_on_focus = ctx.composer_focus.clone();
     let has_blocks = move || segments.with(|s| s.len() > 1);
     let is_last = move || segments.with(|s| s.last().is_some_and(|last| last.id == seg_id));
     let height = signal(if segments.with_untracked(|s| s.len() > 1) { 36.0_f32 } else { 44.0_f32 });
@@ -11830,7 +13029,8 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                     if v.is_empty() {
                         return view().into_element();
                     }
-                    untracked(|| paint_tagged_text(&v, sz, None, None))
+                    let links = attachments.with(|list| link_tags_from_attachments(list));
+                    untracked(|| paint_tagged_text(&v, sz, None, None, &links, None))
                 })),
         )
         .child(block_caret(shell, text_sig, caret, caret_at, caret_focused, collapsed))
@@ -11841,11 +13041,12 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                 .submit_behavior(SubmitBehavior::Submit)
                 .value(move || text_sig.get())
                 .on_change(move |t: &str| {
-                    if queue_nav.get_untracked().is_some() {
-                        queue_nav.set(None);
+                    if prompt_nav.get_untracked().is_some() {
+                        prompt_nav.set(None);
                     }
                     let prev = text_sig.get_untracked();
-                    let caret_before = byte_of(&prev, selection.get_untracked().0);
+                    let sel_before = selection.get_untracked();
+                    let caret_before = byte_of(&prev, sel_before.0);
                     dismissed.set(None);
                     mode_menu_open.set(false);
                     model_menu_open.set(false);
@@ -11855,12 +13056,11 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                         prune_removed_tags(&live_change);
                         return;
                     }
-                    text_sig.set(t.to_owned());
-                    prune_removed_tags(&live_change);
+                    apply_link_aware_text_change(&live_change, text_sig, selection, force_sel, &prev, t, sel_before);
                 })
                 .on_submit(move |_: &str| {
-                    if queue_nav.get_untracked().is_some() {
-                        activate_queue_action(shell, id, &live_submit);
+                    if prompt_nav.get_untracked().is_some() {
+                        activate_prompt_nav(shell, id, &live_submit);
                         return;
                     }
                     if let Some(m) = open.get_untracked() {
@@ -11880,8 +13080,8 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                 })
                 .on_focus(move || {
                     focused.set(true);
-                    if queue_nav.get_untracked().is_some() {
-                        queue_nav.set(None);
+                    if prompt_nav.get_untracked().is_some() {
+                        prompt_nav.set(None);
                     }
                     focused_seg.set(Some(seg_id));
                     focused_selection.set(selection.get_untracked());
@@ -11892,6 +13092,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                         selection,
                         force_sel,
                     });
+                    composer_focus_on_focus.on_segment_focus(seg_id);
                 })
                 .on_blur(move || {
                     focused.set(false);
@@ -11907,8 +13108,8 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                 .on_selection_change(move |s: &Selection| {
                     let range = (s.start as usize, s.end as usize);
                     selection.set(range);
-                    if queue_nav.get_untracked().is_some() {
-                        queue_nav.set(None);
+                    if prompt_nav.get_untracked().is_some() {
+                        prompt_nav.set(None);
                     }
                     if focused_seg.get_untracked() == Some(seg_id) {
                         focused_selection.set(range);
@@ -11982,11 +13183,14 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
 /// Editable semantic block card inside the composer (`$<tag> ` → card titled `<tag>`).
 /// Serialized client-side as `<tag>content</tag>` on prompt submission.
 fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, content: Signal<String>) -> AnyElement {
+    let attachments = ctx.live.attachments;
     let pending_focus = ctx.live.pending_focus;
-    let queue_nav = ctx.live.queue_nav;
+    let prompt_nav = ctx.live.prompt_nav;
     let selection = signal((0_usize, 0_usize));
     let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
     let input_ref = element_ref();
+    ctx.composer_focus.register(seg_id, input_ref);
+    let composer_focus_on_focus = ctx.composer_focus.clone();
     let content_h = signal(0.0_f32);
     let height = signal(34.0_f32);
 
@@ -12003,7 +13207,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
         force_sel.set((pos, pos));
         true
     } else {
-        false
+        pending_focus.with_untracked(Option::is_none) && ctx.initial_focus_id == Some(seg_id)
     };
 
     {
@@ -12093,92 +13297,133 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
                 ),
         )
         .child(
-            input()
-                .element_ref(&input_ref)
-                .multiline(true)
-                .submit_behavior(SubmitBehavior::Submit)
-                .value(move || content.get())
-                .on_change(move |t: &str| {
-                    if queue_nav.get_untracked().is_some() {
-                        queue_nav.set(None);
-                    }
-                    content.set(t.to_owned());
-                    mode_menu_open.set(false);
-                    model_menu_open.set(false);
-                    prune_removed_tags(&live_change);
-                })
-                .on_submit(move |_: &str| {
-                    if queue_nav.get_untracked().is_some() {
-                        activate_queue_action(shell, id, &live_submit);
-                        return;
-                    }
-                    send_submit();
-                })
-                .on_focus(move || {
-                    if queue_nav.get_untracked().is_some() {
-                        queue_nav.set(None);
-                    }
-                    focused_seg.set(Some(seg_id));
-                    focused_selection.set(selection.get_untracked());
-                    focused_visual.set(None);
-                    *active_on_focus.borrow_mut() = Some(ActiveInput {
-                        seg_id,
-                        text: content,
-                        selection,
-                        force_sel,
-                    });
-                })
-                .on_blur(move || {
-                    if focused_seg.get_untracked() == Some(seg_id) {
-                        focused_seg.set(None);
-                        focused_visual.set(None);
-                    }
-                    if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
-                        *active_on_blur.borrow_mut() = None;
-                    }
-                })
-                .on_selection_change(move |s: &Selection| {
-                    let range = (s.start as usize, s.end as usize);
-                    selection.set(range);
-                    if queue_nav.get_untracked().is_some() {
-                        queue_nav.set(None);
-                    }
-                    if focused_seg.get_untracked() == Some(seg_id) {
-                        focused_selection.set(range);
-                    }
-                })
-                .selected_range(move || force_sel.get())
-                .on_caret_move(move |c: &CaretEvent| {
-                    if focused_seg.get_untracked() == Some(seg_id) {
-                        focused_visual.set(Some((c.bounds.origin.y.0, c.bounds.size.height.0, content_h.get_untracked(), 2.0)));
-                    }
-                })
-                .on_key_press(move |key: &str| match key {
-                    "Escape" => handle_escape(),
-                    "Backspace" if content.with_untracked(String::is_empty) => {
-                        remove_semantic_block(&live_remove_key, seg_id);
-                    }
-                    _ => {}
-                })
-                .on_content_size_change(move |s: &Size<Points>| {
-                    content_h.set(s.height.0);
-                    height.set((s.height.0 + 12.0).clamp(34.0, 140.0));
-                })
-                .auto_focus(auto_focus)
-                .auto_correct(false)
-                .auto_capitalize(AutoCapitalize::None)
-                .placeholder(placeholder)
-                .placeholder_color(rgba(0xffffff55))
-                .text_color(rgb(FG))
-                .caret_color(rgb(FG))
-                .selection_color(rgba(0xffffff40))
-                .font_family(terminals::font_family())
-                .text_size(move || px(shell.font_size_tracked()))
-                .px(px(10.0))
-                .pt(px(2.0))
-                .pb(px(7.0))
+            view()
+                .relative()
                 .w_full()
-                .h(move || px(height.get())),
+                .overflow_hidden()
+                .child(
+                    view()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .px(px(10.0))
+                        .pt(px(2.0))
+                        .pb(px(7.0))
+                        .pointer_events(PointerEvents::None)
+                        .child(dynamic(move || {
+                            let v = content.get();
+                            let sz = shell.font_size_tracked();
+                            if v.is_empty() {
+                                return view().into_element();
+                            }
+                            let links = attachments.with(|list| link_tags_from_attachments(list));
+                            untracked(|| paint_tagged_text(&v, sz, None, None, &links, None))
+                        })),
+                )
+                .child(
+                    input()
+                        .element_ref(&input_ref)
+                        .multiline(true)
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .value(move || content.get())
+                        .on_change(move |t: &str| {
+                            if prompt_nav.get_untracked().is_some() {
+                                prompt_nav.set(None);
+                            }
+                            let prev = content.get_untracked();
+                            let sel_before = selection.get_untracked();
+                            mode_menu_open.set(false);
+                            model_menu_open.set(false);
+                            apply_link_aware_text_change(
+                                &live_change,
+                                content,
+                                selection,
+                                force_sel,
+                                &prev,
+                                t,
+                                sel_before,
+                            );
+                        })
+                        .on_submit(move |_: &str| {
+                            if prompt_nav.get_untracked().is_some() {
+                                activate_prompt_nav(shell, id, &live_submit);
+                                return;
+                            }
+                            send_submit();
+                        })
+                        .on_focus(move || {
+                            if prompt_nav.get_untracked().is_some() {
+                                prompt_nav.set(None);
+                            }
+                            focused_seg.set(Some(seg_id));
+                            focused_selection.set(selection.get_untracked());
+                            focused_visual.set(None);
+                            *active_on_focus.borrow_mut() = Some(ActiveInput {
+                                seg_id,
+                                text: content,
+                                selection,
+                                force_sel,
+                            });
+                            composer_focus_on_focus.on_segment_focus(seg_id);
+                        })
+                        .on_blur(move || {
+                            if focused_seg.get_untracked() == Some(seg_id) {
+                                focused_seg.set(None);
+                                focused_visual.set(None);
+                            }
+                            if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
+                                *active_on_blur.borrow_mut() = None;
+                            }
+                        })
+                        .on_selection_change(move |s: &Selection| {
+                            let range = (s.start as usize, s.end as usize);
+                            selection.set(range);
+                            if prompt_nav.get_untracked().is_some() {
+                                prompt_nav.set(None);
+                            }
+                            if focused_seg.get_untracked() == Some(seg_id) {
+                                focused_selection.set(range);
+                            }
+                        })
+                        .selected_range(move || force_sel.get())
+                        .on_caret_move(move |c: &CaretEvent| {
+                            if focused_seg.get_untracked() == Some(seg_id) {
+                                focused_visual.set(Some((
+                                    c.bounds.origin.y.0,
+                                    c.bounds.size.height.0,
+                                    content_h.get_untracked(),
+                                    2.0,
+                                )));
+                            }
+                        })
+                        .on_key_press(move |key: &str| match key {
+                            "Escape" => handle_escape(),
+                            "Backspace" if content.with_untracked(String::is_empty) => {
+                                remove_semantic_block(&live_remove_key, seg_id);
+                            }
+                            _ => {}
+                        })
+                        .on_content_size_change(move |s: &Size<Points>| {
+                            content_h.set(s.height.0);
+                            height.set((s.height.0 + 12.0).clamp(34.0, 140.0));
+                        })
+                        .auto_focus(auto_focus)
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder(placeholder)
+                        .placeholder_color(rgba(0xffffff55))
+                        .text_color(rgba(0xffffff00))
+                        .caret_color(move || if prompt_nav.get().is_some() { rgba(0xffffff00) } else { rgb(FG) })
+                        .selection_color(rgba(0xffffff40))
+                        .font_family(terminals::font_family())
+                        .text_size(move || px(shell.font_size_tracked()))
+                        .px(px(10.0))
+                        .pt(px(2.0))
+                        .pb(px(7.0))
+                        .w_full()
+                        .h(move || px(height.get())),
+                ),
         )
         .into_element()
 }
@@ -12814,9 +14059,15 @@ fn rivet_commands(in_walk: bool) -> Vec<SlashCommand> {
     out
 }
 
-fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
+fn composer(
+    shell: Shell,
+    id: u64,
+    live: LiveAgent,
+    composer_focus: ComposerFocus,
+    should_auto_focus: bool,
+) -> impl IntoElement {
     let composer_h = signal(88.0_f32);
-    let focused_seg = signal(None::<u64>);
+    let focused_seg = composer_focus.focused_seg;
     let focused_selection = signal((0_usize, 0_usize));
     let focused_visual = signal(None::<(f32, f32, f32, f32)>);
     let active_input: Rc<RefCell<Option<ActiveInput>>> = Rc::new(RefCell::new(None));
@@ -12832,9 +14083,9 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let model_menu_open = signal(false);
     let segments = live.composer_segments;
     let attachments = live.attachments;
+    let entries = live.entries;
     let queued = live.queued_prompts;
-    let queue_nav = live.queue_nav;
-    let supports_steering = live.supports_steering;
+    let prompt_nav = live.prompt_nav;
     let commands = live.commands;
     let status = live.status;
     let question = live.question;
@@ -12847,7 +14098,9 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let cwd_for_branch = live.cwd.clone();
     let branch_live = live.clone();
     let hub_ctx = use_context::<crate::hub::Hub>();
-    let initial_focus_id = segments.with_untracked(|segs| segs.last().map(|s| s.id));
+    let initial_focus_id = should_auto_focus
+        .then(|| segments.with_untracked(|segs| segs.last().map(|s| s.id)))
+        .flatten();
 
     {
         let last_branch: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -12930,7 +14183,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             || open.get().is_some()
             || mode_menu_open.get()
             || model_menu_open.get()
-            || queue_nav.get().is_some()
+            || prompt_nav.get().is_some()
         {
             return false;
         }
@@ -12945,9 +14198,8 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         }
         shell.directory() == cwd_for_keys && shell.shown(&cwd_for_keys) == Some(id)
     });
-    let queue_keys_active = computed(move || {
-        if queue_nav.get().is_none()
-            || queued.with(Vec::is_empty)
+    let prompt_nav_keys_active = computed(move || {
+        if prompt_nav.get().is_none()
             || open.get().is_some()
             || mode_menu_open.get()
             || model_menu_open.get()
@@ -12979,7 +14231,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             || mode_menu_open.get()
             || model_menu_open.get()
             || question_keys_active.get()
-            || queue_nav.get().is_some()
+            || prompt_nav.get().is_some()
         {
             return false;
         }
@@ -12992,9 +14244,9 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         if idx > 0 {
             return true;
         }
-        let has_queue =
-            !queued.with(Vec::is_empty) && !queue_actions_for(status.get(), supports_steering.get()).is_empty();
-        has_queue || is_block
+        let has_queue = !queued.with(Vec::is_empty);
+        let has_sent = has_sent_prompts_tracked(entries);
+        has_queue || is_block || has_sent
     });
     let can_down_from_composer = computed(move || {
         if !any_focused.get()
@@ -13002,7 +14254,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             || mode_menu_open.get()
             || model_menu_open.get()
             || question_keys_active.get()
-            || queue_nav.get().is_some()
+            || prompt_nav.get().is_some()
         {
             return false;
         }
@@ -13036,7 +14288,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             let to = m.from + item.insert.len();
             let units = utf16_of(&next, to);
             text_sig.set(next);
-            dismissed.set(None);
+            dismissed.set(Some(m.from));
             sel.set(0);
             request_segment_focus(&live, seg_id, Some(units));
         }
@@ -13049,8 +14301,8 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let handle_escape: Rc<dyn Fn()> = Rc::new({
         let esc_live = live.clone();
         move || {
-            if esc_live.queue_nav.get_untracked().is_some() {
-                esc_live.queue_nav.set(None);
+            if esc_live.prompt_nav.get_untracked().is_some() {
+                esc_live.prompt_nav.set(None);
                 esc_live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
             } else if mode_menu_open.get_untracked() {
                 mode_menu_open.set(false);
@@ -13104,6 +14356,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let nav_down_live = live.clone();
     let qn_left_live = live.clone();
     let qn_right_live = live.clone();
+    let qn_up_live = live.clone();
     let qn_down_live = live.clone();
     let qn_esc_live = live.clone();
     let qn_enter_live = live.clone();
@@ -13111,6 +14364,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         shell,
         id,
         live: live.clone(),
+        composer_focus,
         focused_seg,
         focused_selection,
         focused_visual,
@@ -13179,7 +14433,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             || open.get().is_some()
             || mode_menu_open.get()
             || model_menu_open.get()
-            || queue_nav.get().is_some()
+            || prompt_nav.get().is_some()
         {
             return;
         }
@@ -13213,7 +14467,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         });
     });
 
-    // Up / Down arrows move across semantic blocks and up from the chat composer into the queued prompt bar.
+    // Up / Down arrows move across semantic blocks and up from the chat composer into queued and sent prompts.
     effect(move || {
         if !can_up_from_composer.get() {
             return;
@@ -13237,9 +14491,10 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         });
     });
 
-    // Keyboard navigation while focused in the queued prompt bar (Left/Right select Steer/Force/Cancel, Enter runs, Down/Esc returns to chat).
+    // Keyboard navigation while highlighting a queued or sent prompt (Up/Down move between prompts,
+    // Left/Right cycle Edit/Steer/Force/Send/Cancel on queued prompts, Enter edits or runs action, Esc returns to chat).
     effect(move || {
-        if !queue_keys_active.get() {
+        if !prompt_nav_keys_active.get() {
             return;
         }
         let live_left = qn_left_live.clone();
@@ -13250,11 +14505,13 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         on_key_with("right", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
             move_queue_action(&live_right, 1);
         });
-        on_key_with("up", KeyOptions { when: When::Always, ..Default::default() }, move |_| {});
+        let live_up = qn_up_live.clone();
+        on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            move_prompt_nav_vertical(&live_up, -1);
+        });
         let live_down = qn_down_live.clone();
-        on_key_with("down", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-            live_down.queue_nav.set(None);
-            if !any_focused.get_untracked() {
+        on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if !move_prompt_nav_vertical(&live_down, 1) && !any_focused.get_untracked() {
                 if let Some(first_id) = segments.with_untracked(|segs| segs.first().map(|s| s.id)) {
                     request_segment_focus(&live_down, first_id, Some(0));
                 }
@@ -13262,13 +14519,13 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         });
         let live_esc = qn_esc_live.clone();
         on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-            live_esc.queue_nav.set(None);
+            live_esc.prompt_nav.set(None);
             live_esc.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
         });
         if !any_focused.get() {
             let live_enter = qn_enter_live.clone();
             on_key_with("enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-                activate_queue_action(shell, id, &live_enter);
+                activate_prompt_nav(shell, id, &live_enter);
             });
         }
     });
@@ -13645,7 +14902,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                 ),
         )
         .child(when(
-            move || !attachments.with(Vec::is_empty),
+            move || attachments.with(|list| list.iter().any(Attachment::shows_in_strip)),
             move || {
                 let live = remove_live.clone();
                 attachment_strip(
@@ -14292,7 +15549,7 @@ fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: Option<Rc<d
     };
     strip
         .child(each(
-            move || attachments.get(),
+            move || attachments.with(|list| list.iter().filter(|a| a.shows_in_strip()).cloned().collect::<Vec<_>>()),
             |a| a.id,
             move |item, _| {
                 let att = item.get_untracked();
@@ -14321,6 +15578,7 @@ fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: Option<Rc<d
                                 .h(px(20.0))
                                 .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
                         ),
+                    AttachmentKind::Link { .. } => tile,
                 };
                 if let Some(cb) = remove_cb {
                     tile = tile.child(
@@ -14358,10 +15616,18 @@ fn leading_command_span(body: &str) -> Option<(usize, usize, bool)> {
     (cmd_len > 0).then_some((lead, lead + prefix_len + cmd_len, rivet))
 }
 
-/// Paints a user message with `[Image #N]` and `[Note: ...]` inline tags styled
-/// as subtle themed pills. Pass `line_height: None` in the composer backdrop so
-/// it matches multiline `input()`'s natural line metrics on macOS.
-fn paint_tagged_text(body: &str, font_size: f32, line_height: Option<f32>, max_lines: Option<u32>) -> AnyElement {
+/// Paints a user message with `[Image #N]`, `[Note: ...]`, and inline link chip
+/// (`[↗ ...]`) tags styled as subtle themed pills. Pass `line_height: None` in
+/// the composer backdrop so it matches multiline `input()`'s natural line
+/// metrics on macOS.
+fn paint_tagged_text(
+    body: &str,
+    font_size: f32,
+    line_height: Option<f32>,
+    max_lines: Option<u32>,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+) -> AnyElement {
     let v = theme::current().vars;
     let mut out = text("")
         .font_family(terminals::font_family())
@@ -14395,25 +15661,54 @@ fn paint_tagged_text(body: &str, font_size: f32, line_height: Option<f32>, max_l
         if let Some(close) = body[start + 1..].find(']') {
             let end = start + 1 + close + 1;
             let tok = &body[start..end];
+            let link_url = links
+                .iter()
+                .find(|(tag, _)| tag == tok)
+                .map(|(_, url)| url.as_str());
             let pill_tone = if tok.starts_with("[Image #") {
-                Some(v.info)
+                Some((v.info, 0.24_f32))
             } else if tok.starts_with("[Note: ") {
-                Some(v.accent)
+                Some((v.accent, 0.24_f32))
+            } else if link_url.is_some() {
+                Some((v.info, 0.20_f32))
             } else {
                 None
             };
-            if let Some(hex) = pill_tone {
+            if let Some((hex, alpha)) = pill_tone {
                 if start > pos {
                     out = out.child(body[pos..start].to_owned());
                 }
                 let c = rgb(hex);
-                out = out.child(
-                    text(tok.to_owned())
-                        .text_color(c)
-                        .font_weight(FontWeight::MEDIUM)
-                        .bg(Rgba { a: 0.24, ..c })
-                        .rounded(px(5.0)),
-                );
+                let mut pill = text(tok.to_owned())
+                    .text_color(c)
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(Rgba { a: alpha, ..c })
+                    .rounded(px(5.0));
+                if let (Some(url), Some(open)) = (link_url, on_open_link) {
+                    let open = open.clone();
+                    let target = url.to_owned();
+                    let tip = url.to_owned();
+                    pill = pill
+                        .cursor_pointer()
+                        .tooltip(
+                            view()
+                                .max_w(px(420.0))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(move || Hsla::from(rgb(theme::current().vars.border)))
+                                .bg(move || Hsla::from(rgb(theme::current().vars.bg_widget)))
+                                .child(
+                                    text(tip)
+                                        .text_size(px(11.0))
+                                        .text_color(move || Hsla::from(rgb(theme::current().vars.fg))),
+                                )
+                                .into_element(),
+                        )
+                        .on_press(move || open(target.clone()));
+                }
+                out = out.child(pill);
                 pos = end;
                 continue;
             }
@@ -14446,13 +15741,104 @@ async fn handle_paste(live: &LiveAgent, active: Option<ActiveInput>) {
     }
     let pasted = clipboard_string().await;
     if !pasted.is_empty() {
+        paste_text_into_composer(live, active.as_ref(), &pasted);
+    }
+}
+
+fn paste_text_into_composer(live: &LiveAgent, active: Option<&ActiveInput>, pasted: &str) {
+    if let Some(url) = standalone_url(pasted) {
+        let tag = register_link_attachment(live, url);
         if let Some(inp) = active {
             let sel = inp.selection.get_untracked();
-            insert_text_at_selection(inp.text, sel, inp.selection, inp.force_sel, &pasted);
+            let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
+            let mut new_pos = start;
+            inp.text.update(|d| {
+                let a = byte_of(d, start).min(d.len());
+                let b = byte_of(d, end).min(d.len());
+                let add_space = d[b..].is_empty()
+                    && !d[..a].ends_with(|c: char| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''));
+                let insert = if add_space { format!("{tag} ") } else { tag.clone() };
+                d.replace_range(a..b, &insert);
+                new_pos = start + insert.encode_utf16().count();
+            });
+            inp.selection.set((new_pos, new_pos));
+            inp.force_sel.set((new_pos as u32, new_pos as u32));
         } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
-            trailing.update(|d| d.push_str(&pasted));
+            trailing.update(|d| insert_tag_at_end(d, &tag));
+        }
+        prune_removed_tags(live);
+        return;
+    }
+    let (chipified, _) = chipify_links_in_text(live, pasted);
+    if let Some(inp) = active {
+        let sel = inp.selection.get_untracked();
+        insert_text_at_selection(inp.text, sel, inp.selection, inp.force_sel, &chipified);
+    } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+        trailing.update(|d| d.push_str(&chipified));
+    }
+    prune_removed_tags(live);
+}
+
+fn apply_link_aware_text_change(
+    live: &LiveAgent,
+    text_sig: Signal<String>,
+    selection: Signal<(usize, usize)>,
+    force_sel: Signal<(u32, u32)>,
+    prev: &str,
+    next: &str,
+    sel_before: (usize, usize),
+) {
+    let caret_before = (sel_before.0 == sel_before.1).then(|| byte_of(prev, sel_before.0));
+    if let Some(caret) = caret_before {
+        let deleted = live
+            .attachments
+            .with_untracked(|list| detect_atomic_link_delete(prev, next, Some(caret), list));
+        if let Some((rewritten, new_caret)) = deleted {
+            let pos = utf16_of(&rewritten, new_caret);
+            text_sig.set(rewritten);
+            selection.set((pos as usize, pos as usize));
+            force_sel.set((pos, pos));
+            prune_removed_tags(live);
+            return;
         }
     }
+    if let Some(trigger) = detect_typed_link_trigger(prev, next, caret_before) {
+        let tag = register_link_attachment(live, &trigger.url);
+        let rewritten = format!("{}{}{}", &next[..trigger.url_start], tag, &next[trigger.url_end..]);
+        let new_caret = trigger.url_start + tag.len() + (trigger.caret_after_ws - trigger.url_end);
+        let pos = utf16_of(&rewritten, new_caret);
+        text_sig.set(rewritten);
+        selection.set((pos as usize, pos as usize));
+        force_sel.set((pos, pos));
+        prune_removed_tags(live);
+        return;
+    }
+    if let Some((ins_start, ins_end)) = detect_pasted_links_edit(prev, next) {
+        let inserted = &next[ins_start..ins_end];
+        let (chipified, changed) = if let Some(url) = standalone_url(inserted) {
+            let tag = register_link_attachment(live, url);
+            let before = &next[..ins_start];
+            let after = &next[ins_end..];
+            let add_space =
+                after.is_empty() && !before.ends_with(|c: char| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''));
+            let snippet = if add_space { format!("{tag} ") } else { tag };
+            (snippet, true)
+        } else {
+            chipify_links_in_text(live, inserted)
+        };
+        if changed {
+            let rewritten = format!("{}{}{}", &next[..ins_start], chipified, &next[ins_end..]);
+            let new_caret = ins_start + chipified.len();
+            let pos = utf16_of(&rewritten, new_caret);
+            text_sig.set(rewritten);
+            selection.set((pos as usize, pos as usize));
+            force_sel.set((pos, pos));
+            prune_removed_tags(live);
+            return;
+        }
+    }
+    text_sig.set(next.to_owned());
+    prune_removed_tags(live);
 }
 
 fn attach_image(
@@ -14615,9 +16001,560 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
 }
 
-/// Expands note attachments into the text prompt and appends image content blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TypedLinkTrigger {
+    url_start: usize,
+    url_end: usize,
+    url: String,
+    caret_after_ws: usize,
+}
+
+fn has_http_scheme_prefix(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://") {
+        Some(8)
+    } else if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn contains_http_scheme(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 7 <= bytes.len() {
+        if (bytes[i] == b'h' || bytes[i] == b'H') && has_http_scheme_prefix(&s[i..]).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_url_stop_char(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '\\' | '^')
+}
+
+fn is_valid_url_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host_port.is_empty() {
+        return false;
+    }
+    let host = if host_port.starts_with('[') {
+        let Some(end) = host_port.find(']') else {
+            return false;
+        };
+        let rest = &host_port[end + 1..];
+        if !rest.is_empty() {
+            let Some(port) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        &host_port[1..end]
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, port)) if !h.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            Some((_, _)) => return false,
+            None => host_port,
+        }
+    };
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.bytes().any(|b| b.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
+}
+
+/// Scans an `http://` or `https://` URL starting at `start` in `s`, trimming
+/// trailing sentence punctuation and unmatched closing brackets/parens.
+/// Returns the end byte offset in `s` when valid.
+fn extract_url_end(s: &str, start: usize) -> Option<usize> {
+    let slice = &s[start..];
+    let scheme_len = has_http_scheme_prefix(slice)?;
+    let mut rel_end = scheme_len;
+    for (i, c) in slice[scheme_len..].char_indices() {
+        if is_url_stop_char(c) {
+            break;
+        }
+        rel_end = scheme_len + i + c.len_utf8();
+    }
+    let mut cand = &slice[..rel_end];
+    loop {
+        let before = cand.len();
+        cand = cand.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+        if cand.ends_with(')') {
+            let opens = cand.bytes().filter(|&b| b == b'(').count();
+            let closes = cand.bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                cand = &cand[..cand.len() - 1];
+            }
+        }
+        if cand.ends_with(']') {
+            let opens = cand.bytes().filter(|&b| b == b'[').count();
+            let closes = cand.bytes().filter(|&b| b == b']').count();
+            if closes > opens {
+                cand = &cand[..cand.len() - 1];
+            }
+        }
+        if cand.len() == before {
+            break;
+        }
+    }
+    if cand.len() <= scheme_len {
+        return None;
+    }
+    let after_scheme = &cand[scheme_len..];
+    let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    if !is_valid_url_authority(&after_scheme[..auth_end]) {
+        return None;
+    }
+    Some(start + cand.len())
+}
+
+/// Returns the trimmed URL when `s` consists solely of a single standalone `http(s)://` URL.
+fn standalone_url(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    let end = extract_url_end(trimmed, 0)?;
+    (end == trimmed.len()).then_some(trimmed)
+}
+
+fn is_url_preceding_boundary(s: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    if s[..start].ends_with("](") {
+        return false;
+    }
+    let Some(prev) = s[..start].chars().next_back() else {
+        return true;
+    };
+    prev.is_whitespace() || matches!(prev, '(' | '[' | '<' | '"' | '\'' | ',' | ';' | ':')
+}
+
+/// Finds non-overlapping `http(s)://` URL byte ranges in `s`, skipping fenced
+/// code blocks, inline backtick spans, and Markdown inline links (`](url)`).
+fn find_urls_in_text(s: &str) -> Vec<(usize, usize)> {
+    if !contains_http_scheme(s) {
+        return Vec::new();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let after_open = i + ticks;
+            let fence = &s[i..after_open];
+            if let Some(rel_close) = s[after_open..].find(fence) {
+                i = after_open + rel_close + ticks;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if (bytes[i] == b'h' || bytes[i] == b'H')
+            && has_http_scheme_prefix(&s[i..]).is_some()
+            && is_url_preceding_boundary(s, i)
+        {
+            if let Some(end) = extract_url_end(s, i) {
+                out.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".into();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Formats a compact, readable inline chip label for an `http(s)://` URL.
+fn format_link_chip_label(url: &str) -> String {
+    const MAX_LABEL: usize = 32;
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return truncate_chars_ellipsis(url, MAX_LABEL);
+    };
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let is_http = scheme.eq_ignore_ascii_case("http");
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = (&rest[..auth_end], &rest[auth_end..]);
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (raw_host, port) = if host_port.starts_with('[') {
+        if let Some(close) = host_port.find(']') {
+            let p = host_port[close + 1..].strip_prefix(':');
+            (&host_port[..=close], p)
+        } else {
+            (host_port, None)
+        }
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
+            _ => (host_port, None),
+        }
+    };
+    let host_lower = raw_host.to_ascii_lowercase();
+    let host = host_lower.strip_prefix("www.").unwrap_or(&host_lower);
+    let keep_port = port.filter(|&p| !((is_http && p == "80") || (is_https && p == "443")));
+    let host_display = match keep_port {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    };
+
+    // GitHub PRs: `https://github.com/org/repo/pull/42...` -> `PR #42`
+    if let Some(at) = path.find("/pull/") {
+        let after = &path[at + 6..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        let rest_after = &after[digits.len()..];
+        if !digits.is_empty() && (rest_after.is_empty() || rest_after.starts_with('/')) {
+            return format!("PR #{digits}");
+        }
+    }
+
+    // GitHub Issues: `https://github.com/org/repo/issues/42...` -> `Issue #42`
+    if (host == "github.com" || host.starts_with("github.")) && path.contains("/issues/") {
+        if let Some(at) = path.find("/issues/") {
+            let after = &path[at + 8..];
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            let rest_after = &after[digits.len()..];
+            if !digits.is_empty() && (rest_after.is_empty() || rest_after.starts_with('/')) {
+                return format!("Issue #{digits}");
+            }
+        }
+    }
+
+    // Linear Issues: `https://linear.app/<ws>/issue/ENG-42/...` -> `ENG-42`
+    if host == "linear.app" {
+        if let Some(at) = path.find("/issue/") {
+            let after = &path[at + 7..];
+            let key = after.split('/').next().unwrap_or("");
+            if let Some((prefix, num)) = key.split_once('-') {
+                if !prefix.is_empty()
+                    && prefix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !num.is_empty()
+                    && num.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return key.to_ascii_uppercase();
+                }
+            }
+        }
+    }
+
+    let trimmed_path = path.trim_end_matches('/');
+    let raw_label = if trimmed_path.is_empty() {
+        host_display
+    } else if host_display.chars().count() + trimmed_path.chars().count() <= MAX_LABEL {
+        format!("{host_display}{trimmed_path}")
+    } else {
+        let segs: Vec<&str> = trimmed_path.split('/').filter(|s| !s.is_empty()).collect();
+        match segs.as_slice() {
+            [] => host_display,
+            [only] => format!("{host_display}/{only}"),
+            [.., last] => format!("{host_display}/…/{last}"),
+        }
+    };
+    let clean: String = raw_label
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '\n' | '\r' | '\t'))
+        .collect();
+    truncate_chars_ellipsis(&clean, MAX_LABEL)
+}
+
+/// Registers (or reuses) an `AttachmentKind::Link` for `url` and returns its
+/// unique inline chip token (e.g. `[↗ PR #42]` or `[↗ docs.rs/…/text]`).
+fn register_link_attachment(live: &LiveAgent, url: &str) -> String {
+    let mut assigned = String::new();
+    live.attachments.update(|list| {
+        if let Some(existing) = list.iter().find(|a| matches!(&a.kind, AttachmentKind::Link { url: u } if u == url)) {
+            assigned = existing.tag.clone();
+            return;
+        }
+        let base_label = format_link_chip_label(url);
+        let mut candidate = format!("[↗ {base_label}]");
+        let mut suffix = 2_u32;
+        while list.iter().any(|a| a.tag == candidate) {
+            candidate = format!("[↗ {base_label} #{suffix}]");
+            suffix += 1;
+        }
+        assigned = candidate.clone();
+        list.push(Attachment {
+            id: next_key(),
+            tag: candidate,
+            kind: AttachmentKind::Link { url: url.to_owned() },
+        });
+    });
+    assigned
+}
+
+/// Replaces all eligible `http(s)://` URLs in `text` with registered link chip
+/// tokens. Returns `(transformed, changed)`.
+fn chipify_links_in_text(live: &LiveAgent, text: &str) -> (String, bool) {
+    let spans = find_urls_in_text(text);
+    if spans.is_empty() {
+        return (text.to_owned(), false);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for (start, end) in spans {
+        out.push_str(&text[pos..start]);
+        let tag = register_link_attachment(live, &text[start..end]);
+        out.push_str(&tag);
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    (out, true)
+}
+
+/// Detects when typing whitespace (` `, `\n`, or `\t`) immediately after an
+/// `http(s)://` URL should convert that URL into an inline link chip.
+fn detect_typed_link_trigger(prev: &str, next: &str, caret_before: Option<usize>) -> Option<TypedLinkTrigger> {
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    if prefix + suffix > next.len() {
+        return None;
+    }
+    let inserted = &next[prefix..next.len() - suffix];
+    if !matches!(inserted, " " | "\n" | "\t") {
+        return None;
+    }
+    let ws_byte = inserted.as_bytes()[0];
+    let mut ws_pos = prefix;
+    if let Some(c) = caret_before {
+        let mut run_start = prefix;
+        while run_start > 0 && next.as_bytes()[run_start - 1] == ws_byte {
+            run_start -= 1;
+        }
+        if c >= run_start && c <= prefix {
+            ws_pos = c;
+        }
+    }
+    let head = &next[..ws_pos];
+    let token_start = head
+        .rfind(char::is_whitespace)
+        .map_or(0, |i| i + head[i..].chars().next().map_or(1, char::len_utf8));
+    let token = &head[token_start..];
+    if token.is_empty() || !contains_http_scheme(token) {
+        return None;
+    }
+    // Allow leading opening delimiters like `(https://...)`, `[https://...]`, `"https://..."`.
+    let mut url_rel = 0;
+    for (i, c) in token.char_indices() {
+        if matches!(c, '(' | '[' | '<' | '"' | '\'') {
+            url_rel = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let url_start = token_start + url_rel;
+    if !is_url_preceding_boundary(next, url_start) {
+        return None;
+    }
+    let url_end = extract_url_end(next, url_start)?;
+    let trailing = &next[url_end..ws_pos];
+    if !trailing
+        .chars()
+        .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '"' | '\''))
+    {
+        return None;
+    }
+    Some(TypedLinkTrigger {
+        url_start,
+        url_end,
+        url: next[url_start..url_end].to_owned(),
+        caret_after_ws: ws_pos + inserted.len(),
+    })
+}
+
+/// Detects a multi-character insertion in `on_change` (e.g. native Edit -> Paste
+/// bypassing Cmd+V) that contains an `http(s)://` URL. Returns the byte range
+/// `(prefix, end)` of the inserted slice in `next`.
+fn detect_pasted_links_edit(prev: &str, next: &str) -> Option<(usize, usize)> {
+    if next.len() <= prev.len() {
+        return None;
+    }
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let ins_end = next.len().saturating_sub(suffix);
+    if ins_end <= prefix {
+        return None;
+    }
+    let inserted = &next[prefix..ins_end];
+    if inserted.chars().count() < 8 || !contains_http_scheme(inserted) {
+        return None;
+    }
+    Some((prefix, ins_end))
+}
+
+/// If `next` deleted a single character inside an existing inline link chip in
+/// `prev` (e.g. Backspace at the end of `[↗ PR #42]`), removes the entire chip
+/// atomically and returns `(rewritten, new_caret_byte)`.
+fn detect_atomic_link_delete(
+    prev: &str,
+    next: &str,
+    caret_before: Option<usize>,
+    attachments: &[Attachment],
+) -> Option<(String, usize)> {
+    if next.len() >= prev.len() {
+        return None;
+    }
+    let has_links = attachments.iter().any(|a| matches!(a.kind, AttachmentKind::Link { .. }));
+    if !has_links {
+        return None;
+    }
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    if prefix + suffix != next.len() {
+        return None;
+    }
+    let mut del_start = prefix;
+    let mut del_end = prev.len() - suffix;
+    let deleted = &prev[del_start..del_end];
+    if deleted.chars().count() != 1 {
+        return None;
+    }
+    // Disambiguate deleting one of several repeated chars using pre-edit caret.
+    if let Some(c) = caret_before.filter(|&c| c <= prev.len() && prev.is_char_boundary(c)) {
+        if c > 0 {
+            if let Some(ch) = prev[..c].chars().next_back() {
+                let b_start = c - ch.len_utf8();
+                if &prev[b_start..c] == deleted && format!("{}{}", &prev[..b_start], &prev[c..]) == next {
+                    del_start = b_start;
+                    del_end = c;
+                }
+            }
+        }
+        if !(del_start <= c && c <= del_end) && c < prev.len() {
+            if let Some(ch) = prev[c..].chars().next() {
+                let f_end = c + ch.len_utf8();
+                if &prev[c..f_end] == deleted && format!("{}{}", &prev[..c], &prev[f_end..]) == next {
+                    del_start = c;
+                    del_end = f_end;
+                }
+            }
+        }
+    }
+
+    for att in attachments {
+        if !matches!(att.kind, AttachmentKind::Link { .. }) || att.tag.is_empty() {
+            continue;
+        }
+        let mut search = 0;
+        while let Some(rel) = prev[search..].find(&att.tag) {
+            let start = search + rel;
+            let end = start + att.tag.len();
+            if del_start >= start && del_end <= end {
+                let mut remove_end = end;
+                if prev[remove_end..].starts_with(' ') && (start == 0 || prev[..start].ends_with(' ')) {
+                    remove_end += 1;
+                }
+                let rewritten = format!("{}{}", &prev[..start], &prev[remove_end..]);
+                return Some((rewritten, start));
+            }
+            search = end;
+        }
+    }
+    None
+}
+
+/// Replaces inline link chip tokens (`[↗ ...]`) with their full URLs in a
+/// single pass so prompts sent to the agent carry the exact original links.
+fn expand_link_tags(text: &str, attachments: &[Attachment]) -> String {
+    let links: HashMap<&str, &str> = attachments
+        .iter()
+        .filter_map(|a| match &a.kind {
+            AttachmentKind::Link { url } => Some((a.tag.as_str(), url.as_str())),
+            _ => None,
+        })
+        .collect();
+    if links.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find('[') {
+        let start = pos + rel;
+        if let Some(close) = text[start + 1..].find(']') {
+            let end = start + 1 + close + 1;
+            let tok = &text[start..end];
+            if let Some(url) = links.get(tok) {
+                out.push_str(&text[pos..start]);
+                out.push_str(url);
+                pos = end;
+                continue;
+            }
+        }
+        out.push_str(&text[pos..=start]);
+        pos = start + 1;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Expands link chips and note attachments into the text prompt and appends image content blocks.
 fn build_prompt_blocks(draft: &str, attachments: &[Attachment]) -> Vec<PromptBlock> {
-    let mut text = draft.trim().to_owned();
+    let mut text = expand_link_tags(draft.trim(), attachments);
     let mut extra_notes = Vec::new();
     for att in attachments {
         if let AttachmentKind::Note { name, content } = &att.kind {
@@ -14839,6 +16776,23 @@ mod tests {
         assert!(next_follow_tail(true, 400.0, 410.0, 1000.0, 600.0));
         // Content shorter than viewport stays pinned.
         assert!(next_follow_tail(false, 0.0, 0.0, 400.0, 600.0));
+    }
+
+    #[test]
+    fn scroll_to_bottom_shows_only_when_scrollable_below() {
+        // Unmeasured viewport or content never shows the button.
+        assert!(!can_scroll_down(0.0, 0.0, 600.0));
+        assert!(!can_scroll_down(0.0, 1000.0, 0.0));
+        // Content that fits inside the viewport has nothing to scroll down to.
+        assert!(!can_scroll_down(0.0, 400.0, 600.0));
+        assert!(!can_scroll_down(0.0, 600.0, 600.0));
+        // Sitting at or within sub-pixel threshold of the bottom hides the button.
+        assert!(!can_scroll_down(400.0, 1000.0, 600.0));
+        assert!(!can_scroll_down(397.0, 1000.0, 600.0));
+        assert!(!can_scroll_down(410.0, 1000.0, 600.0));
+        // Any meaningful scrollable space below shows the button.
+        assert!(can_scroll_down(395.0, 1000.0, 600.0));
+        assert!(can_scroll_down(0.0, 1000.0, 600.0));
     }
 
     #[test]
@@ -16864,7 +18818,7 @@ Which loader style do you want on the card?
                     composer_segments,
                     attachments,
                     queued_prompts: owner.run(|| signal(Vec::new())),
-                    queue_nav: owner.run(|| signal(None)),
+                    prompt_nav: owner.run(|| signal(None)),
                     supports_steering: owner.run(|| signal(false)),
                     force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -16889,7 +18843,7 @@ Which loader style do you want on the card?
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
-                    outage: OutageSignals::in_current_owner(),
+                    outage: OutageSignals::new(owner),
                 };
 
                 // 1. Typing `$role ` at start creates [Block(role), Text("")], focusing role.
@@ -17316,7 +19270,7 @@ Which loader style do you want on the card?
                 composer_segments,
                 attachments,
                 queued_prompts: owner.run(|| signal(Vec::new())),
-                queue_nav: owner.run(|| signal(None)),
+                prompt_nav: owner.run(|| signal(None)),
                 supports_steering: owner.run(|| signal(false)),
                 force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -17353,7 +19307,7 @@ Which loader style do you want on the card?
                         .child(each(
                             move || vec![TEST_TAB_ID],
                             |id| *id,
-                            move |id, _| agent_view().tab(id.get_untracked() as u32).flex_1().into_element(),
+                            move |id, _| agent_view().tab(id.get_untracked() as u32).group(0).flex_1().into_element(),
                         )),
                 ),
             )
@@ -17517,7 +19471,7 @@ Which loader style do you want on the card?
                 composer_segments,
                 attachments,
                 queued_prompts: owner.run(|| signal(Vec::new())),
-                queue_nav: owner.run(|| signal(None)),
+                prompt_nav: owner.run(|| signal(None)),
                 supports_steering: owner.run(|| signal(false)),
                 force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -17546,7 +19500,7 @@ Which loader style do you want on the card?
             };
             SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
 
-            view().flex_1().child(agent_view().tab(TEST_TAB_ID as u32).flex_1())
+            view().flex_1().child(agent_view().tab(TEST_TAB_ID as u32).group(0).flex_1())
         }
 
         let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
@@ -17585,6 +19539,344 @@ Which loader style do you want on the card?
             run: RustCall::Op(Box::new(|_| {
                 close(TEST_TAB_ID);
                 WAVE_PLAYED.with(|w| w.borrow_mut().take());
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+    }
+
+    #[test]
+    fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
+        use nsh_core::{
+            ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, Op,
+            desktop::{WindowMode, WindowPlacement, WindowState},
+            element::{Environment, Root, RustCall, RustOp, ToJs},
+            platform::Os,
+        };
+        use crate::{collapse::Collapse, panes::Columns, settings::Settings, state::AgentTab};
+
+        const TEST_TAB_ID: u64 = 999_893;
+        const OTHER_TAB_ID: u64 = 999_894;
+
+        thread_local! {
+            static TEST_SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+            static TEST_GROUPS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        }
+
+        #[component]
+        fn TestHost() -> impl IntoElement {
+            theme::provide();
+            let mut cols = Columns::default();
+            cols.add(OTHER_TAB_ID, true);
+            let other_group = cols.active_group;
+            cols.add(TEST_TAB_ID, true);
+            let acp_group = cols.active_group;
+            // Start with the non-ACP column active so the ACP tab mounts inactive.
+            cols.active_group = other_group;
+            TEST_GROUPS.with(|g| g.set((other_group, acp_group)));
+
+            let mut columns = HashMap::new();
+            columns.insert("/tmp".to_owned(), cols);
+            let shell = Shell {
+                settings: signal(Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![AgentTab {
+                    id: TEST_TAB_ID,
+                    cwd: "/tmp".into(),
+                    program: "omp".into(),
+                    args: vec!["acp".into()],
+                    label: "omp".into(),
+                    command: "omp acp".into(),
+                    status: AgentStatus::Idle,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(columns),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            };
+            provide_context(shell);
+            TEST_SHELL.with(|s| *s.borrow_mut() = Some(shell));
+
+            let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+                create_root(|| {
+                    let block = ComposerSegment::new_block(Owner::current(), "role", "reviewer".into());
+                    let text = ComposerSegment::new_text_in_current_owner("check this".into());
+                    (
+                        signal(Vec::new()),
+                        signal(vec![block, text]),
+                        signal(Vec::new()),
+                        signal(None),
+                    )
+                })
+            });
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries,
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments,
+                attachments,
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                prompt_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus,
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Idle)),
+                model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(false)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
+            };
+            SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
+
+            view().flex_1().child(agent_view().tab(TEST_TAB_ID as u32).group(acp_group as u32).flex_1())
+        }
+
+        let set_window_focused = |core: &mut Core<ApproxTextEngine>, focused: bool| {
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+            let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+            state.focused = focused;
+            core.set_environment(Environment {
+                os: Os::MacOs,
+                window_state: Some(state),
+                ..Default::default()
+            });
+        };
+
+        let focused_inputs = |batch: Option<&nsh_core::MountBatch>| -> Vec<u32> {
+            batch
+                .into_iter()
+                .flat_map(|b| b.items.iter())
+                .filter_map(|item| match item {
+                    MountItem::Command { id, command: Command::Focus } => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        set_window_focused(&mut core, true);
+        core.mount_root(&Root::new::<TestHost>(|| ()));
+        let batch1 = core.commit().expect("initial mount commits");
+
+        let (other_group, acp_group) = TEST_GROUPS.with(Cell::get);
+        let input_ids: Vec<u32> = batch1
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Create { id, kind: nsh_core::ViewKind::Input } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(input_ids.len(), 2, "expected semantic block input + trailing text input");
+        let block_input_id = batch1
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Input { id, config } if config.placeholder == "Write role…" => Some(*id),
+                _ => None,
+            })
+            .expect("semantic block input should mount");
+        let text_input_id = *input_ids
+            .iter()
+            .find(|&&id| id != block_input_id)
+            .expect("trailing text input should mount");
+
+        // TestHost mounts a root view under ROOT_ID, and AgentView is its single child.
+        let host_view_id = batch1
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *parent == nsh_core::ROOT_ID => Some(*child),
+                _ => None,
+            })
+            .expect("TestHost root view should be inserted under ROOT_ID");
+        let agent_root_id = batch1
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *parent == host_view_id => Some(*child),
+                _ => None,
+            })
+            .expect("AgentView root should be inserted under TestHost root");
+
+        // 1. Inactive ACP column must not steal focus on mount or OS window refocus.
+        assert!(focused_inputs(Some(&batch1)).is_empty(), "inactive ACP tab should not emit Focus on mount");
+        set_window_focused(&mut core, false);
+        let _ = core.commit();
+        set_window_focused(&mut core, true);
+        let batch_inactive_win = core.commit();
+        assert!(
+            focused_inputs(batch_inactive_win.as_ref()).is_empty(),
+            "OS window focus must not steal focus when another column is active"
+        );
+
+        // 2. Clicking the ACP view activates its column and focuses the trailing composer input.
+        assert!(core.component_event(agent_root_id, EventKind::Press, &EventPayload::None));
+        let batch_click = core.commit();
+        assert!(
+            focused_inputs(batch_click.as_ref()).contains(&text_input_id),
+            "clicking AgentView should focus the composer input, got {:?}",
+            focused_inputs(batch_click.as_ref())
+        );
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+                assert_eq!(
+                    shell.columns.with_untracked(|c| c.get("/tmp").map(|cols| cols.active_group)),
+                    Some(acp_group),
+                    "clicking AgentView should activate its column"
+                );
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+
+        // 3. Regaining OS window focus while ACP column is active focuses the composer input.
+        set_window_focused(&mut core, false);
+        let _ = core.commit();
+        set_window_focused(&mut core, true);
+        let batch_win_focus = core.commit();
+        assert!(
+            focused_inputs(batch_win_focus.as_ref()).contains(&text_input_id),
+            "regaining OS window focus should focus the composer input, got {:?}",
+            focused_inputs(batch_win_focus.as_ref())
+        );
+
+        // 4. Focusing and blurring the semantic block card remembers it as the refocus target.
+        assert!(core.component_event(block_input_id, EventKind::Focus, &EventPayload::None));
+        let _ = core.commit();
+        assert!(core.component_event(block_input_id, EventKind::Blur, &EventPayload::None));
+        let _ = core.commit();
+        set_window_focused(&mut core, false);
+        let _ = core.commit();
+        set_window_focused(&mut core, true);
+        let batch_block_refocus = core.commit();
+        assert!(
+            focused_inputs(batch_block_refocus.as_ref()).contains(&block_input_id),
+            "regaining focus should restore focus to the last focused semantic block input, got {:?}",
+            focused_inputs(batch_block_refocus.as_ref())
+        );
+
+        // 5. While panes_overlay is open, OS window focus must not steal focus; closing it restores focus.
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 2,
+            run: RustCall::Op(Box::new(|_| {
+                let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+                shell.panes_overlay.set(true);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+        let _ = core.commit();
+        set_window_focused(&mut core, false);
+        let _ = core.commit();
+        set_window_focused(&mut core, true);
+        let batch_overlay_win = core.commit();
+        assert!(
+            focused_inputs(batch_overlay_win.as_ref()).is_empty(),
+            "OS window focus must not focus composer while panes overlay is open"
+        );
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 3,
+            run: RustCall::Op(Box::new(|_| {
+                let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+                shell.panes_overlay.set(false);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+        let batch_overlay_close = core.commit();
+        assert!(
+            focused_inputs(batch_overlay_close.as_ref()).contains(&block_input_id),
+            "closing panes overlay should focus the composer input"
+        );
+
+        // 6. Switching away to another column and back via focus_column focuses the composer input.
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 4,
+            run: RustCall::Op(Box::new(move |_| {
+                let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+                shell.focus_column(other_group);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+        let _ = core.commit();
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 5,
+            run: RustCall::Op(Box::new(move |_| {
+                let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+                shell.focus_column(acp_group);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+        let batch_col_focus = core.commit();
+        assert!(
+            focused_inputs(batch_col_focus.as_ref()).contains(&block_input_id),
+            "activating ACP column should focus the composer input"
+        );
+
+        // Clean up session state.
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 6,
+            run: RustCall::Op(Box::new(|_| {
+                close(TEST_TAB_ID);
+                TEST_SHELL.with(|s| s.borrow_mut().take());
                 Ok(Box::new(()) as Box<dyn ToJs>)
             })),
         }));
@@ -17748,7 +20040,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     composer_segments: owner.run(|| signal(Vec::new())),
                     attachments: owner.run(|| signal(Vec::new())),
                     queued_prompts: owner.run(|| signal(Vec::new())),
-                    queue_nav: owner.run(|| signal(None)),
+                    prompt_nav: owner.run(|| signal(None)),
                     supports_steering: owner.run(|| signal(false)),
                     force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -17773,7 +20065,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
-                    outage: OutageSignals::in_current_owner(),
+                    outage: OutageSignals::new(owner),
                 };
 
                 let mk_tool = |name: &str| {
@@ -17848,7 +20140,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     composer_segments: owner.run(|| signal(Vec::new())),
                     attachments: owner.run(|| signal(Vec::new())),
                     queued_prompts: owner.run(|| signal(Vec::new())),
-                    queue_nav: owner.run(|| signal(None)),
+                    prompt_nav: owner.run(|| signal(None)),
                     supports_steering: owner.run(|| signal(false)),
                     force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -17873,7 +20165,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
-                    outage: OutageSignals::in_current_owner(),
+                    outage: OutageSignals::new(owner),
                 };
 
                 let mk_todo = |status: ToolStatus, out: &str| {
@@ -18010,7 +20302,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     composer_segments: owner.run(|| signal(Vec::new())),
                     attachments: owner.run(|| signal(Vec::new())),
                     queued_prompts: owner.run(|| signal(Vec::new())),
-                    queue_nav: owner.run(|| signal(None)),
+                    prompt_nav: owner.run(|| signal(None)),
                     supports_steering: owner.run(|| signal(false)),
                     force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -18035,7 +20327,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
-                    outage: OutageSignals::in_current_owner(),
+                    outage: OutageSignals::new(owner),
                 };
 
                 let raw_ask_input = serde_json::json!({
@@ -18230,7 +20522,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         composer_segments: signal(vec![text0, block, text1]),
                         attachments: signal(Vec::new()),
                         queued_prompts: signal(Vec::new()),
-                        queue_nav: signal(None),
+                        prompt_nav: signal(None),
                         supports_steering: signal(true),
                         force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                         local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -18279,51 +20571,71 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                 assert!(navigate_composer_up(&live, id1));
                 assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, None)) if tid == id0));
 
-                // 5. Up from segment 0 with no queued prompts does nothing.
+                // 5. Up from segment 0 with no queued or sent prompts does nothing.
                 assert!(!navigate_composer_up(&live, id0));
-                assert_eq!(live.queue_nav.get_untracked(), None);
+                assert_eq!(live.prompt_nav.get_untracked(), None);
 
-                // 6. Enqueue two prompts; Up from segment 0 enters queue nav at Steer (index 0).
+                // 6. Enqueue two prompts; Up from segment 0 highlights the newest (bottom-most)
+                //    queued prompt with Edit selected by default so Enter edits it.
                 enqueue_prompt(&live, "first queued".into(), Vec::new());
                 enqueue_prompt(&live, "second queued".into(), Vec::new());
+                let (q0, q1) = live.queued_prompts.with_untracked(|q| (q[0].id, q[1].id));
                 assert!(navigate_composer_up(&live, id0));
-                assert_eq!(live.queue_nav.get_untracked(), Some(0));
                 assert_eq!(
-                    selected_queue_action(live.queue_nav.get_untracked(), AgentStatus::Running, true),
-                    Some(QueueAction::Steer)
+                    live.prompt_nav.get_untracked(),
+                    Some(PromptNav::Queued { queued_id: q1, action: QueueAction::Edit })
+                );
+                assert_eq!(
+                    selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
+                    Some(QueueAction::Edit)
                 );
 
-                // 7. Right cycles Steer -> Force -> Cancel -> Steer; Left reverses.
+                // 7. Right cycles Edit -> Steer -> Force -> Cancel -> Edit; Left reverses.
                 move_queue_action(&live, 1);
                 assert_eq!(
-                    selected_queue_action(live.queue_nav.get_untracked(), AgentStatus::Running, true),
+                    selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
+                    Some(QueueAction::Steer)
+                );
+                move_queue_action(&live, 1);
+                assert_eq!(
+                    selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
                     Some(QueueAction::Force)
                 );
                 move_queue_action(&live, 1);
                 assert_eq!(
-                    selected_queue_action(live.queue_nav.get_untracked(), AgentStatus::Running, true),
+                    selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
                     Some(QueueAction::Cancel)
                 );
                 move_queue_action(&live, -1);
                 assert_eq!(
-                    selected_queue_action(live.queue_nav.get_untracked(), AgentStatus::Running, true),
+                    selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
                     Some(QueueAction::Force)
                 );
 
-                // 8. Without steering (e.g. agy), actions are [Force, Cancel].
-                assert_eq!(queue_actions_for(AgentStatus::Running, false), &[QueueAction::Force, QueueAction::Cancel]);
-                assert_eq!(queue_actions_for(AgentStatus::Idle, true), &[QueueAction::Send, QueueAction::Cancel]);
+                // 8. Without steering (e.g. agy), actions are [Edit, Force, Cancel]; Idle is [Edit, Send, Cancel].
+                assert_eq!(
+                    queue_actions_for(AgentStatus::Running, false),
+                    &[QueueAction::Edit, QueueAction::Force, QueueAction::Cancel]
+                );
+                assert_eq!(
+                    queue_actions_for(AgentStatus::Idle, true),
+                    &[QueueAction::Edit, QueueAction::Send, QueueAction::Cancel]
+                );
 
-                // 9. Activating Cancel removes the front queued item and keeps queue_nav on the remaining item;
-                //    cancelling the last item clears queue_nav back to None.
-                move_queue_action(&live, 1); // back to Cancel
-                activate_queue_action(shell, 1, &live);
+                // 9. Activating Cancel removes the highlighted queued item and moves prompt_nav
+                //    to the remaining queued item (defaulting to Edit); cancelling the last item
+                //    clears prompt_nav back to None.
+                move_queue_action(&live, 1); // back to Cancel on q1
+                activate_prompt_nav(shell, 1, &live);
                 assert_eq!(live.queued_prompts.with_untracked(Vec::len), 1);
-                assert_eq!(live.queue_nav.get_untracked(), Some(0));
-                move_queue_action(&live, -1); // wraps to Cancel
-                activate_queue_action(shell, 1, &live);
+                assert_eq!(
+                    live.prompt_nav.get_untracked(),
+                    Some(PromptNav::Queued { queued_id: q0, action: QueueAction::Edit })
+                );
+                move_queue_action(&live, -1); // wraps from Edit to Cancel on q0
+                activate_prompt_nav(shell, 1, &live);
                 assert!(live.queued_prompts.with_untracked(Vec::is_empty));
-                assert_eq!(live.queue_nav.get_untracked(), None);
+                assert_eq!(live.prompt_nav.get_untracked(), None);
 
                 // 10. Semantic block at index 0 with no queue inserts a leading text segment on Up.
                 live.composer_segments.update(|s| {
@@ -18336,10 +20648,124 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     ComposerSegmentKind::Text { .. }
                 ));
 
+                // 11. Full vertical prompt navigation: queued prompts (bottom-to-top) ->
+                //     sent user prompts in the transcript (newest-to-oldest) -> Enter edits.
+                let (u0_key, u1_key) = owner.run(|| {
+                    let k0 = next_key();
+                    let k1 = next_key();
+                    let note_att = Attachment {
+                        id: next_key(),
+                        tag: "[Note: spec]".into(),
+                        kind: AttachmentKind::Note {
+                            name: "spec".into(),
+                            content: "details".into(),
+                        },
+                    };
+                    live.entries.set(vec![
+                        ThreadEntry {
+                            key: k0,
+                            kind: EntryKind::User {
+                                text: signal("first sent <ctx>alpha</ctx>".into()),
+                                attachments: signal(vec![note_att]),
+                                animate_in: signal(None),
+                            },
+                        },
+                        ThreadEntry {
+                            key: next_key(),
+                            kind: EntryKind::Assistant {
+                                text: signal("assistant reply".into()),
+                                streaming: signal(false),
+                            },
+                        },
+                        ThreadEntry {
+                            key: k1,
+                            kind: EntryKind::User {
+                                text: signal("second sent".into()),
+                                attachments: signal(Vec::new()),
+                                animate_in: signal(None),
+                            },
+                        },
+                    ]);
+                    (k0, k1)
+                });
+                enqueue_prompt(&live, "queued one".into(), Vec::new());
+                enqueue_prompt(&live, "queued two".into(), Vec::new());
+                let (qa, qb) = live.queued_prompts.with_untracked(|q| (q[0].id, q[1].id));
+
+                let leading_id = live.composer_segments.with_untracked(|s| s[0].id);
+                // Up from composer enters bottom-most queued prompt (qb) with Edit selected.
+                assert!(navigate_composer_up(&live, leading_id));
+                assert_eq!(
+                    live.prompt_nav.get_untracked(),
+                    Some(PromptNav::Queued { queued_id: qb, action: QueueAction::Edit })
+                );
+                // Up -> qa -> u1 -> u0 -> stays clamped at u0.
+                assert!(move_prompt_nav_vertical(&live, -1));
+                assert_eq!(
+                    live.prompt_nav.get_untracked(),
+                    Some(PromptNav::Queued { queued_id: qa, action: QueueAction::Edit })
+                );
+                assert!(move_prompt_nav_vertical(&live, -1));
+                assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
+                assert!(move_prompt_nav_vertical(&live, -1));
+                assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u0_key }));
+                assert!(move_prompt_nav_vertical(&live, -1));
+                assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u0_key }));
+
+                // Removing an unrelated queued prompt does NOT clear our sent-prompt highlight.
+                remove_queued_prompt(&live, qa);
+                assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u0_key }));
+
+                // Hitting Enter on highlighted sent prompt u0 pulls its text, semantic blocks,
+                // and cloned attachments into the composer for editing while keeping the entry intact.
+                activate_prompt_nav(shell, 1, &live);
+                assert_eq!(live.prompt_nav.get_untracked(), None);
+                assert_eq!(
+                    serialize_composer_parts(&composer_snapshot(&live)),
+                    "first sent <ctx>alpha</ctx>"
+                );
+                assert_eq!(live.attachments.with_untracked(Vec::len), 1);
+                assert_eq!(live.entries.with_untracked(Vec::len), 3);
+
+                // Re-enter Up from composer -> hits remaining queued prompt qb;
+                // hitting Enter pulls qb out of the queue into the composer (replacing draft).
+                let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
+                assert!(navigate_composer_up(&live, top_seg));
+                assert_eq!(
+                    live.prompt_nav.get_untracked(),
+                    Some(PromptNav::Queued { queued_id: qb, action: QueueAction::Edit })
+                );
+                activate_prompt_nav(shell, 1, &live);
+                assert_eq!(live.prompt_nav.get_untracked(), None);
+                assert!(live.queued_prompts.with_untracked(Vec::is_empty));
+                assert_eq!(serialize_composer_parts(&composer_snapshot(&live)), "queued two");
+                assert!(live.attachments.with_untracked(Vec::is_empty));
+
+                // Down from the bottom-most highlighted prompt exits cleanly back to composer (None).
+                let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
+                assert!(navigate_composer_up(&live, top_seg));
+                assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
+                assert!(!move_prompt_nav_vertical(&live, 1));
+                assert_eq!(live.prompt_nav.get_untracked(), None);
+
                 Ok(Box::new(()) as Box<dyn ToJs>)
             })),
         }))
         .expect("keyboard navigation test passes");
+    }
+
+    #[test]
+    fn prompt_nav_scroll_target_keeps_highlighted_prompt_in_view() {
+        // Already comfortably visible: no scroll needed.
+        assert_eq!(prompt_nav_scroll_target(120.0, 48.0, 50.0, 400.0, false), None);
+        // Above viewport: scrolls up to prompt_y - pad.
+        assert_eq!(prompt_nav_scroll_target(40.0, 48.0, 200.0, 400.0, false), Some(16.0));
+        // Near top edge: clamps to 0.
+        assert_eq!(prompt_nav_scroll_target(10.0, 48.0, 200.0, 400.0, false), Some(0.0));
+        // Hidden behind sticky prompt overlay: scrolls up to un-float the real bubble.
+        assert_eq!(prompt_nav_scroll_target(300.0, 48.0, 310.0, 400.0, true), Some(276.0));
+        // Below viewport: scrolls down so bottom edge sits pad above viewport bottom.
+        assert_eq!(prompt_nav_scroll_target(520.0, 60.0, 100.0, 400.0, false), Some(204.0));
     }
 
     #[test]
@@ -18424,7 +20850,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
                         attachments: signal(Vec::new()),
                         queued_prompts: signal(Vec::new()),
-                        queue_nav: signal(None),
+                        prompt_nav: signal(None),
                         supports_steering: signal(false),
                         force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                         local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -18455,7 +20881,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
 
                 // 1. Bare `@rivet/q` splits the latest assistant list into a collapsed 1-at-a-time walk.
                 set_composer_plain_text(&live, "@rivet/q".into(), false);
-                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
                 let walk = live.parked_walk.get_untracked().expect("walk started");
                 assert_eq!(walk.items.len(), 2);
                 assert_eq!(walk.cursor, 0);
@@ -18463,12 +20889,12 @@ Active phase 2/2 \"Verify & Push\" (0/2).
 
                 // 2. Strict mode: plain follow-up question passes through to ACP without moving cursor.
                 set_composer_plain_text(&live, "why does retry skip the timestamp?".into(), false);
-                assert!(!try_handle_parked_command(shell, 1, &live, false));
+                assert!(!try_handle_parked_command(shell, 1, &live, &[]));
                 assert_eq!(live.parked_walk.get_untracked().unwrap().cursor, 0);
 
                 // 3. `@rivet/q <note>` queues the item, records the answer under item 0, and advances to item 1.
                 set_composer_plain_text(&live, "@rivet/q write timestamp on retry".into(), false);
-                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
                 assert_eq!(live.parked_count.get_untracked(), 1);
                 let walk = live.parked_walk.get_untracked().expect("walk still active");
                 assert_eq!(walk.cursor, 1);
@@ -18479,7 +20905,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
 
                 // 4. `skip` marks item 1 skipped and finishes the walk with a summary notice.
                 set_composer_plain_text(&live, "skip".into(), false);
-                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
                 assert!(live.parked_walk.get_untracked().is_none());
                 assert_eq!(
                     live.parked_overlay.get_untracked(),
@@ -18488,13 +20914,13 @@ Active phase 2/2 \"Verify & Push\" (0/2).
 
                 // 5. `@rivet/q list` loads the persisted item and `@rivet/q clear` asks confirmation before truncating.
                 set_composer_plain_text(&live, "@rivet/q list".into(), false);
-                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
                 assert!(matches!(
                     live.parked_overlay.get_untracked(),
                     Some(ParkedOverlay::List { ref items }) if items.len() == 1
                 ));
                 set_composer_plain_text(&live, "@rivet/q clear".into(), false);
-                assert!(try_handle_parked_command(shell, 1, &live, false));
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
                 assert_eq!(
                     live.parked_overlay.get_untracked(),
                     Some(ParkedOverlay::ConfirmClear { count: 1 })
@@ -18589,7 +21015,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
                     attachments: signal(Vec::new()),
                     queued_prompts: signal(Vec::new()),
-                    queue_nav: signal(None),
+                    prompt_nav: signal(None),
                     supports_steering: signal(false),
                     force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -18614,7 +21040,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
-                    outage: OutageSignals::new(owner),
+                    outage: OutageSignals::in_current_owner(),
                 });
 
                 let mk_perm = |id: u64, tc_id: &str, title: &str| PermissionRequest {
@@ -18762,7 +21188,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
                     attachments: signal(Vec::new()),
                     queued_prompts: signal(Vec::new()),
-                    queue_nav: signal(None),
+                    prompt_nav: signal(None),
                     supports_steering: signal(false),
                     force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -18787,7 +21213,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
-                    outage: OutageSignals::new(owner),
+                    outage: OutageSignals::in_current_owner(),
                 });
 
                 let mk_elic = |id: u64, msg: &str| crate::acp::ElicitationRequest {
@@ -19207,7 +21633,7 @@ done
                     composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
                     attachments: signal(Vec::new()),
                     queued_prompts: signal(Vec::new()),
-                    queue_nav: signal(None),
+                    prompt_nav: signal(None),
                     supports_steering: signal(false),
                     force_dispatch_on_cancel: Rc::new(Cell::new(false)),
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
@@ -19232,7 +21658,7 @@ done
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
-                    outage: OutageSignals::new(owner),
+                    outage: OutageSignals::in_current_owner(),
                 });
 
                 // 1. Silent session/load (same session_id, zero replay chunks) keeps existing entries.
@@ -19335,6 +21761,389 @@ done
             })),
         }))
         .expect("reload resume/fallback semantics test passes");
+    }
+
+    #[test]
+    fn format_link_chip_label_summarizes_common_urls() {
+        assert_eq!(
+            format_link_chip_label("https://github.com/acme/rivet/pull/42/files?w=1#diff-abc"),
+            "PR #42"
+        );
+        assert_eq!(
+            format_link_chip_label("https://github.com/acme/rivet/issues/108#issuecomment-1"),
+            "Issue #108"
+        );
+        assert_eq!(
+            format_link_chip_label("https://linear.app/acme/issue/ENG-42/inline-link-chips"),
+            "ENG-42"
+        );
+        assert_eq!(
+            format_link_chip_label("http://localhost:3000/api/v1"),
+            "localhost:3000/api/v1"
+        );
+        assert_eq!(
+            format_link_chip_label("https://www.Example.com:443/docs/"),
+            "example.com/docs"
+        );
+        assert_eq!(format_link_chip_label("https://docs.rs/"), "docs.rs");
+        assert_eq!(
+            format_link_chip_label("https://docs.rs/nsh-core/0.6.1/nsh_core/element/struct.Text.html"),
+            "docs.rs/…/struct.Text.html"
+        );
+        let long_label = format_link_chip_label(
+            "https://example.org/a/b/c/super-long-article-slug-that-exceeds-thirty-two-characters",
+        );
+        assert!(long_label.chars().count() <= 32, "too long: {long_label}");
+        assert!(long_label.ends_with('…'), "expected ellipsis: {long_label}");
+    }
+
+    #[test]
+    fn find_urls_in_text_handles_boundaries_punctuation_and_code() {
+        let s = "Check (https://github.com/acme/rivet/pull/42), https://en.wikipedia.org/wiki/Rust_(programming_language). Skip [PR](https://github.com/acme/rivet/pull/9) and `https://code.example.com` and https://.";
+        let urls: Vec<&str> = find_urls_in_text(s).into_iter().map(|(a, b)| &s[a..b]).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://github.com/acme/rivet/pull/42",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+            ]
+        );
+        assert_eq!(
+            standalone_url("  https://example.com/path?a=1#b  "),
+            Some("https://example.com/path?a=1#b")
+        );
+        assert_eq!(standalone_url("see https://example.com"), None);
+        assert_eq!(standalone_url("https://"), None);
+    }
+
+    #[test]
+    fn detect_typed_link_trigger_on_whitespace_and_skips_partial_typing() {
+        // Still typing characters inside URL -> no trigger.
+        assert_eq!(
+            detect_typed_link_trigger("https://example.co", "https://example.com", Some(18)),
+            None
+        );
+        // Typing space finishes URL.
+        let t = detect_typed_link_trigger("see https://example.com/a", "see https://example.com/a ", Some(25))
+            .expect("space triggers link chip");
+        assert_eq!(t.url, "https://example.com/a");
+        assert_eq!((t.url_start, t.url_end, t.caret_after_ws), (4, 25, 26));
+
+        // Typing newline after parenthesized URL with trailing period trims punctuation cleanly.
+        let t2 = detect_typed_link_trigger(
+            "see (https://example.com/a).",
+            "see (https://example.com/a).\n",
+            Some(28),
+        )
+        .expect("newline triggers link chip");
+        assert_eq!(t2.url, "https://example.com/a");
+        assert_eq!((t2.url_start, t2.url_end, t2.caret_after_ws), (5, 26, 29));
+
+        // Typing space before an existing space disambiguates with caret_before.
+        let t3 = detect_typed_link_trigger(
+            "https://example.com world",
+            "https://example.com  world",
+            Some(19),
+        )
+        .expect("space before existing space triggers link chip");
+        assert_eq!(t3.url, "https://example.com");
+        assert_eq!((t3.url_start, t3.url_end, t3.caret_after_ws), (0, 19, 20));
+
+        // Markdown link syntax is preserved.
+        assert_eq!(
+            detect_typed_link_trigger("[doc](https://example.com)", "[doc](https://example.com) ", Some(26)),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_atomic_link_delete_removes_whole_chip_on_single_char_delete() {
+        let att = Attachment {
+            id: 1,
+            tag: "[↗ PR #42]".into(),
+            kind: AttachmentKind::Link {
+                url: "https://github.com/acme/rivet/pull/42".into(),
+            },
+        };
+        // Backspace at end of chip surrounded by spaces removes chip + collapses duplicate space.
+        let prev = "check [↗ PR #42] please";
+        let next = "check [↗ PR #42 please";
+        let caret = "check [↗ PR #42]".len();
+        assert_eq!(
+            detect_atomic_link_delete(prev, next, Some(caret), &[att.clone()]),
+            Some(("check please".to_owned(), 6))
+        );
+        // Backspace at end of chip at end of draft leaves preceding space intact.
+        let prev2 = "check [↗ PR #42]";
+        let next2 = "check [↗ PR #42";
+        assert_eq!(
+            detect_atomic_link_delete(prev2, next2, Some(prev2.len()), &[att.clone()]),
+            Some(("check ".to_owned(), 6))
+        );
+        // Normal backspace outside chip does not trigger atomic delete.
+        assert_eq!(
+            detect_atomic_link_delete("check [↗ PR #42] ok", "check [↗ PR #42] o", Some(19), &[att]),
+            None
+        );
+    }
+
+    #[test]
+    fn expand_link_tags_and_build_prompt_blocks_round_trip() {
+        let link1 = Attachment {
+            id: 1,
+            tag: "[↗ PR #42]".into(),
+            kind: AttachmentKind::Link {
+                url: "https://github.com/acme/rivet/pull/42".into(),
+            },
+        };
+        let link2 = Attachment {
+            id: 2,
+            tag: "[↗ ENG-9]".into(),
+            kind: AttachmentKind::Link {
+                url: "https://linear.app/acme/issue/ENG-9/chips".into(),
+            },
+        };
+        let note = Attachment {
+            id: 3,
+            tag: "[Note: spec]".into(),
+            kind: AttachmentKind::Note {
+                name: "spec".into(),
+                content: "Spec details".into(),
+            },
+        };
+        assert!(!link1.shows_in_strip());
+        assert!(note.shows_in_strip());
+
+        let attachments = vec![link1.clone(), link2.clone(), note.clone()];
+        let serialized = serialize_attachments(&attachments);
+        assert_eq!(deserialize_attachments(serialized), attachments);
+
+        let blocks = build_prompt_blocks(
+            "Compare [↗ PR #42] with [↗ ENG-9] and [↗ PR #42] using [Note: spec]",
+            &attachments,
+        );
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            PromptBlock::Text(t) => {
+                assert!(
+                    t.starts_with(
+                        "Compare https://github.com/acme/rivet/pull/42 with https://linear.app/acme/issue/ENG-9/chips and https://github.com/acme/rivet/pull/42 using [Note: spec]"
+                    ),
+                    "got: {t}"
+                );
+                assert!(t.contains("<rivet-note name=\"spec\">\nSpec details\n</rivet-note>"));
+            }
+            other => panic!("expected Text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{Root, RustCall, RustOp, ToJs},
+        };
+
+        #[component]
+        fn DummyHost() -> impl IntoElement {
+            view()
+        }
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(400.0), px(200.0)));
+        core.mount_root(&Root::new::<DummyHost>(|| ()));
+        core.commit().expect("mount");
+
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                let owner = Owner::detached();
+                let (live, text_sig, selection, force_sel) = owner.run(|| {
+                    let seg = ComposerSegment::new_text_in_current_owner(String::new());
+                    let text_sig = seg.text_signal();
+                    let selection = signal((0_usize, 0_usize));
+                    let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+                    let live = LiveAgent {
+                        owner,
+                        agent_name: signal("Claude".into()),
+                        harness: "claude".into(),
+                        cwd: "/tmp".into(),
+                        client: Rc::new(RefCell::new(None)),
+                        generation: Rc::new(Cell::new(1)),
+                        entries: signal(Vec::new()),
+                        tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                        permission: signal(None),
+                        permission_queue_len: signal(0),
+                        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                        question: signal(None),
+                        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                        pending_ask_input: Rc::new(RefCell::new(None)),
+                        turn_had_ask_tool: Rc::new(Cell::new(false)),
+                        turn_had_elicitation: Rc::new(Cell::new(false)),
+                        answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                        pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                        turn_pr_refreshed: Rc::new(Cell::new(false)),
+                        last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                        error: signal(None),
+                        composer_segments: signal(vec![seg]),
+                        attachments: signal(Vec::new()),
+                        queued_prompts: signal(Vec::new()),
+                        prompt_nav: signal(None),
+                        supports_steering: signal(false),
+                        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                        submit_pulse: signal((0, true)),
+                        pending_focus: signal(None),
+                        next_image_num: Rc::new(Cell::new(1)),
+                        status: signal(AgentStatus::Idle),
+                        model: signal(None),
+                        models: signal(None),
+                        modes: signal(None),
+                        usage: signal(None),
+                        applied_default_mode: Rc::new(Cell::new(false)),
+                        commands: signal(Vec::new()),
+                        follow_tail: Rc::new(Cell::new(true)),
+                        started_at_ms: 0.0,
+                        wave_played: Rc::new(Cell::new(true)),
+                        active_todo: signal(None),
+                        active_todo_expanded: signal(true),
+                        superseded_todos: signal(HashSet::new()),
+                        parked_walk: signal(None),
+                        parked_overlay: signal(None),
+                        parked_count: signal(0),
+                        pending_queue_clear: Rc::new(RefCell::new(None)),
+                        pending_reload: Rc::new(RefCell::new(None)),
+                        outage: OutageSignals::in_current_owner(),
+                    };
+                    (live, text_sig, selection, force_sel)
+                });
+                let active = ActiveInput {
+                    seg_id: live.composer_segments.with_untracked(|s| s[0].id),
+                    text: text_sig,
+                    selection,
+                    force_sel,
+                };
+
+                // 1. Pasting a standalone URL creates an inline chip with trailing space and no strip tile.
+                paste_text_into_composer(&live, Some(&active), "https://github.com/acme/rivet/pull/42");
+                assert_eq!(text_sig.get_untracked(), "[↗ PR #42] ");
+                assert_eq!(live.attachments.with_untracked(Vec::len), 1);
+                assert!(!live.attachments.with_untracked(|l| l.iter().any(Attachment::shows_in_strip)));
+
+                // 2. Pasting a different URL with the same label disambiguates to #2.
+                paste_text_into_composer(&live, Some(&active), "https://github.com/other/repo/pull/42");
+                assert_eq!(text_sig.get_untracked(), "[↗ PR #42] [↗ PR #42 #2] ");
+                assert_eq!(live.attachments.with_untracked(Vec::len), 2);
+
+                // 3. Typing a URL + space converts it inline via apply_link_aware_text_change.
+                let prev = text_sig.get_untracked();
+                let typed = format!("{prev}https://docs.rs/tokio");
+                let caret_u16 = utf16_of(&typed, typed.len()) as usize;
+                text_sig.set(typed.clone());
+                selection.set((caret_u16, caret_u16));
+                apply_link_aware_text_change(
+                    &live,
+                    text_sig,
+                    selection,
+                    force_sel,
+                    &typed,
+                    &format!("{typed} "),
+                    (caret_u16, caret_u16),
+                );
+                assert_eq!(
+                    text_sig.get_untracked(),
+                    "[↗ PR #42] [↗ PR #42 #2] [↗ docs.rs/tokio] "
+                );
+                assert_eq!(live.attachments.with_untracked(Vec::len), 3);
+
+                // 4. Backspacing the trailing space then backspacing the chip removes the whole chip & prunes attachment.
+                let before_bs = "[↗ PR #42] [↗ PR #42 #2] [↗ docs.rs/tokio]";
+                let after_bs = "[↗ PR #42] [↗ PR #42 #2] [↗ docs.rs/tokio";
+                let end_u16 = utf16_of(before_bs, before_bs.len()) as usize;
+                text_sig.set(before_bs.to_owned());
+                selection.set((end_u16, end_u16));
+                apply_link_aware_text_change(
+                    &live,
+                    text_sig,
+                    selection,
+                    force_sel,
+                    before_bs,
+                    after_bs,
+                    (end_u16, end_u16),
+                );
+                assert_eq!(text_sig.get_untracked(), "[↗ PR #42] [↗ PR #42 #2] ");
+                assert_eq!(live.attachments.with_untracked(Vec::len), 2);
+
+                // 5. Expanding prompt blocks recovers both original full URLs.
+                let blocks = build_prompt_blocks(&serialize_composer(&live), &live.attachments.get_untracked());
+                assert_eq!(
+                    blocks,
+                    vec![PromptBlock::Text(
+                        "https://github.com/acme/rivet/pull/42 https://github.com/other/repo/pull/42".into()
+                    )]
+                );
+
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("composer link chip flow passes");
+    }
+
+    #[test]
+    fn paint_tagged_text_renders_link_chip_pills_and_leaves_unknown_brackets_plain() {
+        use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root};
+
+        #[component]
+        fn LinkPillHost() -> impl IntoElement {
+            theme::provide();
+            let links = vec![(
+                "[↗ PR #42]".to_owned(),
+                "https://github.com/acme/rivet/pull/42".to_owned(),
+            )];
+            let opened: Rc<dyn Fn(String)> = Rc::new(|_| {});
+            view().child(paint_tagged_text(
+                "Review [↗ PR #42] and [not a link]",
+                13.0,
+                Some(20.0),
+                None,
+                &links,
+                Some(&opened),
+            ))
+        }
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(480.0), px(120.0)));
+        core.mount_root(&Root::new::<LinkPillHost>(|| ()));
+        let batch = core.commit().expect("mount paint_tagged_text");
+        let texts: Vec<_> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        let combined = texts.iter().find(|t| t.text.contains("[↗ PR #42]")).expect("text mounted");
+        assert!(combined.text.contains("[not a link]"));
+        let pill_span = combined
+            .spans
+            .iter()
+            .find(|s| {
+                let a = byte_of(&combined.text, s.start as usize);
+                let b = byte_of(&combined.text, s.end as usize);
+                &combined.text[a..b] == "[↗ PR #42]"
+            })
+            .expect("link chip span");
+        assert!(pill_span.style.background.is_some(), "link chip should have pill background");
+        assert!(!combined.links.is_empty(), "link chip should be pressable");
+        let plain_span = combined
+            .spans
+            .iter()
+            .find(|s| {
+                let a = byte_of(&combined.text, s.start as usize);
+                let b = byte_of(&combined.text, s.end as usize);
+                combined.text[a..b].contains("[not a link]")
+            })
+            .expect("plain bracket span");
+        assert!(plain_span.style.background.is_none(), "unknown bracket should stay plain");
     }
 
     #[test]
@@ -19451,5 +22260,597 @@ done
         assert_eq!(stall_65.detail.as_deref(), Some("Checking Google status…"));
         assert!(stall_65.can_reload);
         assert!(!stall_65.can_stop);
+    }
+
+    #[test]
+    fn tail_seek_mount_follows_culled_growth_when_idle_and_running() {
+        // 1. Idle session ("just sitting"): initial mount layout uses estimated height (4200),
+        //    jumps to 3500, then culled bottom views measure taller (4650) and resize_anchor
+        //    nudges y to 3550. Must keep snapping to the true bottom (3950), then settle to Idle.
+        let mut s = TailSeekState::new();
+        assert_eq!(s.seek, BottomSeek::Snap);
+        assert_eq!(s.on_viewport_layout(700.0, true, false).cmd, ScrollCmd::None);
+        let a1 = s.on_content_layout(4200.0, true, false);
+        assert_eq!(a1.cmd, ScrollCmd::SnapToEnd);
+        assert_eq!(a1.optimistic_y, Some(3500.0));
+
+        // Platform reports initial jump to 3500.
+        let (follow, a2) = s.on_scroll(3500.0, 4200.0, 700.0, true);
+        assert!(follow);
+        assert_eq!(a2.cmd, ScrollCmd::None);
+
+        // Unculling measures bottom text for real -> content grows 4200 -> 4650,
+        // and resize_anchor sends ScrollBy(+50) -> y = 3550 with ch = 4650.
+        let (follow, a3) = s.on_scroll(3550.0, 4650.0, 700.0, true);
+        assert!(follow, "resize_anchor ScrollBy must not clear follow_tail while snapping");
+        assert_eq!(a3.cmd, ScrollCmd::SnapToEnd);
+        assert_eq!(a3.optimistic_y, Some(3950.0));
+
+        // Platform jumps to 3950; quiet settle timeout transitions Snap -> Idle.
+        let (follow, _) = s.on_scroll(3950.0, 4650.0, 700.0, true);
+        assert!(follow);
+        let a4 = s.on_settle_timeout();
+        assert_eq!(a4.cmd, ScrollCmd::None);
+        assert_eq!(s.seek, BottomSeek::Idle);
+
+        // Once settled in Idle, expanding a tool card does not yank the viewport.
+        let a5 = s.on_content_layout(4900.0, true, false);
+        assert_eq!(a5.cmd, ScrollCmd::None);
+    }
+
+    #[test]
+    fn tail_seek_down_arrow_retargets_culled_growth_in_one_click() {
+        let mut s = TailSeekState::new();
+        s.on_viewport_layout(700.0, true, false);
+        s.on_content_layout(4200.0, true, false);
+        s.on_scroll(3500.0, 4200.0, 700.0, true);
+        s.on_settle_timeout();
+        assert_eq!(s.seek, BottomSeek::Idle);
+
+        // User scrolls up to top.
+        let (follow, _) = s.on_scroll(0.0, 4200.0, 700.0, true);
+        assert!(!follow);
+
+        // Clicks down-arrow button once.
+        let a0 = s.start_animate_to_bottom();
+        assert_eq!(a0.cmd, ScrollCmd::AnimateToEnd);
+        assert_eq!(s.seek, BottomSeek::Animate);
+
+        // First animation frames are far from max_y; must NOT clear follow_tail.
+        let (follow, a1) = s.on_scroll(400.0, 4200.0, 700.0, true);
+        assert!(follow);
+        assert_eq!(a1.cmd, ScrollCmd::None);
+
+        // Mid-animation, culled bottom text measures taller (4200 -> 4650): retargets!
+        let a2 = s.on_content_layout(4650.0, true, false);
+        assert_eq!(a2.cmd, ScrollCmd::AnimateToEnd);
+
+        // If on_scroll_end still lands short (4500 vs new 4900), keeps animating!
+        s.on_content_layout(4900.0, true, false);
+        let a3 = s.on_scroll_end(3950.0);
+        assert_eq!(a3.cmd, ScrollCmd::AnimateToEnd);
+
+        // Final on_scroll_end arrives at 4200 (4900 - 700): enters Snap settle window.
+        let a4 = s.on_scroll_end(4200.0);
+        assert_eq!(s.seek, BottomSeek::Snap);
+        assert_eq!(a4.arm_settle_ms, Some(BOTTOM_SEEK_SETTLE_MS));
+
+        // Any final paced view growing 4900 -> 4980 right after arrival still snaps!
+        let a5 = s.on_content_layout(4980.0, true, false);
+        assert_eq!(a5.cmd, ScrollCmd::SnapToEnd);
+        assert_eq!(a5.optimistic_y, Some(4280.0));
+    }
+
+    #[test]
+    fn tail_seek_cancels_on_user_drag_or_upward_wheel_but_not_resize_anchor_shrink() {
+        let mut s = TailSeekState::new();
+        s.on_viewport_layout(700.0, true, false);
+        s.on_content_layout(4200.0, true, false);
+        s.on_scroll(3500.0, 4200.0, 700.0, true);
+
+        // resize_anchor shifting y slightly upward while content height changed
+        // (e.g. estimated block above shrank while one below grew) must NOT cancel Snap.
+        let (follow, a) = s.on_scroll(3470.0, 4250.0, 700.0, true);
+        assert!(follow);
+        assert_eq!(s.seek, BottomSeek::Snap);
+        assert_eq!(a.cmd, ScrollCmd::SnapToEnd);
+
+        // Mouse wheel up with unchanged content height IMMEDIATELY cancels Snap & follow_tail.
+        let (follow, a) = s.on_scroll(3400.0, 4250.0, 700.0, true);
+        assert!(!follow);
+        assert_eq!(s.seek, BottomSeek::Idle);
+        assert!(a.cancel_timer);
+
+        // Trackpad/scrollbar drag during Animate immediately cancels seek and clears follow_tail.
+        let (follow, _) = s.on_scroll(0.0, 4250.0, 700.0, false);
+        assert!(!follow);
+        s.start_animate_to_bottom();
+        let (follow, _) = s.on_scroll(1200.0, 4250.0, 700.0, true);
+        assert!(follow);
+        assert_eq!(s.seek, BottomSeek::Animate);
+        let (follow, a) = s.on_scroll_drag_start(true);
+        assert!(!follow);
+        assert_eq!(s.seek, BottomSeek::Idle);
+        assert!(a.cancel_timer);
+    }
+
+    #[test]
+    fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click() {
+        use nsh_core::{
+            ApproxTextEngine, AttachmentAlignments, AttributedText, Command, Core, EventKind, EventPayload,
+            MountItem, Op, PayloadValue, TextEngine, TextLayout,
+            element::{JsEvent, Root, RustCall, RustOp, ToJs},
+        };
+        use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+        /// Simulates real platform text metrics (taller than `nsh-core`'s
+        /// `estimate_text` 1.2x heuristic used for culled offscreen text).
+        #[derive(Clone, Copy)]
+        struct TallerMeasuredTextEngine;
+
+        impl TextEngine for TallerMeasuredTextEngine {
+            type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                ApproxTextEngine.prepare(text)
+            }
+
+            fn prepare_aligned(&self, text: &AttributedText, alignments: &AttachmentAlignments) -> Self::Prepared {
+                ApproxTextEngine.prepare_aligned(text, alignments)
+            }
+
+            fn first_baseline(&self, prepared: &Self::Prepared, max_width: Points) -> Option<Points> {
+                ApproxTextEngine.first_baseline(prepared, max_width).map(|b| Points(b.0 * 1.45))
+            }
+
+            fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+                let sz = ApproxTextEngine.measure(prepared, max_width);
+                Size::new(sz.width, Points((sz.height.0 * 1.45).ceil()))
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                ApproxTextEngine.layout(prepared, size)
+            }
+        }
+
+        const IDLE_TAB_ID: u64 = 999_901;
+        const RUNNING_TAB_ID: u64 = 999_902;
+
+        thread_local! {
+            static ACTIVE_TAB: Cell<Option<Signal<u64>>> = const { Cell::new(None) };
+        }
+
+        fn make_long_live(tag: &str, status: AgentStatus, follow_tail: bool) -> LiveAgent {
+            let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+                create_root(|| {
+                    let mut list = Vec::new();
+                    for i in 0..24 {
+                        list.push(ThreadEntry {
+                            key: next_key(),
+                            kind: EntryKind::User {
+                                text: signal(format!("[{tag}] User turn {i}: please inspect module {i} and explain the behavior in detail.")),
+                                attachments: signal(Vec::new()),
+                                animate_in: signal(None),
+                            },
+                        });
+                        list.push(ThreadEntry {
+                            key: next_key(),
+                            kind: EntryKind::Assistant {
+                                text: signal(format!(
+                                    "[{tag}] Assistant reply {i}.\n\n[{tag}] Line two for turn {i} with enough prose to wrap across multiple lines in the transcript viewport so estimated culled text height differs meaningfully from real measured text height.\n\n[{tag}] Line three for turn {i} confirming the conclusion and final details."
+                                )),
+                                streaming: signal(false),
+                            },
+                        });
+                    }
+                    (
+                        signal(list),
+                        signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                        signal(Vec::new()),
+                        signal(None),
+                    )
+                })
+            });
+            LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries,
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments,
+                attachments,
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                prompt_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus,
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(status)),
+                model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(follow_tail)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(true)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
+            }
+        }
+
+        #[component]
+        fn TestHost() -> impl IntoElement {
+            theme::provide();
+            let shell = Shell {
+                settings: signal(Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![
+                    AgentTab {
+                        id: IDLE_TAB_ID,
+                        cwd: "/tmp".into(),
+                        program: "omp".into(),
+                        args: vec!["acp".into()],
+                        label: "idle".into(),
+                        command: "omp acp".into(),
+                        status: AgentStatus::Idle,
+                        session_id: None,
+                        daemon_session_id: None,
+                        model: None,
+                        prompt: None,
+                    },
+                    AgentTab {
+                        id: RUNNING_TAB_ID,
+                        cwd: "/tmp".into(),
+                        program: "omp".into(),
+                        args: vec!["acp".into()],
+                        label: "running".into(),
+                        command: "omp acp".into(),
+                        status: AgentStatus::Running,
+                        session_id: None,
+                        daemon_session_id: None,
+                        model: None,
+                        prompt: None,
+                    },
+                ]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            };
+            provide_context(shell);
+
+            SESSIONS.with(|s| {
+                // Start IDLE_TAB with follow_tail=false to verify switching back to it
+                // still lands at the bottom, and RUNNING_TAB with follow_tail=true + spinner.
+                s.borrow_mut().insert(IDLE_TAB_ID, make_long_live("idle", AgentStatus::Idle, false));
+                s.borrow_mut().insert(RUNNING_TAB_ID, make_long_live("running", AgentStatus::Running, true));
+            });
+
+            let active = signal(IDLE_TAB_ID);
+            ACTIVE_TAB.with(|c| c.set(Some(active)));
+
+            view().flex_1().child(each(
+                move || vec![active.get()],
+                |id| *id,
+                move |id, _| agent_view().tab(id.get_untracked() as u32).group(0).flex_1().into_element(),
+            ))
+        }
+
+        struct SimScroll {
+            id: u32,
+            y: f32,
+            content_h: f32,
+            viewport_h: f32,
+            applied: u32,
+            anim_target: Option<f32>,
+            pressable_views: HashSet<u32>,
+            view_sizes: HashMap<u32, Size<Points>>,
+        }
+
+        impl SimScroll {
+            fn new() -> Self {
+                Self {
+                    id: 0,
+                    y: 0.0,
+                    content_h: 0.0,
+                    viewport_h: 0.0,
+                    applied: 0,
+                    anim_target: None,
+                    pressable_views: HashSet::new(),
+                    view_sizes: HashMap::new(),
+                }
+            }
+
+            fn down_arrow_btn(&self) -> Option<u32> {
+                self.pressable_views.iter().copied().find(|id| {
+                    self.view_sizes.get(id).is_some_and(|sz| {
+                        (sz.width.0 - 30.0).abs() < 0.5 && (sz.height.0 - 30.0).abs() < 0.5
+                    })
+                })
+            }
+
+            fn max_y(&self) -> f32 {
+                (self.content_h - self.viewport_h).max(0.0)
+            }
+
+            fn scroll_payload(&self) -> EventPayload {
+                EventPayload::Map(vec![
+                    ("offset", PayloadValue::Point(point(px(0.0), px(self.y)))),
+                    ("contentSize", PayloadValue::Size(Size::new(px(720.0), px(self.content_h)))),
+                    ("size", PayloadValue::Size(Size::new(px(720.0), px(self.viewport_h)))),
+                    ("zoomScale", PayloadValue::Number(1.0)),
+                ])
+            }
+
+            fn apply_batch(&mut self, batch: &nsh_core::MountBatch, core: &mut Core<TallerMeasuredTextEngine>) -> bool {
+                let mut moved = false;
+                for item in &batch.items {
+                    match item {
+                        MountItem::Create { id, kind: nsh_core::ViewKind::Scroll } => {
+                            // The transcript scroll view is the first Scroll created per AgentView.
+                            if self.id == 0 {
+                                self.id = *id;
+                            }
+                        }
+                        MountItem::Delete { id } => {
+                            if *id == self.id {
+                                self.id = 0;
+                                self.y = 0.0;
+                                self.content_h = 0.0;
+                                self.viewport_h = 0.0;
+                                self.applied = 0;
+                                self.anim_target = None;
+                            }
+                            self.pressable_views.remove(id);
+                            self.view_sizes.remove(id);
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                self.pressable_views.insert(*id);
+                            } else {
+                                self.pressable_views.remove(id);
+                            }
+                        }
+                        MountItem::Frame { id, frame } => {
+                            self.view_sizes.insert(*id, frame.size);
+                            if *id == self.id {
+                                self.viewport_h = frame.size.height.0;
+                            }
+                        }
+                        MountItem::ScrollContent { id, size } if *id == self.id => {
+                            self.content_h = size.height.0;
+                        }
+                        MountItem::ScrollBy { id, dy, .. } if *id == self.id => {
+                            self.applied += 1;
+                            let max_y = self.max_y();
+                            self.y = (self.y + dy.0).clamp(0.0, max_y);
+                            if let Some(t) = self.anim_target.as_mut() {
+                                *t = (*t + dy.0).clamp(0.0, max_y);
+                            }
+                            moved = true;
+                        }
+                        MountItem::Command { id, command: Command::ScrollTo { y, animated, .. } } if *id == self.id => {
+                            self.applied += 1;
+                            let target = y.0.clamp(0.0, self.max_y());
+                            if *animated {
+                                self.anim_target = Some(target);
+                            } else {
+                                self.anim_target = None;
+                                self.y = target;
+                                moved = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if moved && self.id != 0 {
+                    core.set_scroll_offset(self.id, point(px(0.0), px(self.y)), self.applied);
+                    let payload = self.scroll_payload();
+                    let _ = core.component_event(self.id, EventKind::Scroll, &payload);
+                }
+                moved
+            }
+
+            fn pump(&mut self, core: &mut Core<TallerMeasuredTextEngine>) {
+                let mut events = Vec::new();
+                for _ in 0..40 {
+                    core.begin_mount_turn();
+                    let batch = core.commit();
+                    let mut activity = false;
+                    if let Some(ref b) = batch {
+                        activity |= self.apply_batch(b, core);
+                    }
+                    events.clear();
+                    core.take_events(&mut events);
+                    for ev in events.drain(..) {
+                        if let JsEvent::Event(id, kind, payload) = ev {
+                            let _ = core.component_event(id, kind, &payload);
+                            activity = true;
+                        }
+                    }
+                    // Step an animated scroll in 3 frames, then emit ScrollEnd.
+                    if let Some(target) = self.anim_target {
+                        let next_y = if (target - self.y).abs() <= 1.0 {
+                            self.anim_target = None;
+                            target
+                        } else {
+                            self.y + (target - self.y) * 0.45
+                        };
+                        self.y = next_y;
+                        core.set_scroll_offset(self.id, point(px(0.0), px(self.y)), self.applied);
+                        let payload = self.scroll_payload();
+                        let _ = core.component_event(self.id, EventKind::Scroll, &payload);
+                        if self.anim_target.is_none() {
+                            let end_payload = EventPayload::Scroll(point(px(0.0), px(self.y)));
+                            let _ = core.component_event(self.id, EventKind::ScrollEnd, &end_payload);
+                        }
+                        activity = true;
+                    }
+                    if !activity && !core.has_paced_mounts() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut core = Core::new(TallerMeasuredTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<TestHost>(|| ()));
+        let mut sim = SimScroll::new();
+
+        // 1. Opening IDLE tab: must land ALL the way at the real measured bottom
+        //    even though culled bottom text expands when measured for real.
+        let initial_batch = core.commit().expect("initial mount commits");
+        sim.apply_batch(&initial_batch, &mut core);
+        let initial_estimated_h = sim.content_h;
+        sim.pump(&mut core);
+        assert!(
+            sim.content_h > initial_estimated_h + 20.0,
+            "expected culled bottom text to grow when measured for real: initial={}, final={}",
+            initial_estimated_h,
+            sim.content_h
+        );
+        assert!(sim.content_h > sim.viewport_h * 2.0, "expected tall scrollable transcript, got ch={} vh={}", sim.content_h, sim.viewport_h);
+        assert!(
+            (sim.max_y() - sim.y).abs() <= 1.0,
+            "idle tab switch must scroll all the way to the bottom: y={}, max_y={}, ch={}, vh={}",
+            sim.y,
+            sim.max_y(),
+            sim.content_h,
+            sim.viewport_h
+        );
+        assert!(sim.down_arrow_btn().is_none(), "down-arrow button must be hidden once settled at bottom");
+
+        // 2. Scroll to top, append fresh never-measured messages far below the viewport,
+        //    then click the down-arrow button ONCE: must retarget mid-animation and reach
+        //    the true bottom in a single click.
+        sim.y = 0.0;
+        core.set_scroll_offset(sim.id, point(px(0.0), px(0.0)), sim.applied);
+        let payload = sim.scroll_payload();
+        let _ = core.component_event(sim.id, EventKind::Scroll, &payload);
+        sim.pump(&mut core);
+        core.apply(Op::Rust(RustOp {
+            call: 10,
+            run: RustCall::Op(Box::new(|_| {
+                let live = SESSIONS
+                    .with(|s| s.borrow().get(&IDLE_TAB_ID).cloned())
+                    .expect("idle session");
+                for i in 100..112 {
+                    append_assistant(
+                        &live,
+                        format!(
+                            "Fresh unmeasured reply {i}.\n\nExtra paragraph {i} long enough to wrap across multiple lines so its real measured height exceeds nsh-core's culled text estimate.\n\nClosing line for {i}."
+                        ),
+                    );
+                }
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("append unmeasured replies");
+        sim.pump(&mut core);
+        let pre_click_estimated_h = sim.content_h;
+        let btn = sim.down_arrow_btn().expect("down-arrow button should appear when scrolled to top");
+        assert!(core.component_event(btn, EventKind::Press, &EventPayload::None));
+        sim.pump(&mut core);
+        assert!(
+            sim.content_h > pre_click_estimated_h + 20.0,
+            "expected newly appended culled text to grow during down-arrow scroll: pre={}, post={}",
+            pre_click_estimated_h,
+            sim.content_h
+        );
+        assert!(
+            (sim.max_y() - sim.y).abs() <= 1.0,
+            "single down-arrow click must scroll all the way to the bottom: y={}, max_y={}, ch={}, vh={}",
+            sim.y,
+            sim.max_y(),
+            sim.content_h,
+            sim.viewport_h
+        );
+
+        // 3. Switch to RUNNING tab (with spinner loader): must also land all the way at the bottom.
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                ACTIVE_TAB.with(|c| c.get().expect("active signal").set(RUNNING_TAB_ID));
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("switch tab");
+        let switch_batch = core.commit().expect("tab switch commits");
+        sim.apply_batch(&switch_batch, &mut core);
+        let running_estimated_h = sim.content_h;
+        sim.pump(&mut core);
+        assert!(
+            sim.content_h > running_estimated_h + 20.0,
+            "expected running tab culled text to grow when measured: initial={}, final={}",
+            running_estimated_h,
+            sim.content_h
+        );
+        assert!(sim.content_h > sim.viewport_h * 2.0);
+        assert!(
+            (sim.max_y() - sim.y).abs() <= 1.0,
+            "running tab switch with spinner must scroll all the way to the bottom: y={}, max_y={}, ch={}, vh={}",
+            sim.y,
+            sim.max_y(),
+            sim.content_h,
+            sim.viewport_h
+        );
+
+        // Clean up session state.
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 2,
+            run: RustCall::Op(Box::new(|_| {
+                close(IDLE_TAB_ID);
+                close(RUNNING_TAB_ID);
+                ACTIVE_TAB.with(|c| c.set(None));
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
     }
 }

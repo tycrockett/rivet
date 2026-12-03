@@ -1073,7 +1073,11 @@ impl Shell {
     pub fn open_agent(&self, cwd: String, spec: crate::acp::CommandSpec) -> u64 {
         let id = self.adopt_agent(cwd.clone(), spec.program, spec.args, spec.label, spec.display, None);
         let new_column = self.opens_new_column();
+        let here = cwd == self.directory_untracked();
         self.columns.update(|c| c.entry(cwd).or_default().add(id, new_column));
+        if here {
+            self.focus_pending.set(true);
+        }
         id
     }
 
