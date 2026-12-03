@@ -358,17 +358,17 @@ mod tests {
         let t = build(&serde_json::from_str(json).unwrap());
         assert_eq!(t.xterm.background, 0x14171d);
         assert_eq!(t.xterm.foreground, 0xd8ddf0);
-        assert_eq!(t.xterm.cursor, 0x818cf8);
-        assert_eq!(t.vars.accent, 0x818cf8);
-        assert_eq!(t.vars.info, 0xcfa558);
-        assert_eq!(t.vars.success, 0x8eb596);
+        assert_eq!(t.xterm.cursor, 0x5b61ee);
+        assert_eq!(t.vars.accent, 0x5b61ee);
+        assert_eq!(t.vars.info, 0x6fa17b);
+        assert_eq!(t.vars.success, 0x6fa17b);
         assert_eq!(t.chrome(), 0x12141a);
-        assert_eq!(t.xterm.ansi[1], 0xdc6f7a);
-        assert_eq!(t.xterm.ansi[2], 0x8eb596);
-        assert_eq!(t.xterm.ansi[3], 0xcfa558);
-        assert_eq!(t.xterm.ansi[4], 0x818cf8);
-        assert_eq!(t.xterm.ansi[5], 0xa89cf2);
-        assert_eq!(t.xterm.ansi[6], 0x84ae9a);
+        assert_eq!(t.xterm.ansi[1], 0xcf5967);
+        assert_eq!(t.xterm.ansi[2], 0x6fa17b);
+        assert_eq!(t.xterm.ansi[3], 0xc4923e);
+        assert_eq!(t.xterm.ansi[4], 0x5b61ee);
+        assert_eq!(t.xterm.ansi[5], 0x8f7ee8);
+        assert_eq!(t.xterm.ansi[6], 0x659780);
     }
 
     #[test]
@@ -390,6 +390,6 @@ mod tests {
         let all = available();
         assert_eq!(all.len(), THEMES.len());
         assert_eq!(all[0].id, "forge-pi");
-        assert_eq!(all[0].accent, 0x818cf8);
+        assert_eq!(all[0].accent, 0x5b61ee);
     }
 }
