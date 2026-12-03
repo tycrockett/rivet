@@ -7,7 +7,10 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+use serde::{Deserialize, Serialize};
 
 use crate::{agent_tab::RIVET_COMMAND_PREFIX, git};
 
@@ -39,6 +42,7 @@ pub enum QCommand {
     List,
     Plan,
     Clear,
+    Resume,
     Add(String),
     WalkQueueCurrent,
     WalkSkip,
@@ -53,13 +57,13 @@ pub enum WalkDraftAction {
     End,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WalkAnswer {
     Queued(String),
     Skipped,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkItem {
     pub raw: String,
     pub answer: Option<WalkAnswer>,
@@ -67,7 +71,7 @@ pub struct WalkItem {
 
 pub const WALK_FOCUS_TAG: &str = "q-item";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkState {
     pub items: Vec<WalkItem>,
     pub cursor: usize,
@@ -95,6 +99,30 @@ impl WalkState {
 
     pub fn current(&self) -> Option<&WalkItem> {
         self.items.get(self.cursor)
+    }
+
+    pub fn has_unanswered(&self) -> bool {
+        self.items.iter().any(|item| item.answer.is_none())
+    }
+
+    /// Returns `(current_1based, total)` when the walk still has unanswered items,
+    /// for showing a compact `resume q · cur/total` pill while paused.
+    pub fn badge_progress(&self) -> Option<(usize, usize)> {
+        if self.items.is_empty() || !self.has_unanswered() {
+            return None;
+        }
+        Some((self.cursor.min(self.items.len() - 1) + 1, self.items.len()))
+    }
+
+    fn normalized(mut self) -> Option<Self> {
+        if self.items.is_empty() {
+            return None;
+        }
+        self.cursor = self.cursor.min(self.items.len() - 1);
+        if self.last_sent_cursor.is_some_and(|i| i >= self.items.len()) {
+            self.last_sent_cursor = None;
+        }
+        Some(self)
     }
 
     /// Returns a `<q-item>...</q-item>` semantic block identifying the currently
@@ -152,11 +180,289 @@ impl WalkState {
 #[cfg(test)]
 thread_local! {
     static TEST_QUEUE_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_WALK_STORE_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub fn set_test_queue_root(root: Option<PathBuf>) {
     TEST_QUEUE_ROOT.with(|cell| *cell.borrow_mut() = root);
+}
+
+#[cfg(test)]
+pub fn set_test_walk_store_path(path: Option<PathBuf>) {
+    TEST_WALK_STORE_PATH.with(|cell| *cell.borrow_mut() = path);
+}
+
+const WALK_STORE_FILE: &str = "parked-walks.json";
+const WALK_STORE_VERSION: u32 = 1;
+const MAX_SAVED_WALKS: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+pub struct WalkSessionKey<'a> {
+    pub session_id: Option<&'a str>,
+    pub daemon_session_id: Option<&'a str>,
+    pub cwd: &'a str,
+}
+
+impl<'a> WalkSessionKey<'a> {
+    fn sid(self) -> Option<&'a str> {
+        self.session_id.filter(|s| !s.is_empty())
+    }
+
+    fn did(self) -> Option<&'a str> {
+        self.daemon_session_id.filter(|s| !s.is_empty())
+    }
+
+    fn has_id(self) -> bool {
+        self.sid().is_some() || self.did().is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWalk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_session_id: Option<String>,
+    pub cwd: String,
+    pub active: bool,
+    pub updated_at_ms: u64,
+    pub state: WalkState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumedWalk {
+    pub state: WalkState,
+    pub same_session: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WalkStore {
+    version: u32,
+    walks: Vec<SavedWalk>,
+}
+
+impl Default for WalkStore {
+    fn default() -> Self {
+        Self {
+            version: WALK_STORE_VERSION,
+            walks: Vec::new(),
+        }
+    }
+}
+
+fn walk_store_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(p) = TEST_WALK_STORE_PATH.with(|cell| cell.borrow().clone()) {
+            return Some(p);
+        }
+        return TEST_QUEUE_ROOT.with(|cell| cell.borrow().as_ref().map(|root| root.join(WALK_STORE_FILE)));
+    }
+    #[cfg(not(test))]
+    {
+        Some(crate::settings::data_dir().join(WALK_STORE_FILE))
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_walk_store(path: &Path) -> WalkStore {
+    let Ok(text) = fs::read_to_string(path) else {
+        return WalkStore::default();
+    };
+    let Ok(store) = serde_json::from_str::<WalkStore>(&text) else {
+        return WalkStore::default();
+    };
+    if store.version != WALK_STORE_VERSION {
+        return WalkStore::default();
+    }
+    store
+}
+
+fn write_walk_store(path: &Path, store: &WalkStore) {
+    let write = path
+        .parent()
+        .map(fs::create_dir_all)
+        .transpose()
+        .and_then(|_| {
+            let tmp = path.with_extension("json.tmp");
+            fs::write(&tmp, serde_json::to_string_pretty(store).unwrap_or_default())?;
+            fs::rename(&tmp, path)
+        });
+    if let Err(err) = write {
+        eprintln!("rivet: could not save parked walk state: {err}");
+    }
+}
+
+fn matches_session_strict(entry: &SavedWalk, key: WalkSessionKey<'_>) -> bool {
+    let entry_sid = entry.session_id.as_deref().filter(|s| !s.is_empty());
+    let entry_did = entry.daemon_session_id.as_deref().filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (key.sid(), entry_sid) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (key.did(), entry_did) {
+        return a == b;
+    }
+    false
+}
+
+fn matches_session_or_unkeyed(entry: &SavedWalk, key: WalkSessionKey<'_>) -> bool {
+    if key.has_id() {
+        matches_session_strict(entry, key)
+    } else {
+        let entry_sid = entry.session_id.as_deref().filter(|s| !s.is_empty());
+        let entry_did = entry.daemon_session_id.as_deref().filter(|s| !s.is_empty());
+        entry_sid.is_none() && entry_did.is_none() && entry.cwd == key.cwd
+    }
+}
+
+/// Persists `state` for the session identified by `key`.
+/// `active = true` marks the walk for automatic restoration on Rivet restart;
+/// `active = false` keeps it paused on disk so `@rivet/q resume` can reopen it.
+pub fn save_walk(key: WalkSessionKey<'_>, state: &WalkState, active: bool) {
+    let Some(path) = walk_store_path() else {
+        return;
+    };
+    let Some(state) = state.clone().normalized() else {
+        return;
+    };
+    let mut store = read_walk_store(&path);
+    let mut merged_sid = key.sid().map(str::to_owned);
+    let mut merged_did = key.did().map(str::to_owned);
+    store.walks.retain(|entry| {
+        if matches_session_or_unkeyed(entry, key) {
+            if merged_sid.is_none() {
+                merged_sid = entry.session_id.clone().filter(|s| !s.is_empty());
+            }
+            if merged_did.is_none() {
+                merged_did = entry.daemon_session_id.clone().filter(|s| !s.is_empty());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    store.walks.insert(
+        0,
+        SavedWalk {
+            session_id: merged_sid,
+            daemon_session_id: merged_did,
+            cwd: key.cwd.to_owned(),
+            active,
+            updated_at_ms: now_unix_ms(),
+            state,
+        },
+    );
+    store.walks.truncate(MAX_SAVED_WALKS);
+    write_walk_store(&path, &store);
+}
+
+/// Loads the saved walk strictly matching `key`'s `session_id` or `daemon_session_id`.
+/// Never falls back to another session in the same `cwd`.
+pub fn load_session_walk(key: WalkSessionKey<'_>) -> Option<SavedWalk> {
+    if !key.has_id() {
+        return None;
+    }
+    let path = walk_store_path()?;
+    let store = read_walk_store(&path);
+    let mut found = store.walks.into_iter().find(|e| matches_session_strict(e, key))?;
+    found.state = found.state.normalized()?;
+    Some(found)
+}
+
+/// Backfills newly known `session_id` or updated `daemon_session_id` onto an existing
+/// saved walk for this session without altering its `active` flag or walk state.
+pub fn rebind_session_walk(key: WalkSessionKey<'_>) {
+    if !key.has_id() {
+        return;
+    }
+    let Some(path) = walk_store_path() else {
+        return;
+    };
+    let mut store = read_walk_store(&path);
+    let Some(pos) = store.walks.iter().position(|e| matches_session_strict(e, key)) else {
+        return;
+    };
+    let mut changed = false;
+    let entry = &mut store.walks[pos];
+    if let Some(sid) = key.sid() {
+        if entry.session_id.as_deref() != Some(sid) {
+            entry.session_id = Some(sid.to_owned());
+            changed = true;
+        }
+    }
+    if let Some(did) = key.did() {
+        if entry.daemon_session_id.as_deref() != Some(did) {
+            entry.daemon_session_id = Some(did.to_owned());
+            changed = true;
+        }
+    }
+    if changed {
+        let mut idx = 0;
+        store.walks.retain(|e| {
+            let keep = idx == pos || !matches_session_strict(e, key);
+            idx += 1;
+            keep
+        });
+        write_walk_store(&path, &store);
+    }
+}
+
+/// Finds the best saved walk to resume for `key`: prefers this session's own saved walk,
+/// falling back to the most recent saved walk in the same `cwd` that is not currently
+/// active in another open tab (`excluded_active_sessions`).
+pub fn load_resumable_walk(
+    key: WalkSessionKey<'_>,
+    excluded_active_sessions: &[(Option<String>, Option<String>)],
+) -> Option<ResumedWalk> {
+    let path = walk_store_path()?;
+    let store = read_walk_store(&path);
+    if let Some(entry) = store.walks.iter().find(|e| matches_session_or_unkeyed(e, key)) {
+        if let Some(state) = entry.state.clone().normalized() {
+            return Some(ResumedWalk {
+                state,
+                same_session: true,
+            });
+        }
+    }
+    let is_excluded = |entry: &SavedWalk| {
+        excluded_active_sessions.iter().any(|(sid, did)| {
+            let other = WalkSessionKey {
+                session_id: sid.as_deref(),
+                daemon_session_id: did.as_deref(),
+                cwd: &entry.cwd,
+            };
+            other.has_id() && matches_session_strict(entry, other)
+        })
+    };
+    let fallback = store
+        .walks
+        .into_iter()
+        .find(|e| e.cwd == key.cwd && !is_excluded(e))?;
+    let state = fallback.state.normalized()?;
+    Some(ResumedWalk {
+        state,
+        same_session: false,
+    })
+}
+
+/// Removes any persisted walk for `key` (e.g., when the user dismisses the paused walk pill).
+pub fn delete_session_walk(key: WalkSessionKey<'_>) {
+    let Some(path) = walk_store_path() else {
+        return;
+    };
+    let mut store = read_walk_store(&path);
+    let before = store.walks.len();
+    store.walks.retain(|e| !matches_session_or_unkeyed(e, key));
+    if store.walks.len() != before {
+        write_walk_store(&path, &store);
+    }
 }
 
 /// Resolves the branch-scoped queue file path matching `~/.claude/skills/q/SKILL.md`.
@@ -390,6 +696,7 @@ pub fn parse_command(input: &str, in_walk: bool) -> Option<QCommand> {
         "list" => Some(QCommand::List),
         "plan" => Some(QCommand::Plan),
         "clear" => Some(QCommand::Clear),
+        "resume" => Some(QCommand::Resume),
         _ => Some(QCommand::Add(arg.to_owned())),
     }
 }
@@ -688,6 +995,12 @@ mod tests {
         assert_eq!(parse_command("@rivet/q list", false), Some(QCommand::List));
         assert_eq!(parse_command("@rivet/q plan", false), Some(QCommand::Plan));
         assert_eq!(parse_command("@rivet/q clear", false), Some(QCommand::Clear));
+        assert_eq!(parse_command("@rivet/q resume", false), Some(QCommand::Resume));
+        assert_eq!(parse_command("@rivet/q resume", true), Some(QCommand::Resume));
+        assert_eq!(
+            parse_command("@rivet/q resume the polling loop", false),
+            Some(QCommand::Add("resume the polling loop".into()))
+        );
         assert_eq!(
             parse_command("@rivet/q clear the stale flags", false),
             Some(QCommand::Add("clear the stale flags".into()))
@@ -904,5 +1217,80 @@ mod tests {
             pasted.take_focus_block().as_deref(),
             Some("<q-item>2/2: Single line</q-item>")
         );
+    }
+
+    #[test]
+    fn walk_store_persists_rebinds_and_resumes_with_cwd_fallback() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rivet-walk-store-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let store_path = tmp_dir.join("parked-walks.json");
+        set_test_walk_store_path(Some(store_path.clone()));
+
+        let mut walk = WalkState::new(vec!["Item A".into(), "Item B".into(), "Item C".into()], false);
+        assert_eq!(walk.record_and_advance(WalkAnswer::Queued("fix A".into())), None);
+        assert!(walk.take_focus_block().is_some());
+        assert_eq!(walk.cursor, 1);
+        assert_eq!(walk.last_sent_cursor, Some(1));
+
+        // 1. Save with only daemon_session_id (before ACP Ready provides session_id).
+        let before_ready = WalkSessionKey {
+            session_id: None,
+            daemon_session_id: Some("acp-1"),
+            cwd: "/tmp/repo-a",
+        };
+        save_walk(before_ready, &walk, true);
+        let loaded = load_session_walk(before_ready).expect("loaded by daemon_session_id");
+        assert!(loaded.active);
+        assert_eq!(loaded.state, walk);
+
+        // 2. Rebind once Ready supplies session_id, then match after acpd restart (new daemon id).
+        let after_ready = WalkSessionKey {
+            session_id: Some("sess-1"),
+            daemon_session_id: Some("acp-1"),
+            cwd: "/tmp/repo-a",
+        };
+        rebind_session_walk(after_ready);
+        let after_acpd_restart = WalkSessionKey {
+            session_id: Some("sess-1"),
+            daemon_session_id: Some("acp-99"),
+            cwd: "/tmp/repo-a",
+        };
+        let restored = load_session_walk(after_acpd_restart).expect("loaded by session_id");
+        assert!(restored.active);
+        assert_eq!(restored.state.cursor, 1);
+        assert_eq!(restored.state.items[0].answer, Some(WalkAnswer::Queued("fix A".into())));
+
+        // 3. Another session in the same cwd does NOT auto-restore via strict load_session_walk.
+        let other_tab = WalkSessionKey {
+            session_id: Some("sess-2"),
+            daemon_session_id: Some("acp-2"),
+            cwd: "/tmp/repo-a",
+        };
+        assert!(load_session_walk(other_tab).is_none());
+
+        // 4. Explicit resume skips walks active in other open tabs, but falls back once not excluded.
+        let excluded = vec![(Some("sess-1".into()), Some("acp-1".into()))];
+        assert!(load_resumable_walk(other_tab, &excluded).is_none());
+        let fallback = load_resumable_walk(other_tab, &[]).expect("cwd fallback resume");
+        assert!(!fallback.same_session);
+        assert_eq!(fallback.state.cursor, 1);
+
+        // 5. Same-session resume prefers the session's own walk.
+        save_walk(after_ready, &walk, false);
+        let same = load_resumable_walk(after_ready, &[]).expect("same session resume");
+        assert!(same.same_session);
+        assert_eq!(same.state.cursor, 1);
+        assert!(!load_session_walk(after_ready).unwrap().active);
+
+        // 6. Deleting removes only this session's entry.
+        delete_session_walk(after_ready);
+        assert!(load_session_walk(after_ready).is_none());
+        assert!(load_resumable_walk(other_tab, &[]).is_none());
+
+        set_test_walk_store_path(None);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

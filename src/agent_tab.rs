@@ -48,7 +48,7 @@ use crate::{
     git,
     icons::{self, ToolIcon},
     outage::{self, OutageSeverity, Provider, ProviderCheckState, ProviderIncident, SessionOutageSignal},
-    parked_queue::{self, ParkedItem, QCommand, WalkAnswer, WalkDraftAction, WalkState},
+    parked_queue::{self, ParkedItem, QCommand, WalkAnswer, WalkDraftAction, WalkSessionKey, WalkState},
     state::{AgentStatus, Select, Shell},
     terminals,
     theme,
@@ -1037,6 +1037,8 @@ struct LiveAgent {
     superseded_todos: Signal<HashSet<u64>>,
     /// Active sticky `@rivet/q` walk rendered as a borderless top extension of the composer.
     parked_walk: Signal<Option<WalkState>>,
+    /// Compact `(current_1based, total)` summary for a paused mid-walk saved for this session.
+    paused_walk_badge: Signal<Option<(usize, usize)>>,
     /// Transient `@rivet/q` composer header (`list`, `clear` confirmation, session picker, or one-line notice).
     parked_overlay: Signal<Option<ParkedOverlay>>,
     /// Open item count in this branch's `~/.claude/queue` file.
@@ -1911,6 +1913,7 @@ pub fn start(
                 active_todo_expanded: owner.run(|| signal(true)),
                 superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -1918,6 +1921,7 @@ pub fn start(
                 outage: OutageSignals::new(owner),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
+            restore_persisted_walk(shell, id, &live, false);
             refresh_parked_count_async(live.clone());
             spawn_event_loop(shell, id, live, 1, rx);
         }
@@ -1976,6 +1980,7 @@ pub fn start(
                         active_todo_expanded: owner.run(|| signal(true)),
                         superseded_todos: owner.run(|| signal(HashSet::new())),
                         parked_walk: owner.run(|| signal(None)),
+                        paused_walk_badge: owner.run(|| signal(None)),
                         parked_overlay: owner.run(|| signal(None)),
                         parked_count: owner.run(|| signal(0)),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -1984,6 +1989,9 @@ pub fn start(
                     },
                 )
             });
+            if let Some(live) = SESSIONS.with(|s| s.borrow().get(&id).cloned()) {
+                restore_persisted_walk(shell, id, &live, false);
+            }
         }
     }
 }
@@ -2086,6 +2094,7 @@ pub fn attach(
         active_todo_expanded: owner.run(|| signal(true)),
         superseded_todos: owner.run(|| signal(HashSet::new())),
         parked_walk: owner.run(|| signal(None)),
+        paused_walk_badge: owner.run(|| signal(None)),
         parked_overlay: owner.run(|| signal(None)),
         parked_count: owner.run(|| signal(0)),
         pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -2093,6 +2102,7 @@ pub fn attach(
         outage: OutageSignals::new(owner),
     };
 
+    restore_persisted_walk(shell, id, &live, false);
     refresh_parked_count_async(live.clone());
 
     live.model.set(snapshot.model.clone());
@@ -3346,6 +3356,14 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     _ => None,
                 })
             });
+            let prev_session_id = shell
+                .agent(id)
+                .and_then(|a| a.session_id)
+                .filter(|s| !s.is_empty());
+            let session_changed = reload_fresh_fallback
+                || prev_session_id
+                    .as_deref()
+                    .is_some_and(|prev| prev != session_id.as_str());
             shell.update_agent(id, |a| {
                 a.status = AgentStatus::Idle;
                 a.session_id = Some(session_id);
@@ -3357,6 +3375,19 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                     a.prompt = replayed_prompt;
                 }
             });
+            if live.parked_walk.with_untracked(Option::is_some) {
+                if session_changed {
+                    live.parked_walk.update(|w| {
+                        if let Some(state) = w.as_mut() {
+                            state.from_paste = true;
+                            state.last_sent_cursor = None;
+                        }
+                    });
+                }
+                persist_active_walk(shell, id, live);
+            } else {
+                restore_persisted_walk(shell, id, live, false);
+            }
             if !live.client().is_some_and(|c| c.is_daemon()) {
                 dispatch_next_queued(shell, id, live);
             }
@@ -3708,6 +3739,140 @@ fn refresh_parked_count_async(live: LiveAgent) {
     });
 }
 
+fn walk_session_ids(shell: Shell, id: u64) -> (Option<String>, Option<String>) {
+    shell
+        .agent(id)
+        .map(|tab| (tab.session_id, tab.daemon_session_id))
+        .unwrap_or((None, None))
+}
+
+fn persist_active_walk(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(state) = live.parked_walk.get_untracked() else {
+        return;
+    };
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    parked_queue::save_walk(key, &state, true);
+    live.paused_walk_badge.set(None);
+}
+
+fn pause_active_walk(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(state) = live.parked_walk.get_untracked() else {
+        return;
+    };
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    parked_queue::save_walk(key, &state, false);
+    live.parked_walk.set(None);
+    live.paused_walk_badge.set(state.badge_progress());
+}
+
+/// Restores a persisted `@rivet/q` walk for tab `id`'s session.
+/// When `replace_existing` is true (e.g., switching sessions via `@rivet/resume`),
+/// replaces any open walk with the target session's active walk (or `None`).
+fn restore_persisted_walk(shell: Shell, id: u64, live: &LiveAgent, replace_existing: bool) {
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    if !replace_existing && live.parked_walk.with_untracked(Option::is_some) {
+        persist_active_walk(shell, id, live);
+        return;
+    }
+    match parked_queue::load_session_walk(key) {
+        Some(saved) if saved.active => {
+            parked_queue::rebind_session_walk(key);
+            live.parked_walk.set(Some(saved.state));
+            live.paused_walk_badge.set(None);
+        }
+        Some(saved) => {
+            parked_queue::rebind_session_walk(key);
+            if replace_existing {
+                live.parked_walk.set(None);
+            }
+            live.paused_walk_badge.set(saved.state.badge_progress());
+        }
+        None => {
+            if replace_existing {
+                live.parked_walk.set(None);
+            }
+            live.paused_walk_badge.set(None);
+        }
+    }
+}
+
+fn other_active_walk_sessions(shell: Shell, id: u64) -> Vec<(Option<String>, Option<String>)> {
+    let active_ids: Vec<u64> = SESSIONS.with(|s| {
+        s.borrow()
+            .iter()
+            .filter_map(|(&tab_id, live)| {
+                (tab_id != id && live.parked_walk.with_untracked(Option::is_some)).then_some(tab_id)
+            })
+            .collect()
+    });
+    if active_ids.is_empty() {
+        return Vec::new();
+    }
+    shell.agents.with_untracked(|agents| {
+        agents
+            .iter()
+            .filter(|a| active_ids.contains(&a.id))
+            .map(|a| (a.session_id.clone(), a.daemon_session_id.clone()))
+            .collect()
+    })
+}
+
+fn resume_parked_walk(shell: Shell, id: u64, live: &LiveAgent) {
+    if live.parked_walk.with_untracked(Option::is_some) {
+        live.parked_overlay.set(None);
+        return;
+    }
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    let excluded = other_active_walk_sessions(shell, id);
+    let Some(mut resumed) = parked_queue::load_resumable_walk(key, &excluded) else {
+        live.parked_overlay
+            .set(Some(ParkedOverlay::Notice("No walk to resume.".into())));
+        return;
+    };
+    resumed.state.last_sent_cursor = None;
+    if !resumed.same_session {
+        resumed.state.from_paste = true;
+    }
+    if !resumed.state.has_unanswered() {
+        resumed.state.expanded = true;
+    }
+    live.parked_overlay.set(None);
+    live.paused_walk_badge.set(None);
+    live.parked_walk.set(Some(resumed.state));
+    persist_active_walk(shell, id, live);
+}
+
+fn dismiss_paused_walk(shell: Shell, id: u64, live: &LiveAgent) {
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    parked_queue::delete_session_walk(key);
+    live.paused_walk_badge.set(None);
+}
+
 fn latest_walk_source(live: &LiveAgent) -> Option<String> {
     live.entries.with_untracked(|entries| {
         entries
@@ -3781,7 +3946,7 @@ fn confirm_clear_parked(live: &LiveAgent) {
 }
 
 fn start_parked_plan(shell: Shell, id: u64, live: &LiveAgent) {
-    live.parked_walk.set(None);
+    pause_active_walk(shell, id, live);
     live.parked_overlay.set(None);
     if live.status.get_untracked() == AgentStatus::Exited {
         live.parked_overlay
@@ -3851,6 +4016,7 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
                         state.expanded = !state.expanded;
                     }
                 });
+                persist_active_walk(shell, id, live);
                 return true;
             }
             let from_paste = pasted.is_some();
@@ -3863,7 +4029,9 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
                 open_parked_list(live);
             } else {
                 live.parked_overlay.set(None);
+                live.paused_walk_badge.set(None);
                 live.parked_walk.set(Some(WalkState::new(items, from_paste)));
+                persist_active_walk(shell, id, live);
             }
         }
         QCommand::List => {
@@ -3878,6 +4046,9 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
             } else {
                 live.parked_overlay.set(Some(ParkedOverlay::ConfirmClear { count }));
             }
+        }
+        QCommand::Resume => {
+            resume_parked_walk(shell, id, live);
         }
         QCommand::Plan => {
             start_parked_plan(shell, id, live);
@@ -3901,10 +4072,11 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
                     }
                 });
                 if let Some(n) = done_count {
-                    live.parked_walk.set(None);
+                    pause_active_walk(shell, id, live);
                     live.parked_overlay
                         .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
                 } else {
+                    persist_active_walk(shell, id, live);
                     live.parked_overlay.set(None);
                 }
             } else {
@@ -3932,10 +4104,11 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
                 }
             });
             if let Some(n) = done_count {
-                live.parked_walk.set(None);
+                pause_active_walk(shell, id, live);
                 live.parked_overlay
                     .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
             } else {
+                persist_active_walk(shell, id, live);
                 live.parked_overlay.set(None);
             }
         }
@@ -3947,15 +4120,16 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
                 }
             });
             if let Some(n) = done_count {
-                live.parked_walk.set(None);
+                pause_active_walk(shell, id, live);
                 live.parked_overlay
                     .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
             } else {
+                persist_active_walk(shell, id, live);
                 live.parked_overlay.set(None);
             }
         }
         QCommand::WalkEnd => {
-            live.parked_walk.set(None);
+            pause_active_walk(shell, id, live);
             live.parked_overlay.set(None);
         }
     }
@@ -4054,6 +4228,7 @@ fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Option<String
         // The resumed session replays its own transcript; nothing of this one carries over.
         clear_transcript_for_reload(live);
         live.usage.set(None);
+        restore_persisted_walk(shell, id, live, true);
     }
     live.parked_overlay.set(Some(ParkedOverlay::Notice(
         if resumed { RESUMING_NOTICE } else { RELOADING_NOTICE }.into(),
@@ -4072,6 +4247,11 @@ fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Option<String
             if let Some(did) = client.daemon_session_id() {
                 let did = did.to_owned();
                 shell.update_agent(id, |a| a.daemon_session_id = Some(did));
+                if live.parked_walk.with_untracked(Option::is_some) {
+                    persist_active_walk(shell, id, live);
+                } else {
+                    restore_persisted_walk(shell, id, live, false);
+                }
             }
             live.supports_steering.set(client.supports_steering());
             if client.is_daemon() {
@@ -4245,7 +4425,16 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     if text.is_empty() && attachments.is_empty() {
         return;
     }
+    let sent_cursor_before = live
+        .parked_walk
+        .with_untracked(|w| w.as_ref().and_then(|s| s.last_sent_cursor));
     let text = prepend_walk_focus_if_needed(live, text);
+    let sent_cursor_after = live
+        .parked_walk
+        .with_untracked(|w| w.as_ref().and_then(|s| s.last_sent_cursor));
+    if sent_cursor_before != sent_cursor_after {
+        persist_active_walk(shell, id, live);
+    }
     if live
         .parked_overlay
         .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(_))))
@@ -13870,8 +14059,55 @@ fn parked_queue_header(
                 }
                 ParkedOverlay::List { items } => {
                     let live_plan = live.clone();
+                    let live_resume = live.clone();
+                    let can_resume_walk =
+                        walk_sig.with(Option::is_none) && live.paused_walk_badge.with(Option::is_some);
                     let count = items.len();
                     let mut list = view().w_full().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).gap(px(8.0));
+                    let mut actions = view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .flex_shrink_0();
+                    if can_resume_walk {
+                        actions = actions.child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || resume_parked_walk(shell, id, &live_resume))
+                                .child(
+                                    text("resume")
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted()),
+                                ),
+                        );
+                    }
+                    actions = actions
+                        .child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || start_parked_plan(shell, id, &live_plan))
+                                .child(
+                                    text("plan")
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted()),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    overlay_sig.set(Some(ParkedOverlay::ConfirmClear { count }))
+                                })
+                                .child(text("clear").text_size(px(11.5)).text_color(faint())),
+                        )
+                        .child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || overlay_sig.set(None))
+                                .child(text("×").text_size(px(13.0)).text_color(faint())),
+                        );
                     list = list.child(
                         view()
                             .w_full()
@@ -13885,38 +14121,7 @@ fn parked_queue_header(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(faint()),
                             )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_shrink_0()
-                                    .child(
-                                        view()
-                                            .cursor_pointer()
-                                            .on_press(move || start_parked_plan(shell, id, &live_plan))
-                                            .child(
-                                                text("plan")
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(muted()),
-                                            ),
-                                    )
-                                    .child(
-                                        view()
-                                            .cursor_pointer()
-                                            .on_press(move || {
-                                                overlay_sig.set(Some(ParkedOverlay::ConfirmClear { count }))
-                                            })
-                                            .child(text("clear").text_size(px(11.5)).text_color(faint())),
-                                    )
-                                    .child(
-                                        view()
-                                            .cursor_pointer()
-                                            .on_press(move || overlay_sig.set(None))
-                                            .child(text("×").text_size(px(13.0)).text_color(faint())),
-                                    ),
-                            ),
+                            .child(actions),
                     );
                     for (idx, item) in items.into_iter().enumerate() {
                         let live_rm = live.clone();
@@ -14086,6 +14291,7 @@ fn parked_queue_header(
             if let Some(action) = pending_action {
                 header_row = header_row.child(walk_action_badge(action));
             }
+            let live_expand = live.clone();
             let mut body = view()
                 .w_full()
                 .px(px(10.0))
@@ -14099,6 +14305,7 @@ fn parked_queue_header(
                             state.expanded = true;
                         }
                     });
+                    persist_active_walk(shell, id, &live_expand);
                 })
                 .child(header_row);
             if let Some(ans) = item.answer.as_ref() {
@@ -14143,6 +14350,7 @@ fn parked_queue_header(
                     item_row = item_row.child(walk_action_badge(action));
                 }
             }
+            let live_click = live.clone();
             let mut row = view()
                 .w_full()
                 .gap(px(3.0))
@@ -14157,6 +14365,7 @@ fn parked_queue_header(
                             }
                         }
                     });
+                    persist_active_walk(shell, id, &live_click);
                 })
                 .child(item_row);
             if let Some(ans) = item.answer.as_ref() {
@@ -14200,7 +14409,7 @@ fn rivet_commands(in_walk: bool) -> Vec<SlashCommand> {
         cmd(
             "q",
             "Park an item for later, or walk a list one item at a time",
-            Some("[description | list | plan | clear]"),
+            Some("[description | list | plan | clear | resume]"),
         ),
         cmd("reload", "Restart session to reload MCP servers and agent config", None),
         cmd("resume", "Pick a saved session in this directory to resume", None),
@@ -14243,6 +14452,7 @@ fn composer(
     let status = live.status;
     let question = live.question;
     let parked_walk = live.parked_walk;
+    let paused_walk_badge = live.paused_walk_badge;
     let parked_overlay = live.parked_overlay;
     let parked_count = live.parked_count;
     let submit_pulse = live.submit_pulse;
@@ -14471,6 +14681,7 @@ fn composer(
                         state.expanded = false;
                     }
                 });
+                persist_active_walk(shell, id, &esc_live);
             } else if esc_live.active_todo_expanded.get_untracked()
                 && esc_live
                     .active_todo
@@ -14534,6 +14745,8 @@ fn composer(
     };
     let parked_header_live = live.clone();
     let parked_chip_live = live.clone();
+    let resume_chip_live = live.clone();
+    let dismiss_chip_live = live.clone();
     let stop_live = live;
 
     let has_draft = move || composer_has_draft(segments, attachments);
@@ -14568,7 +14781,9 @@ fn composer(
             && segments.with(|segs| {
                 segs.len() == 1
                     && match &segs[0].kind {
-                        ComposerSegmentKind::Text { text } => text.with(|t| parse_session_command(t).is_some()),
+                        ComposerSegmentKind::Text { text } => text.with(|t| {
+                            parse_session_command(t).is_some() || parked_queue::parse_command(t, false).is_some()
+                        }),
                         ComposerSegmentKind::Block { .. } => false,
                     }
             })
@@ -15242,6 +15457,52 @@ fn composer(
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if active { rgb(FG) } else { muted() }),
+                                    ),
+                            )
+                        }))
+                        .child(dynamic(move || {
+                            if parked_walk.with(Option::is_some) {
+                                return None;
+                            }
+                            let (cur, total) = paused_walk_badge.get()?;
+                            let live_resume = resume_chip_live.clone();
+                            let live_dismiss = dismiss_chip_live.clone();
+                            Some(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .rounded_full()
+                                    .bg(rgba(0xffffff1a))
+                                    .child(
+                                        view()
+                                            .pl_2()
+                                            .pr_1()
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .hover(|s| s.bg(rgba(0xffffff24)))
+                                            .cursor_pointer()
+                                            .on_press(move || resume_parked_walk(shell, id, &live_resume))
+                                            .child(
+                                                text(format!("resume q · {cur}/{total}"))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(muted()),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .pl(px(2.0))
+                                            .pr_2()
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .hover(|s| s.bg(rgba(0xffffff24)))
+                                            .cursor_pointer()
+                                            .on_press(move || dismiss_paused_walk(shell, id, &live_dismiss))
+                                            .child(
+                                                text("×")
+                                                    .text_size(px(10.5))
+                                                    .text_color(faint()),
+                                            ),
                                     ),
                             )
                         })),
@@ -19192,6 +19453,7 @@ Which loader style do you want on the card?
                     active_todo_expanded: owner.run(|| signal(true)),
                     superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
+                    paused_walk_badge: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -19644,6 +19906,7 @@ Which loader style do you want on the card?
                 active_todo_expanded: owner.run(|| signal(true)),
                 superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -19845,6 +20108,7 @@ Which loader style do you want on the card?
                 active_todo_expanded: owner.run(|| signal(false)),
                 superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -20031,6 +20295,7 @@ Which loader style do you want on the card?
                 active_todo_expanded: owner.run(|| signal(false)),
                 superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -20414,6 +20679,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     active_todo_expanded: owner.run(|| signal(true)),
                     superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
+                    paused_walk_badge: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -20514,6 +20780,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     active_todo_expanded: owner.run(|| signal(true)),
                     superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
+                    paused_walk_badge: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -20676,6 +20943,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     active_todo_expanded: owner.run(|| signal(true)),
                     superseded_todos: owner.run(|| signal(HashSet::new())),
                     parked_walk: owner.run(|| signal(None)),
+                    paused_walk_badge: owner.run(|| signal(None)),
                     parked_overlay: owner.run(|| signal(None)),
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -20896,6 +21164,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         active_todo_expanded: signal(true),
                         superseded_todos: signal(HashSet::new()),
                         parked_walk: signal(None),
+                        paused_walk_badge: signal(None),
                         parked_overlay: signal(None),
                         parked_count: signal(0),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -21224,6 +21493,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         active_todo_expanded: signal(true),
                         superseded_todos: signal(HashSet::new()),
                         parked_walk: signal(None),
+                        paused_walk_badge: signal(None),
                         parked_overlay: signal(None),
                         parked_count: signal(0),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -21377,6 +21647,241 @@ Active phase 2/2 \"Verify & Push\" (0/2).
     }
 
     #[test]
+    fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
+        use nsh_core::{
+            ApproxTextEngine, Core, Op,
+            element::{RustCall, RustOp, ToJs},
+        };
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "rivet-agent-q-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let tmp_root_run = tmp_root.clone();
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                parked_queue::set_test_queue_root(Some(tmp_root_run.clone()));
+                let owner = Owner::detached();
+                let make_live = |cwd: &str| {
+                    owner.run(|| LiveAgent {
+                        owner,
+                        agent_name: signal("Claude".into()),
+                        harness: "claude".into(),
+                        cwd: cwd.into(),
+                        client: Rc::new(RefCell::new(None)),
+                        generation: Rc::new(Cell::new(1)),
+                        entries: signal(vec![ThreadEntry {
+                            key: 1,
+                            kind: EntryKind::Assistant {
+                                text: signal(
+                                    "- Fix retry in `src/retry.rs:42`\n- Drop stale flag\n- Clean up old cache".into(),
+                                ),
+                                streaming: signal(false),
+                            },
+                        }]),
+                        tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                        permission: signal(None),
+                        permission_queue_len: signal(0),
+                        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                        question: signal(None),
+                        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                        pending_ask_input: Rc::new(RefCell::new(None)),
+                        turn_had_ask_tool: Rc::new(Cell::new(false)),
+                        turn_had_elicitation: Rc::new(Cell::new(false)),
+                        answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                        pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                        turn_pr_refreshed: Rc::new(Cell::new(false)),
+                        last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                        error: signal(None),
+                        composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                        attachments: signal(Vec::new()),
+                        queued_prompts: signal(Vec::new()),
+                        prompt_nav: signal(None),
+                        supports_steering: signal(false),
+                        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                        submit_pulse: signal((0, true)),
+                        pending_focus: signal(None),
+                        next_image_num: Rc::new(Cell::new(1)),
+                        status: signal(AgentStatus::Idle),
+                        model: signal(None),
+                        models: signal(None),
+                        modes: signal(None),
+                        usage: signal(None),
+                        applied_default_mode: Rc::new(Cell::new(false)),
+                        commands: signal(Vec::new()),
+                        follow_tail: Rc::new(Cell::new(true)),
+                        started_at_ms: 0.0,
+                        wave_played: Rc::new(Cell::new(true)),
+                        active_todo: signal(None),
+                        active_todo_expanded: signal(true),
+                        superseded_todos: signal(HashSet::new()),
+                        parked_walk: signal(None),
+                        paused_walk_badge: signal(None),
+                        parked_overlay: signal(None),
+                        parked_count: signal(0),
+                        pending_queue_clear: Rc::new(RefCell::new(None)),
+                        pending_reload: Rc::new(RefCell::new(None)),
+                        outage: OutageSignals::in_current_owner(),
+                    })
+                };
+                let shell = owner.run(|| Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(vec![crate::state::AgentTab {
+                        id: 1,
+                        cwd: "/tmp/persist-repo".into(),
+                        program: "claude".into(),
+                        args: Vec::new(),
+                        label: "Claude".into(),
+                        command: "claude".into(),
+                        status: AgentStatus::Idle,
+                        session_id: Some("sess-persist-1".into()),
+                        daemon_session_id: Some("acp-persist-1".into()),
+                        model: None,
+                        prompt: None,
+                    }]),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+
+                let live = make_live("/tmp/persist-repo");
+
+                // 1. Start a walk, queue item 0, advance to item 1, and mark item 1 focus sent.
+                set_composer_plain_text(&live, "@rivet/q".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                set_composer_plain_text(&live, "@q write retry timestamp".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                let _ = prepend_walk_focus_if_needed(&live, "is this flag still used?".into());
+                persist_active_walk(shell, 1, &live);
+
+                // 2. Simulate a Rivet restart (brand new LiveAgent) while walk is active:
+                //    auto-restores exact cursor, answers, and last_sent_cursor.
+                let restarted = make_live("/tmp/persist-repo");
+                restore_persisted_walk(shell, 1, &restarted, false);
+                let restored_walk = restarted.parked_walk.get_untracked().expect("walk auto-restored");
+                assert_eq!(restored_walk.cursor, 1);
+                assert_eq!(restored_walk.items.len(), 3);
+                assert_eq!(
+                    restored_walk.items[0].answer,
+                    Some(WalkAnswer::Queued("write retry timestamp".into()))
+                );
+                assert_eq!(restored_walk.last_sent_cursor, Some(1));
+                assert_eq!(restarted.paused_walk_badge.get_untracked(), None);
+
+                // 3. Exit with `@end`: pauses walk on disk and shows `resume q · 2/3` badge.
+                set_composer_plain_text(&restarted, "@end".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &restarted, &[]));
+                assert!(restarted.parked_walk.get_untracked().is_none());
+                assert_eq!(restarted.paused_walk_badge.get_untracked(), Some((2, 3)));
+
+                // 4. Restarting while paused does NOT auto-open walk, but restores the resume badge.
+                let restarted_paused = make_live("/tmp/persist-repo");
+                restore_persisted_walk(shell, 1, &restarted_paused, false);
+                assert!(restarted_paused.parked_walk.get_untracked().is_none());
+                assert_eq!(restarted_paused.paused_walk_badge.get_untracked(), Some((2, 3)));
+
+                // 5. `@rivet/q resume` brings it back at item 2/3 and clears `last_sent_cursor`
+                //    so the next message re-anchors `<q-item>`.
+                set_composer_plain_text(&restarted_paused, "@rivet/q resume".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+                let resumed = restarted_paused.parked_walk.get_untracked().expect("walk resumed");
+                assert_eq!(resumed.cursor, 1);
+                assert_eq!(resumed.last_sent_cursor, None);
+                assert!(!resumed.from_paste);
+                assert_eq!(restarted_paused.paused_walk_badge.get_untracked(), None);
+
+                // 6. Fresh-session Ready fallback keeps the active walk open and flips `from_paste = true`.
+                apply_event(
+                    shell,
+                    1,
+                    &restarted_paused,
+                    AcpEvent::Ready {
+                        session_id: "sess-fresh-fallback".into(),
+                        agent_name: Some("Claude".into()),
+                        model: None,
+                        models: None,
+                        modes: None,
+                    },
+                );
+                let after_fallback = restarted_paused
+                    .parked_walk
+                    .get_untracked()
+                    .expect("walk survives fresh session fallback");
+                assert!(after_fallback.from_paste);
+                assert_eq!(after_fallback.cursor, 1);
+
+                // 7. Finish the remaining items: badge stays None, yet `@rivet/q resume` still
+                //    reopens the completed walk expanded so the user can revisit any item.
+                set_composer_plain_text(&restarted_paused, "@skip".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+                set_composer_plain_text(&restarted_paused, "@skip".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+                assert!(restarted_paused.parked_walk.get_untracked().is_none());
+                assert_eq!(restarted_paused.paused_walk_badge.get_untracked(), None);
+
+                set_composer_plain_text(&restarted_paused, "@rivet/q resume".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+                let reopened = restarted_paused
+                    .parked_walk
+                    .get_untracked()
+                    .expect("completed walk reopened");
+                assert!(reopened.expanded);
+                assert_eq!(reopened.items.len(), 3);
+
+                // 8. Pause then dismiss removes the saved walk so `@rivet/q resume` reports none.
+                set_composer_plain_text(&restarted_paused, "@end".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+                dismiss_paused_walk(shell, 1, &restarted_paused);
+                // Also remove the pre-fallback entry so cwd fallback finds nothing.
+                parked_queue::delete_session_walk(WalkSessionKey {
+                    session_id: Some("sess-persist-1"),
+                    daemon_session_id: Some("acp-persist-1"),
+                    cwd: "/tmp/persist-repo",
+                });
+                set_composer_plain_text(&restarted_paused, "@rivet/q resume".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+                assert!(restarted_paused.parked_walk.get_untracked().is_none());
+                assert_eq!(
+                    restarted_paused.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::Notice("No walk to resume.".into()))
+                );
+
+                parked_queue::set_test_queue_root(None);
+                let _ = std::fs::remove_dir_all(&tmp_root_run);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("parked q persistence and resume test passes");
+    }
+
+    #[test]
     fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
         use nsh_core::{
             ApproxTextEngine, Core, Op,
@@ -21476,6 +21981,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     active_todo_expanded: signal(true),
                     superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
                     parked_overlay: signal(None),
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -21649,6 +22155,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     active_todo_expanded: signal(true),
                     superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
                     parked_overlay: signal(None),
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -22130,6 +22637,7 @@ done
                     active_todo_expanded: signal(true),
                     superseded_todos: signal(HashSet::new()),
                     parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
                     parked_overlay: signal(None),
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -22484,6 +22992,7 @@ done
                         active_todo_expanded: signal(true),
                         superseded_todos: signal(HashSet::new()),
                         parked_walk: signal(None),
+                        paused_walk_badge: signal(None),
                         parked_overlay: signal(None),
                         parked_count: signal(0),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
@@ -22973,6 +23482,7 @@ done
                 active_todo_expanded: owner.run(|| signal(true)),
                 superseded_todos: owner.run(|| signal(HashSet::new())),
                 parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
                 parked_overlay: owner.run(|| signal(None)),
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
