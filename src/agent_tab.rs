@@ -16829,9 +16829,9 @@ mod tests {
 
         let mut warnings = Vec::new();
         let values = vec![
-            (Arc::from("fg"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0xdce1ea)))),
-            (Arc::from("accent"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0xe89149)))),
-            (Arc::from("info"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0x5ce1e6)))),
+            (Arc::from("fg"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0xd8ddf0)))),
+            (Arc::from("accent"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0x818cf8)))),
+            (Arc::from("info"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0xcfa558)))),
             (Arc::from("intensity"), nsh_core::shader::UniformValue::from(1.0_f32)),
             (Arc::from("phase"), nsh_core::shader::UniformValue::from(123.4_f32)),
         ];
