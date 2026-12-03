@@ -12817,20 +12817,26 @@ fn request_segment_focus(live: &LiveAgent, seg_id: u64, offset: Option<u32>) {
 fn clear_composer(live: &LiveAgent, focus: bool) {
     let mut keep_id = None;
     let owner = live.owner;
-    live.composer_segments.update(|segs| {
-        if let Some(last) = segs.pop() {
-            if let ComposerSegmentKind::Text { text } = last.kind {
-                text.set(String::new());
-                keep_id = Some(last.id);
-                segs.clear();
-                segs.push(last);
-                return;
+    batch(|| {
+        let mut reset_text: Option<Signal<String>> = None;
+        live.composer_segments.update(|segs| {
+            if let Some(last) = segs.pop() {
+                if let ComposerSegmentKind::Text { text } = last.kind {
+                    reset_text = Some(text);
+                    keep_id = Some(last.id);
+                    segs.clear();
+                    segs.push(last);
+                    return;
+                }
             }
+            segs.clear();
+            let fresh = ComposerSegment::new_text(owner, String::new());
+            keep_id = Some(fresh.id);
+            segs.push(fresh);
+        });
+        if let Some(text) = reset_text {
+            text.set(String::new());
         }
-        segs.clear();
-        let fresh = ComposerSegment::new_text(owner, String::new());
-        keep_id = Some(fresh.id);
-        segs.push(fresh);
     });
     if focus {
         if let Some(id) = keep_id {
@@ -12867,20 +12873,27 @@ fn set_composer_plain_text(live: &LiveAgent, text_val: String, focus_end: bool) 
     }
     let end_u16 = utf16_of(&text_val, text_val.len());
     let mut keep_id = None;
-    live.composer_segments.update(|segs| {
-        if let Some(last) = segs.pop() {
-            if let ComposerSegmentKind::Text { text } = last.kind {
-                text.set(text_val);
-                keep_id = Some(last.id);
-                segs.clear();
-                segs.push(last);
-                return;
+    batch(|| {
+        let mut reuse_text: Option<(Signal<String>, String)> = None;
+        let mut text_val = Some(text_val);
+        live.composer_segments.update(|segs| {
+            if let Some(last) = segs.pop() {
+                if let ComposerSegmentKind::Text { text } = last.kind {
+                    reuse_text = Some((text, text_val.take().unwrap_or_default()));
+                    keep_id = Some(last.id);
+                    segs.clear();
+                    segs.push(last);
+                    return;
+                }
             }
+            segs.clear();
+            let fresh = ComposerSegment::new_text(owner, text_val.take().unwrap_or_default());
+            keep_id = Some(fresh.id);
+            segs.push(fresh);
+        });
+        if let Some((text, val)) = reuse_text {
+            text.set(val);
         }
-        segs.clear();
-        let fresh = ComposerSegment::new_text(owner, text_val);
-        keep_id = Some(fresh.id);
-        segs.push(fresh);
     });
     if focus_end {
         if let Some(id) = keep_id {
@@ -12897,26 +12910,40 @@ fn transform_text_to_semantic_block(live: &LiveAgent, seg_id: u64, trigger: Sema
     // regardless of whether `each` mounts synchronously or on flush.
     request_segment_focus(live, block_id, Some(0));
     let mut transformed = false;
-    live.composer_segments.update(|segs| {
-        let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
-            return;
-        };
-        let ComposerSegmentKind::Text { text } = segs[idx].kind else {
-            return;
-        };
-        transformed = true;
-        let is_last = idx + 1 == segs.len();
-        if !trigger.before.is_empty() {
-            text.set(trigger.before);
-            segs.insert(idx + 1, block);
-            if !trigger.after.is_empty() || is_last {
-                segs.insert(idx + 2, ComposerSegment::new_text(owner, trigger.after));
+    batch(|| {
+        let mut update_text: Option<(Signal<String>, String)> = None;
+        let mut parts = Some((trigger.before, trigger.after));
+        let mut block = Some(block);
+        live.composer_segments.update(|segs| {
+            let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
+                return;
+            };
+            let ComposerSegmentKind::Text { text } = segs[idx].kind else {
+                return;
+            };
+            let Some((before, after)) = parts.take() else {
+                return;
+            };
+            let Some(block) = block.take() else {
+                return;
+            };
+            transformed = true;
+            let is_last = idx + 1 == segs.len();
+            if !before.is_empty() {
+                update_text = Some((text, before));
+                segs.insert(idx + 1, block);
+                if !after.is_empty() || is_last {
+                    segs.insert(idx + 2, ComposerSegment::new_text(owner, after));
+                }
+            } else if !after.is_empty() || is_last {
+                update_text = Some((text, after));
+                segs.insert(idx, block);
+            } else {
+                segs[idx] = block;
             }
-        } else if !trigger.after.is_empty() || is_last {
-            text.set(trigger.after);
-            segs.insert(idx, block);
-        } else {
-            segs[idx] = block;
+        });
+        if let Some((text, next_val)) = update_text {
+            text.set(next_val);
         }
     });
     if !transformed {
@@ -12926,38 +12953,44 @@ fn transform_text_to_semantic_block(live: &LiveAgent, seg_id: u64, trigger: Sema
 
 fn remove_semantic_block(live: &LiveAgent, block_id: u64) {
     let mut focus_target: Option<(u64, Option<u32>)> = None;
-    live.composer_segments.update(|segs| {
-        let Some(idx) = segs.iter().position(|s| s.id == block_id) else {
-            return;
-        };
-        if !matches!(segs[idx].kind, ComposerSegmentKind::Block { .. }) {
-            return;
-        }
-        let prev_text = idx.checked_sub(1).and_then(|p| match &segs[p].kind {
-            ComposerSegmentKind::Text { text } => Some((segs[p].id, *text)),
-            ComposerSegmentKind::Block { .. } => None,
-        });
-        let next_text = segs.get(idx + 1).and_then(|s| match &s.kind {
-            ComposerSegmentKind::Text { text } => Some((s.id, *text)),
-            ComposerSegmentKind::Block { .. } => None,
-        });
-        match (prev_text, next_text) {
-            (Some((prev_id, prev_sig)), Some((_, next_sig))) => {
-                let left = prev_sig.get_untracked();
-                let right = next_sig.get_untracked();
-                let join_u16 = utf16_of(&left, left.len());
-                prev_sig.set(format!("{left}{right}"));
-                segs.drain(idx..=idx + 1);
-                focus_target = Some((prev_id, Some(join_u16)));
+    batch(|| {
+        let mut merge_text: Option<(Signal<String>, String)> = None;
+        live.composer_segments.update(|segs| {
+            let Some(idx) = segs.iter().position(|s| s.id == block_id) else {
+                return;
+            };
+            if !matches!(segs[idx].kind, ComposerSegmentKind::Block { .. }) {
+                return;
             }
-            _ => {
-                segs.remove(idx);
-                if let Some(prev) = idx.checked_sub(1).and_then(|p| segs.get(p)) {
-                    focus_target = Some((prev.id, None));
-                } else if let Some(next) = segs.get(idx) {
-                    focus_target = Some((next.id, Some(0)));
+            let prev_text = idx.checked_sub(1).and_then(|p| match &segs[p].kind {
+                ComposerSegmentKind::Text { text } => Some((segs[p].id, *text)),
+                ComposerSegmentKind::Block { .. } => None,
+            });
+            let next_text = segs.get(idx + 1).and_then(|s| match &s.kind {
+                ComposerSegmentKind::Text { text } => Some((s.id, *text)),
+                ComposerSegmentKind::Block { .. } => None,
+            });
+            match (prev_text, next_text) {
+                (Some((prev_id, prev_sig)), Some((_, next_sig))) => {
+                    let left = prev_sig.get_untracked();
+                    let right = next_sig.get_untracked();
+                    let join_u16 = utf16_of(&left, left.len());
+                    merge_text = Some((prev_sig, format!("{left}{right}")));
+                    segs.drain(idx..=idx + 1);
+                    focus_target = Some((prev_id, Some(join_u16)));
+                }
+                _ => {
+                    segs.remove(idx);
+                    if let Some(prev) = idx.checked_sub(1).and_then(|p| segs.get(p)) {
+                        focus_target = Some((prev.id, None));
+                    } else if let Some(next) = segs.get(idx) {
+                        focus_target = Some((next.id, Some(0)));
+                    }
                 }
             }
+        });
+        if let Some((prev_sig, merged)) = merge_text {
+            prev_sig.set(merged);
         }
     });
     if let Some((target_id, offset)) = focus_target {
@@ -14749,7 +14782,7 @@ fn composer(
     let dismiss_chip_live = live.clone();
     let stop_live = live;
 
-    let has_draft = move || composer_has_draft(segments, attachments);
+    let has_draft = computed(move || composer_has_draft(segments, attachments));
     let walk_action = computed(move || {
         if !parked_walk.with(Option::is_some)
             || attachments.with(|list| list.iter().any(Attachment::shows_in_strip))
@@ -14767,8 +14800,15 @@ fn composer(
         })?;
         parked_queue::walk_draft_action(&plain, true)
     });
-    let can_submit = move || {
-        if !has_draft() {
+    let walk_button_action = computed(move || {
+        walk_action.get().map(|action| match action {
+            WalkDraftAction::Enqueue { .. } => WalkDraftAction::Enqueue { has_note: false },
+            other => other,
+        })
+    });
+    let is_busy = computed(move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission));
+    let can_submit = computed(move || {
+        if !has_draft.get() {
             return false;
         }
         if status.get() != AgentStatus::Exited {
@@ -14787,8 +14827,8 @@ fn composer(
                         ComposerSegmentKind::Block { .. } => false,
                     }
             })
-    };
-    let is_busy = move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission);
+    });
+    let primary_walk_button = computed(move || (!is_busy.get()).then(|| walk_button_action.get()).flatten());
 
     // Intercept Cmd+V while any composer input has focus. Leave Cmd+Enter
     // unbound so the app-level `hints.activate` keybinding (⌘⏎) still works.
@@ -15000,7 +15040,7 @@ fn composer(
             }
         })
         .child(dynamic(move || {
-            let action = walk_action.get()?;
+            let action = walk_button_action.get()?;
             let (border_alpha, bg_alpha, tone) = match action {
                 WalkDraftAction::Enqueue { .. } => (0.55_f32, 0.08_f32, rgb(theme::current().vars.info)),
                 WalkDraftAction::Skip { .. } => (0.48_f32, 0.06_f32, warning()),
@@ -15513,47 +15553,49 @@ fn composer(
                         .items_center()
                         .gap_2()
                         .flex_shrink_0()
-                        .child(dynamic(move || {
-                            if !is_busy() || !has_draft() {
-                                return None;
-                            }
-                            let queue_btn = queue_btn.clone();
-                            let btn = if let Some(action) = walk_action.get() {
-                                walk_action_button(action, queue_btn)
-                            } else {
-                                view()
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(rgb(FG))
-                                    .cursor_pointer()
-                                    .on_press(move || queue_btn())
-                                    .child(
-                                        text("↑")
-                                            .text_size(px(16.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(move || rgb(theme::current().xterm.background)),
-                                    )
-                            };
-                            if !reduce_motion() {
-                                let p = animated_value(0.0);
-                                let s = p.interpolate(&[0.0, 1.0], &[0.82, 1.0]);
-                                let _ = p.timing(1.0, 150.0, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
-                                cleanup(move || p.stop());
-                                Some(btn.bind_opacity(&p).bind_scale(&s).into_element())
-                            } else {
-                                Some(btn.into_element())
-                            }
-                        }))
-                        .child(dynamic(move || {
-                            if !is_busy() {
-                                if let Some(action) = walk_action.get() {
-                                    return walk_action_button(action, send_btn.clone())
-                                        .bind_scale(&btn_scale)
-                                        .into_element();
+                        .child(when(
+                            move || is_busy.get() && has_draft.get(),
+                            move || {
+                                let queue_btn = queue_btn.clone();
+                                let holder = view().flex_shrink_0().child(dynamic(move || {
+                                    let queue_btn = queue_btn.clone();
+                                    if let Some(action) = walk_button_action.get() {
+                                        walk_action_button(action, queue_btn).into_element()
+                                    } else {
+                                        view()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .bg(rgb(FG))
+                                            .cursor_pointer()
+                                            .on_press(move || queue_btn())
+                                            .child(
+                                                text("↑")
+                                                    .text_size(px(16.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(move || rgb(theme::current().xterm.background)),
+                                            )
+                                            .into_element()
+                                    }
+                                }));
+                                if !reduce_motion() {
+                                    let p = animated_value(0.0);
+                                    let s = p.interpolate(&[0.0, 1.0], &[0.82, 1.0]);
+                                    let _ = p.timing(1.0, 150.0, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+                                    cleanup(move || p.stop());
+                                    holder.bind_opacity(&p).bind_scale(&s)
+                                } else {
+                                    holder
                                 }
+                            },
+                        ))
+                        .child(dynamic(move || {
+                            if let Some(action) = primary_walk_button.get() {
+                                return walk_action_button(action, send_btn.clone())
+                                    .bind_scale(&btn_scale)
+                                    .into_element();
                             }
                             let send_btn = send_btn.clone();
                             let stop_live = stop_live.clone();
@@ -15564,23 +15606,23 @@ fn composer(
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
-                                .bg(move || if is_busy() { error_tone() } else { rgb(FG) })
-                                .opacity(move || if is_busy() || can_submit() { 1.0_f32 } else { 0.4_f32 })
+                                .bg(move || if is_busy.get() { error_tone() } else { rgb(FG) })
+                                .opacity(move || if is_busy.get() || can_submit.get() { 1.0_f32 } else { 0.4_f32 })
                                 .cursor_pointer()
                                 .bind_scale(&btn_scale)
                                 .on_press(move || {
-                                    if is_busy() {
+                                    if is_busy.get_untracked() {
                                         cancel_turn(shell, id, &stop_live);
-                                    } else if can_submit() {
+                                    } else if can_submit.get_untracked() {
                                         send_btn();
                                     }
                                 })
                                 .child(
-                                    text(move || if is_busy() { "■" } else { "↑" })
-                                        .text_size(move || if is_busy() { px(12.0) } else { px(16.0) })
+                                    text(move || if is_busy.get() { "■" } else { "↑" })
+                                        .text_size(move || if is_busy.get() { px(12.0) } else { px(16.0) })
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(move || {
-                                            if is_busy() {
+                                            if is_busy.get() {
                                                 rgb(FG)
                                             } else {
                                                 rgb(theme::current().xterm.background)
@@ -23835,6 +23877,384 @@ done
                 close(IDLE_TAB_ID);
                 close(RUNNING_TAB_ID);
                 ACTIVE_TAB.with(|c| c.set(None));
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+    }
+
+    #[test]
+    fn composer_submit_buttons_do_not_remount_while_typing() {
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, MountItem, Op,
+            element::{Root, RustCall, RustOp, ToJs},
+        };
+        use crate::{collapse::Collapse, settings::Settings};
+
+        thread_local! {
+            static LIVE: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn TestComposerHost() -> impl IntoElement {
+            theme::provide();
+            let shell = Shell {
+                settings: signal(Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(Vec::new()),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            };
+            provide_context(shell);
+
+            let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+                create_root(|| {
+                    (
+                        signal(Vec::new()),
+                        signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                        signal(Vec::new()),
+                        signal(None),
+                    )
+                })
+            });
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries,
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments,
+                attachments,
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                prompt_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus,
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Running)),
+                model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(true)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
+            };
+            LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
+
+            let composer_focus = ComposerFocus::new(shell, 0, computed(|| true), live.composer_segments);
+            view()
+                .w_full()
+                .child(composer(shell, 999_903, live, composer_focus, false))
+        }
+
+        #[derive(Default)]
+        struct ButtonTracker {
+            pressable: HashSet<u32>,
+            sizes: HashMap<u32, Size<Points>>,
+            parents: HashMap<u32, u32>,
+        }
+
+        impl ButtonTracker {
+            fn apply(&mut self, batch: &nsh_core::MountBatch) -> Vec<u32> {
+                let mut deleted = Vec::new();
+                for item in &batch.items {
+                    match item {
+                        MountItem::Insert { child, parent, .. } => {
+                            self.parents.insert(*child, *parent);
+                        }
+                        MountItem::Delete { id } => {
+                            deleted.push(*id);
+                            self.pressable.remove(id);
+                            self.sizes.remove(id);
+                            self.parents.remove(id);
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                self.pressable.insert(*id);
+                            } else {
+                                self.pressable.remove(id);
+                            }
+                        }
+                        MountItem::Frame { id, frame } => {
+                            self.sizes.insert(*id, frame.size);
+                        }
+                        _ => {}
+                    }
+                }
+                deleted
+            }
+            fn buttons_32h(&self) -> Vec<u32> {
+                let mut ids: Vec<u32> = self
+                    .pressable
+                    .iter()
+                    .copied()
+                    .filter(|id| self.sizes.get(id).is_some_and(|sz| (sz.height.0 - 32.0).abs() < 0.5))
+                    .collect();
+                ids.sort_unstable();
+                ids
+            }
+        }
+
+        fn set_text(core: &mut Core<ApproxTextEngine>, next: &str) {
+            let owned = next.to_owned();
+            core.apply(Op::Rust(RustOp {
+                call: 1,
+                run: RustCall::Op(Box::new(move |_| {
+                    LIVE.with(|slot| {
+                        let live = slot.borrow().as_ref().expect("live").clone();
+                        let seg = live.composer_segments.with_untracked(|segs| segs[0].text_signal());
+                        seg.set(owned);
+                    });
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .expect("set composer text");
+        }
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<TestComposerHost>(|| ()));
+        let mut tracker = ButtonTracker::default();
+        tracker.apply(&core.commit().expect("initial mount"));
+
+        // Initially busy with empty draft: only the primary stop button is mounted.
+        let initial_btns = tracker.buttons_32h();
+        assert_eq!(initial_btns.len(), 1, "expected only primary button initially");
+        let primary_id = initial_btns[0];
+
+        // First non-empty character mounts the queue submit button once.
+        set_text(&mut core, "h");
+        let deleted = tracker.apply(&core.commit().expect("first char"));
+        assert!(!deleted.contains(&primary_id), "primary button should not remount on first char");
+        let btns = tracker.buttons_32h();
+        assert_eq!(btns.len(), 2, "expected queue submit + primary stop button while busy with draft");
+        let queue_id = btns.into_iter().find(|&id| id != primary_id).expect("queue button id");
+        let queue_holder_id = *tracker.parents.get(&queue_id).expect("queue button holder id");
+
+        // Subsequent keystrokes while busy must NOT unmount/remount either button or the animated holder.
+        for draft in ["he", "hel", "hell", "hello", "hello world"] {
+            set_text(&mut core, draft);
+            if let Some(batch) = core.commit() {
+                let deleted = tracker.apply(&batch);
+                assert!(
+                    !deleted.contains(&queue_holder_id),
+                    "queue submit button holder remounted while typing {draft:?}"
+                );
+                assert!(
+                    !deleted.contains(&queue_id),
+                    "queue submit button remounted while typing {draft:?}"
+                );
+                assert!(
+                    !deleted.contains(&primary_id),
+                    "primary button remounted while typing {draft:?}"
+                );
+            }
+            assert_eq!(
+                tracker.buttons_32h(),
+                {
+                    let mut expected = vec![primary_id, queue_id];
+                    expected.sort_unstable();
+                    expected
+                },
+                "button IDs changed while typing {draft:?}"
+            );
+        }
+
+        // Entering a parked walk and typing `@q` then a note keeps the `+ Enqueue` button stable.
+        core.apply(Op::Rust(RustOp {
+            call: 2,
+            run: RustCall::Op(Box::new(|_| {
+                LIVE.with(|slot| {
+                    let live = slot.borrow().as_ref().expect("live").clone();
+                    live.parked_walk.set(Some(WalkState::new(
+                        vec!["Follow up on retry".into()],
+                        false,
+                    )));
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("enter walk");
+        if let Some(batch) = core.commit() {
+            tracker.apply(&batch);
+        }
+
+        set_text(&mut core, "@q");
+        tracker.apply(&core.commit().expect("type @q"));
+        let enqueue_id = tracker
+            .buttons_32h()
+            .into_iter()
+            .find(|&id| id != primary_id)
+            .expect("+ Enqueue button id");
+        for draft in ["@q ", "@q f", "@q fi", "@q fix"] {
+            set_text(&mut core, draft);
+            if let Some(batch) = core.commit() {
+                let deleted = tracker.apply(&batch);
+                assert!(
+                    !deleted.contains(&enqueue_id),
+                    "+ Enqueue button remounted while typing {draft:?}"
+                );
+            }
+        }
+
+        // Clearing walk and toggling Running -> Idle -> typing -> Running keeps primary button mounted.
+        core.apply(Op::Rust(RustOp {
+            call: 3,
+            run: RustCall::Op(Box::new(|_| {
+                LIVE.with(|slot| {
+                    let live = slot.borrow().as_ref().expect("live").clone();
+                    live.parked_walk.set(None);
+                    live.status.set(AgentStatus::Idle);
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("go idle");
+        if let Some(batch) = core.commit() {
+            let deleted = tracker.apply(&batch);
+            assert!(!deleted.contains(&primary_id), "primary button should survive Running -> Idle");
+        }
+        for draft in ["", "a", "ab", "abc"] {
+            set_text(&mut core, draft);
+            if let Some(batch) = core.commit() {
+                let deleted = tracker.apply(&batch);
+                assert!(
+                    !deleted.contains(&primary_id),
+                    "primary button remounted while idle typing {draft:?}"
+                );
+            }
+        }
+        core.apply(Op::Rust(RustOp {
+            call: 4,
+            run: RustCall::Op(Box::new(|_| {
+                LIVE.with(|slot| {
+                    let live = slot.borrow().as_ref().expect("live").clone();
+                    live.status.set(AgentStatus::Running);
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("go running");
+        if let Some(batch) = core.commit() {
+            let deleted = tracker.apply(&batch);
+            assert!(!deleted.contains(&primary_id), "primary button should survive Idle -> Running");
+        }
+
+        // Triggering a semantic block (`$ctx `) while busy keeps the submit and stop buttons mounted
+        // without panicking or dipping `has_draft` to false mid-update.
+        set_text(&mut core, "$ctx");
+        if let Some(batch) = core.commit() {
+            tracker.apply(&batch);
+        }
+        let busy_queue_id = tracker
+            .buttons_32h()
+            .into_iter()
+            .find(|&id| id != primary_id)
+            .expect("busy queue button id");
+        core.apply(Op::Rust(RustOp {
+            call: 5,
+            run: RustCall::Op(Box::new(|_| {
+                LIVE.with(|slot| {
+                    let live = slot.borrow().as_ref().expect("live").clone();
+                    let seg_id = live.composer_segments.with_untracked(|segs| segs[0].id);
+                    let trigger = detect_semantic_trigger("$ctx", "$ctx ", Some(4)).expect("semantic trigger");
+                    transform_text_to_semantic_block(&live, seg_id, trigger);
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("transform semantic block");
+        if let Some(batch) = core.commit() {
+            let deleted = tracker.apply(&batch);
+            assert!(
+                !deleted.contains(&busy_queue_id),
+                "queue submit button remounted on semantic block trigger"
+            );
+            assert!(
+                !deleted.contains(&primary_id),
+                "primary stop button remounted on semantic block trigger"
+            );
+        }
+        // Clearing composer resets cleanly without panicking when observers track segments + text.
+        core.apply(Op::Rust(RustOp {
+            call: 6,
+            run: RustCall::Op(Box::new(|_| {
+                LIVE.with(|slot| {
+                    let live = slot.borrow().as_ref().expect("live").clone();
+                    clear_composer(&live, false);
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("clear composer");
+        if let Some(batch) = core.commit() {
+            tracker.apply(&batch);
+        }
+        assert_eq!(
+            tracker.buttons_32h(),
+            vec![primary_id],
+            "clearing composer while busy leaves only the stop button"
+        );
+
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 7,
+            run: RustCall::Op(Box::new(|_| {
+                LIVE.with(|slot| {
+                    if let Some(live) = slot.borrow_mut().take() {
+                        live.owner.dispose();
+                    }
+                });
                 Ok(Box::new(()) as Box<dyn ToJs>)
             })),
         }));
