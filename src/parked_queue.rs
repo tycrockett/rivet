@@ -40,8 +40,17 @@ pub enum QCommand {
     Plan,
     Clear,
     Add(String),
+    WalkQueueCurrent,
     WalkSkip,
     WalkEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkDraftAction {
+    Enqueue { has_note: bool },
+    Skip { is_next: bool },
+    Plan,
+    End,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,26 +65,66 @@ pub struct WalkItem {
     pub answer: Option<WalkAnswer>,
 }
 
+pub const WALK_FOCUS_TAG: &str = "q-item";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkState {
     pub items: Vec<WalkItem>,
     pub cursor: usize,
     pub expanded: bool,
     pub queued_count: usize,
+    /// True when the walk was started from pasted text (`@rivet/q\n...`) rather
+    /// than the assistant's latest message already in conversation history.
+    pub from_paste: bool,
+    /// Cursor index whose `<q-item>` focus block was most recently sent to the
+    /// agent, so follow-up turns on the same item do not repeat it.
+    pub last_sent_cursor: Option<usize>,
 }
 
 impl WalkState {
-    pub fn new(items: Vec<String>) -> Self {
+    pub fn new(items: Vec<String>, from_paste: bool) -> Self {
         Self {
             items: items.into_iter().map(|raw| WalkItem { raw, answer: None }).collect(),
             cursor: 0,
             expanded: false,
             queued_count: 0,
+            from_paste,
+            last_sent_cursor: None,
         }
     }
 
     pub fn current(&self) -> Option<&WalkItem> {
         self.items.get(self.cursor)
+    }
+
+    /// Returns a `<q-item>...</q-item>` semantic block identifying the currently
+    /// focused walk item if it has not already been sent for this cursor
+    /// position, updating `last_sent_cursor`.
+    pub fn take_focus_block(&mut self) -> Option<String> {
+        if self.last_sent_cursor == Some(self.cursor) {
+            return None;
+        }
+        let raw = self.items.get(self.cursor)?.raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let num = self.cursor + 1;
+        let total = self.items.len();
+        let body = if self.from_paste {
+            if raw.contains('\n') {
+                format!("{num}/{total}:\n{raw}")
+            } else {
+                format!("{num}/{total}: {raw}")
+            }
+        } else {
+            let first_line = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(raw);
+            let summary = truncate_one_line(first_line, 120);
+            format!("{num}/{total}: {summary}")
+        };
+        let close_tag = format!("</{WALK_FOCUS_TAG}>");
+        let safe_body = body.replace(&close_tag, &format!("&lt;/{WALK_FOCUS_TAG}&gt;"));
+        self.last_sent_cursor = Some(self.cursor);
+        Some(format!("<{WALK_FOCUS_TAG}>{safe_body}</{WALK_FOCUS_TAG}>"))
     }
 
     /// Records `answer` on the current item and advances `cursor`.
@@ -286,8 +335,24 @@ pub fn parse_command(input: &str, in_walk: bool) -> Option<QCommand> {
 
     if in_walk {
         let lower = trimmed.to_ascii_lowercase();
-        if lower == "skip" || lower == "next" {
+        if matches!(lower.as_str(), "skip" | "next" | "@skip" | "@next") {
             return Some(QCommand::WalkSkip);
+        }
+        if lower == "@plan" {
+            return Some(QCommand::Plan);
+        }
+        if lower == "@end" {
+            return Some(QCommand::WalkEnd);
+        }
+        if let Some(after_at_q) = trimmed.strip_prefix("@q").or_else(|| trimmed.strip_prefix("@Q")) {
+            if after_at_q.is_empty() || after_at_q.starts_with(char::is_whitespace) {
+                let note = after_at_q.trim();
+                return Some(if note.is_empty() {
+                    QCommand::WalkQueueCurrent
+                } else {
+                    QCommand::Add(note.to_owned())
+                });
+            }
         }
         if let Some(rest) = lower.strip_prefix(RIVET_COMMAND_PREFIX) {
             if rest == "end" || rest == "end q" {
@@ -326,6 +391,26 @@ pub fn parse_command(input: &str, in_walk: bool) -> Option<QCommand> {
         "plan" => Some(QCommand::Plan),
         "clear" => Some(QCommand::Clear),
         _ => Some(QCommand::Add(arg.to_owned())),
+    }
+}
+
+/// Returns the live walk action preview for composer text when in `@rivet/q` walk mode.
+pub fn walk_draft_action(input: &str, in_walk: bool) -> Option<WalkDraftAction> {
+    if !in_walk {
+        return None;
+    }
+    match parse_command(input, true)? {
+        QCommand::Add(_) => Some(WalkDraftAction::Enqueue { has_note: true }),
+        QCommand::WalkQueueCurrent => Some(WalkDraftAction::Enqueue { has_note: false }),
+        QCommand::WalkSkip => {
+            let lower = input.trim().to_ascii_lowercase();
+            Some(WalkDraftAction::Skip {
+                is_next: matches!(lower.as_str(), "next" | "@next"),
+            })
+        }
+        QCommand::Plan => Some(WalkDraftAction::Plan),
+        QCommand::WalkEnd => Some(WalkDraftAction::End),
+        _ => None,
     }
 }
 
@@ -510,6 +595,27 @@ pub fn harvest_walk_context(description: &str, walk_item: Option<&str>) -> Optio
     }
 }
 
+/// Converts a raw walk item into a single-line queue description plus optional
+/// context line when the user enqueues the current item directly via bare `@q`.
+pub fn walk_item_to_entry(raw: &str) -> Option<(String, Option<String>)> {
+    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let rest: Vec<&str> = lines.collect();
+    let file_ref = extract_code_or_path_ref(raw);
+    let ctx = if rest.is_empty() {
+        file_ref.map(|r| format!("`{r}`"))
+    } else {
+        let joined = rest.join(" ");
+        match file_ref {
+            Some(r) if !joined.starts_with('`') => {
+                Some(format!("`{r}` — {}", truncate_one_line(&joined, 120)))
+            }
+            _ => Some(truncate_one_line(&joined, 140)),
+        }
+    };
+    Some((first.to_owned(), ctx))
+}
+
 fn extract_code_or_path_ref(text: &str) -> Option<String> {
     // Prefer an explicit backticked token that looks like a file path or identifier.
     let mut rest = text;
@@ -595,9 +701,83 @@ mod tests {
         assert_eq!(parse_command("skip", false), None);
         assert_eq!(parse_command("skip", true), Some(QCommand::WalkSkip));
         assert_eq!(parse_command("next", true), Some(QCommand::WalkSkip));
+        assert_eq!(parse_command("@skip", false), None);
+        assert_eq!(parse_command("@next", false), None);
+        assert_eq!(parse_command("@plan", false), None);
+        assert_eq!(parse_command("@end", false), None);
+        assert_eq!(parse_command("@q fix it", false), None);
+        assert_eq!(parse_command("@q", false), None);
+        assert_eq!(parse_command("@skip", true), Some(QCommand::WalkSkip));
+        assert_eq!(parse_command("@NEXT", true), Some(QCommand::WalkSkip));
+        assert_eq!(parse_command("@plan", true), Some(QCommand::Plan));
+        assert_eq!(parse_command("@PLAN", true), Some(QCommand::Plan));
+        assert_eq!(parse_command("@end", true), Some(QCommand::WalkEnd));
+        assert_eq!(parse_command("@END", true), Some(QCommand::WalkEnd));
+        assert_eq!(parse_command("@skipper", true), None);
+        assert_eq!(parse_command("@next/router", true), None);
+        assert_eq!(parse_command("@planner", true), None);
+        assert_eq!(parse_command("@endpoint", true), None);
+        assert_eq!(parse_command("@skip because fixed", true), None);
+        assert_eq!(parse_command("@plan now", true), None);
+        assert_eq!(parse_command("@end now", true), None);
+        assert_eq!(parse_command("@q", true), Some(QCommand::WalkQueueCurrent));
+        assert_eq!(parse_command("@q   ", true), Some(QCommand::WalkQueueCurrent));
+        assert_eq!(
+            parse_command("@q fix retry timestamp", true),
+            Some(QCommand::Add("fix retry timestamp".into()))
+        );
+        assert_eq!(
+            parse_command("@Q keep this", true),
+            Some(QCommand::Add("keep this".into()))
+        );
+        assert_eq!(parse_command("@query", true), None);
         assert_eq!(parse_command("@rivet/end", true), Some(QCommand::WalkEnd));
         assert_eq!(parse_command("/end", true), None);
         assert_eq!(parse_command("why does retry skip?", true), None);
+
+        assert_eq!(walk_draft_action("@q", false), None);
+        assert_eq!(walk_draft_action("@q", true), Some(WalkDraftAction::Enqueue { has_note: false }));
+        assert_eq!(
+            walk_draft_action("@q fix it", true),
+            Some(WalkDraftAction::Enqueue { has_note: true })
+        );
+        assert_eq!(
+            walk_draft_action("@rivet/q fix it", true),
+            Some(WalkDraftAction::Enqueue { has_note: true })
+        );
+        assert_eq!(walk_draft_action("@rivet/q", true), None);
+        assert_eq!(walk_draft_action("@rivet/q list", true), None);
+        assert_eq!(
+            walk_draft_action("@skip", true),
+            Some(WalkDraftAction::Skip { is_next: false })
+        );
+        assert_eq!(
+            walk_draft_action("@next", true),
+            Some(WalkDraftAction::Skip { is_next: true })
+        );
+        assert_eq!(
+            walk_draft_action("next", true),
+            Some(WalkDraftAction::Skip { is_next: true })
+        );
+        assert_eq!(walk_draft_action("@plan", true), Some(WalkDraftAction::Plan));
+        assert_eq!(walk_draft_action("@rivet/q plan", true), Some(WalkDraftAction::Plan));
+        assert_eq!(walk_draft_action("@plan", false), None);
+        assert_eq!(walk_draft_action("@end", true), Some(WalkDraftAction::End));
+        assert_eq!(walk_draft_action("@rivet/end", true), Some(WalkDraftAction::End));
+        assert_eq!(walk_draft_action("@end", false), None);
+        assert_eq!(walk_draft_action("normal question", true), None);
+
+        assert_eq!(
+            walk_item_to_entry("Fix retry in `src/retry.rs:42`\n  extra detail"),
+            Some((
+                "Fix retry in `src/retry.rs:42`".into(),
+                Some("`src/retry.rs:42` — extra detail".into())
+            ))
+        );
+        assert_eq!(
+            walk_item_to_entry("Plain single line item"),
+            Some(("Plain single line item".into(), None))
+        );
     }
 
     #[test]
@@ -670,11 +850,59 @@ mod tests {
 
     #[test]
     fn walk_state_tracks_answers_and_completion() {
-        let mut walk = WalkState::new(vec!["A".into(), "B".into()]);
+        let mut walk = WalkState::new(vec!["A".into(), "B".into()], false);
         assert_eq!(walk.record_and_advance(WalkAnswer::Queued("fix A".into())), None);
         assert_eq!(walk.cursor, 1);
         assert_eq!(walk.items[0].answer, Some(WalkAnswer::Queued("fix A".into())));
         assert_eq!(walk.record_and_advance(WalkAnswer::Skipped), Some(1));
         assert_eq!(walk.items[1].answer, Some(WalkAnswer::Skipped));
+    }
+
+    #[test]
+    fn walk_focus_block_dedupes_per_cursor_and_respects_source() {
+        // Assistant-sourced walk sends a compact 1-line pointer once per cursor.
+        let mut walk = WalkState::new(
+            vec![
+                "First bug in `src/retry.rs`\n  extra detail line".into(),
+                "Second bug with </q-item> literal".into(),
+            ],
+            false,
+        );
+        assert_eq!(
+            walk.take_focus_block().as_deref(),
+            Some("<q-item>1/2: First bug in `src/retry.rs`</q-item>")
+        );
+        // Follow-up on the same item does not repeat the block.
+        assert_eq!(walk.take_focus_block(), None);
+
+        // Moving to item 1 sends item 1 and sanitizes any literal closing tag.
+        walk.cursor = 1;
+        assert_eq!(
+            walk.take_focus_block().as_deref(),
+            Some("<q-item>2/2: Second bug with &lt;/q-item&gt; literal</q-item>")
+        );
+        assert_eq!(walk.take_focus_block(), None);
+
+        // Jumping back to item 0 re-anchors the agent to item 0.
+        walk.cursor = 0;
+        assert_eq!(
+            walk.take_focus_block().as_deref(),
+            Some("<q-item>1/2: First bug in `src/retry.rs`</q-item>")
+        );
+
+        // Pasted-text walk includes the full multiline item body since the agent hasn't seen it.
+        let mut pasted = WalkState::new(
+            vec!["Pasted title\n  extra context".into(), "Single line".into()],
+            true,
+        );
+        assert_eq!(
+            pasted.take_focus_block().as_deref(),
+            Some("<q-item>1/2:\nPasted title\n  extra context</q-item>")
+        );
+        pasted.cursor = 1;
+        assert_eq!(
+            pasted.take_focus_block().as_deref(),
+            Some("<q-item>2/2: Single line</q-item>")
+        );
     }
 }

@@ -48,7 +48,7 @@ use crate::{
     git,
     icons::{self, ToolIcon},
     outage::{self, OutageSeverity, Provider, ProviderCheckState, ProviderIncident, SessionOutageSignal},
-    parked_queue::{self, ParkedItem, QCommand, WalkAnswer, WalkState},
+    parked_queue::{self, ParkedItem, QCommand, WalkAnswer, WalkDraftAction, WalkState},
     state::{AgentStatus, Select, Shell},
     terminals,
     theme,
@@ -3853,6 +3853,7 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
                 });
                 return true;
             }
+            let from_paste = pasted.is_some();
             let source = pasted.or_else(|| latest_walk_source(live));
             let items = source
                 .as_deref()
@@ -3862,7 +3863,7 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
                 open_parked_list(live);
             } else {
                 live.parked_overlay.set(None);
-                live.parked_walk.set(Some(WalkState::new(items)));
+                live.parked_walk.set(Some(WalkState::new(items, from_paste)));
             }
         }
         QCommand::List => {
@@ -3909,6 +3910,33 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachment
             } else {
                 live.parked_overlay
                     .set(Some(ParkedOverlay::Notice(format!("Queued: {desc}"))));
+            }
+        }
+        QCommand::WalkQueueCurrent => {
+            let walk_item = live
+                .parked_walk
+                .with_untracked(|w| w.as_ref().and_then(|s| s.current().map(|i| i.raw.clone())));
+            let Some((desc, ctx)) = walk_item.as_deref().and_then(parked_queue::walk_item_to_entry) else {
+                return true;
+            };
+            let path = parked_queue::queue_file_for_cwd(&live.cwd);
+            if let Err(err) = parked_queue::append_item(&path, &desc, ctx.as_deref()) {
+                live.error.set(Some(err));
+                return true;
+            }
+            live.parked_count.set(parked_queue::read_items(&path).len());
+            let mut done_count = None;
+            live.parked_walk.update(|w| {
+                if let Some(state) = w.as_mut() {
+                    done_count = state.record_and_advance(WalkAnswer::Queued(desc.clone()));
+                }
+            });
+            if let Some(n) = done_count {
+                live.parked_walk.set(None);
+                live.parked_overlay
+                    .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
+            } else {
+                live.parked_overlay.set(None);
             }
         }
         QCommand::WalkSkip => {
@@ -4151,6 +4179,39 @@ fn try_handle_unknown_rivet_command(live: &LiveAgent, has_attachments: bool) -> 
     true
 }
 
+fn prepend_walk_focus_if_needed(live: &LiveAgent, text: String) -> String {
+    let needs_focus = live
+        .parked_walk
+        .with_untracked(|w| w.as_ref().is_some_and(|s| s.last_sent_cursor != Some(s.cursor)));
+    if !needs_focus {
+        return text;
+    }
+    let trimmed = text.trim();
+    // Don't break harness slash commands (`/compact`, `/clear`, ...) or
+    // duplicate an existing `<q-item>` block (e.g., from pulling back a sent prompt).
+    if matches!(
+        leading_command_span_in(trimmed, false),
+        Some((_, _, CommandSpanTone::Harness))
+    ) {
+        return text;
+    }
+    let open_tag = format!("<{}>", parked_queue::WALK_FOCUS_TAG);
+    if trimmed.contains(&open_tag) {
+        return text;
+    }
+    let mut block = None;
+    live.parked_walk.update(|w| {
+        if let Some(state) = w.as_mut() {
+            block = state.take_focus_block();
+        }
+    });
+    match block {
+        Some(b) if trimmed.is_empty() => b,
+        Some(b) => format!("{b}\n{text}"),
+        None => text,
+    }
+}
+
 fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     live.prompt_nav.set(None);
     let status = live.status.get_untracked();
@@ -4184,6 +4245,7 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     if text.is_empty() && attachments.is_empty() {
         return;
     }
+    let text = prepend_walk_focus_if_needed(live, text);
     if live
         .parked_overlay
         .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(_))))
@@ -12940,6 +13002,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
     let prompt_nav = ctx.live.prompt_nav;
     let status = ctx.live.status;
     let question = ctx.live.question;
+    let parked_walk = ctx.live.parked_walk;
     let focused = signal(false);
     let caret_focused = computed(move || focused.get() && prompt_nav.get().is_none());
     let collapsed = signal(true);
@@ -13030,7 +13093,8 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                         return view().into_element();
                     }
                     let links = attachments.with(|list| link_tags_from_attachments(list));
-                    untracked(|| paint_tagged_text(&v, sz, None, None, &links, None))
+                    let in_walk = parked_walk.with(Option::is_some);
+                    untracked(|| paint_tagged_text_in(&v, sz, None, None, &links, None, in_walk))
                 })),
         )
         .child(block_caret(shell, text_sig, caret, caret_at, caret_focused, collapsed))
@@ -13157,6 +13221,9 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                         } else {
                             "Use ↑↓ and Enter above, or type a reply…"
                         };
+                    }
+                    if parked_walk.with(Option::is_some) && status.get() != AgentStatus::Exited {
+                        return "Ask about this item, @q, @skip, @next, @plan, or @end…";
                     }
                     match status.get() {
                         AgentStatus::Starting => "Starting… (type to queue)",
@@ -13647,9 +13714,87 @@ fn active_todo_header(live: LiveAgent) -> impl IntoElement {
     })
 }
 
+fn walk_action_badge(action: WalkDraftAction) -> View {
+    let (label, tone) = match action {
+        WalkDraftAction::Enqueue { has_note: true } => ("enqueue note", rgb(theme::current().vars.info)),
+        WalkDraftAction::Enqueue { has_note: false } => ("enqueue as-is", rgb(theme::current().vars.info)),
+        WalkDraftAction::Skip { is_next: true } => ("next", warning()),
+        WalkDraftAction::Skip { is_next: false } => ("skip", warning()),
+        WalkDraftAction::Plan => ("plan queue", success()),
+        WalkDraftAction::End => ("end walk", muted()),
+    };
+    view()
+        .flex_shrink_0()
+        .rounded_full()
+        .px_2()
+        .py(px(2.0))
+        .bg(Rgba { a: 0.18, ..tone })
+        .border_1()
+        .border_color(Rgba { a: 0.42, ..tone })
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tone),
+        )
+}
+
+fn walk_action_button(action: WalkDraftAction, on_submit: Rc<dyn Fn()>) -> View {
+    match action {
+        WalkDraftAction::End => view()
+            .flex_shrink_0()
+            .h(px(32.0))
+            .px_3()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(rgba(0xffffff26))
+            .border_1()
+            .border_color(rgba(0xffffff3d))
+            .cursor_pointer()
+            .on_press(move || on_submit())
+            .child(
+                text("End walk")
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(FG)),
+            ),
+        _ => {
+            let (label, tone) = match action {
+                WalkDraftAction::Enqueue { .. } => ("+ Enqueue", rgb(theme::current().vars.info)),
+                WalkDraftAction::Skip { is_next: true } => ("Next →", warning()),
+                WalkDraftAction::Skip { is_next: false } => ("Skip →", warning()),
+                WalkDraftAction::Plan => ("Plan →", success()),
+                WalkDraftAction::End => unreachable!(),
+            };
+            view()
+                .flex_shrink_0()
+                .h(px(32.0))
+                .px_3()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(tone)
+                .cursor_pointer()
+                .on_press(move || on_submit())
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || rgb(theme::current().xterm.background)),
+                )
+        }
+    }
+}
+
 /// Floating dark composer box + semantic block cards + inline attachments
 /// + circular send/stop button + Bolt block caret matching `src/hub/palette/`.
-fn parked_queue_header(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
+fn parked_queue_header(
+    shell: Shell,
+    id: u64,
+    live: LiveAgent,
+    walk_action: Memo<Option<WalkDraftAction>>,
+) -> impl IntoElement {
     let walk_sig = live.parked_walk;
     let overlay_sig = live.parked_overlay;
     let cwd = live.cwd.clone();
@@ -13912,10 +14057,35 @@ fn parked_queue_header(shell: Shell, id: u64, live: LiveAgent) -> impl IntoEleme
         if total == 0 {
             return None;
         }
+        let pending_action = walk_action.get();
+        let dimming_skip = matches!(pending_action, Some(WalkDraftAction::Skip { .. }));
 
         if !walk.expanded {
             let idx = walk.cursor.min(total - 1);
             let item = &walk.items[idx];
+            let mut header_row = view()
+                .w_full()
+                .flex_row()
+                .items_baseline()
+                .gap_2()
+                .child(
+                    text(format!("{}/{total}", idx + 1))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(faint()),
+                )
+                .child(
+                    text(item.raw.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .text_color(if dimming_skip { muted() } else { rgb(FG) }),
+                );
+            if let Some(action) = pending_action {
+                header_row = header_row.child(walk_action_badge(action));
+            }
             let mut body = view()
                 .w_full()
                 .px(px(10.0))
@@ -13930,28 +14100,7 @@ fn parked_queue_header(shell: Shell, id: u64, live: LiveAgent) -> impl IntoEleme
                         }
                     });
                 })
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_baseline()
-                        .gap_2()
-                        .child(
-                            text(format!("{}/{total}", idx + 1))
-                                .flex_shrink_0()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(faint()),
-                        )
-                        .child(
-                            text(item.raw.clone())
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(13.0))
-                                .line_height(px(19.0))
-                                .text_color(rgb(FG)),
-                        ),
-                );
+                .child(header_row);
             if let Some(ans) = item.answer.as_ref() {
                 body = body.child(walk_answer_line(ans));
             }
@@ -13962,6 +14111,38 @@ fn parked_queue_header(shell: Shell, id: u64, live: LiveAgent) -> impl IntoEleme
         for (idx, item) in walk.items.iter().enumerate() {
             let is_current = idx == walk.cursor;
             let is_skipped = matches!(item.answer, Some(WalkAnswer::Skipped));
+            let mut item_row = view()
+                .w_full()
+                .flex_row()
+                .items_baseline()
+                .gap_2()
+                .child(
+                    text(format!("{}/{total}", idx + 1))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(if is_current { FontWeight::BOLD } else { FontWeight::NORMAL })
+                        .text_color(if is_current { muted() } else { faint() }),
+                )
+                .child(
+                    text(item.raw.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(if is_current { px(13.0) } else { px(12.5) })
+                        .line_height(if is_current { px(19.0) } else { px(18.0) })
+                        .font_weight(if is_current { FontWeight::BOLD } else { FontWeight::NORMAL })
+                        .text_color(if is_current {
+                            if dimming_skip { muted() } else { rgb(FG) }
+                        } else if is_skipped {
+                            faint()
+                        } else {
+                            muted()
+                        }),
+                );
+            if is_current {
+                if let Some(action) = pending_action {
+                    item_row = item_row.child(walk_action_badge(action));
+                }
+            }
             let mut row = view()
                 .w_full()
                 .gap(px(3.0))
@@ -13977,35 +14158,7 @@ fn parked_queue_header(shell: Shell, id: u64, live: LiveAgent) -> impl IntoEleme
                         }
                     });
                 })
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_baseline()
-                        .gap_2()
-                        .child(
-                            text(format!("{}/{total}", idx + 1))
-                                .flex_shrink_0()
-                                .text_size(px(11.5))
-                                .font_weight(if is_current { FontWeight::BOLD } else { FontWeight::NORMAL })
-                                .text_color(if is_current { muted() } else { faint() }),
-                        )
-                        .child(
-                            text(item.raw.clone())
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(if is_current { px(13.0) } else { px(12.5) })
-                                .line_height(if is_current { px(19.0) } else { px(18.0) })
-                                .font_weight(if is_current { FontWeight::BOLD } else { FontWeight::NORMAL })
-                                .text_color(if is_current {
-                                    rgb(FG)
-                                } else if is_skipped {
-                                    faint()
-                                } else {
-                                    muted()
-                                }),
-                        ),
-                );
+                .child(item_row);
             if let Some(ans) = item.answer.as_ref() {
                 row = row.child(walk_answer_line(ans));
             }
@@ -14384,11 +14537,31 @@ fn composer(
     let stop_live = live;
 
     let has_draft = move || composer_has_draft(segments, attachments);
+    let walk_action = computed(move || {
+        if !parked_walk.with(Option::is_some)
+            || attachments.with(|list| list.iter().any(Attachment::shows_in_strip))
+        {
+            return None;
+        }
+        let plain = segments.with(|segs| {
+            if segs.len() != 1 {
+                return None;
+            }
+            match &segs[0].kind {
+                ComposerSegmentKind::Text { text } => Some(text.get()),
+                ComposerSegmentKind::Block { .. } => None,
+            }
+        })?;
+        parked_queue::walk_draft_action(&plain, true)
+    });
     let can_submit = move || {
         if !has_draft() {
             return false;
         }
         if status.get() != AgentStatus::Exited {
+            return true;
+        }
+        if walk_action.get().is_some() {
             return true;
         }
         attachments.with(Vec::is_empty)
@@ -14611,6 +14784,25 @@ fn composer(
                 attach_image_file_uri(&drop_live, target.as_ref(), uri);
             }
         })
+        .child(dynamic(move || {
+            let action = walk_action.get()?;
+            let (border_alpha, bg_alpha, tone) = match action {
+                WalkDraftAction::Enqueue { .. } => (0.55_f32, 0.08_f32, rgb(theme::current().vars.info)),
+                WalkDraftAction::Skip { .. } => (0.48_f32, 0.06_f32, warning()),
+                WalkDraftAction::Plan => (0.52_f32, 0.07_f32, success()),
+                WalkDraftAction::End => (0.28_f32, 0.04_f32, rgb(FG)),
+            };
+            Some(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(Rgba { a: border_alpha, ..tone })
+                    .bg(Rgba { a: bg_alpha, ..tone })
+                    .pointer_events(PointerEvents::None),
+            )
+        }))
         .child(
             view()
                 .absolute()
@@ -14824,7 +15016,7 @@ fn composer(
                 .child(
                     scroll()
                         .max_h(px(260.0))
-                        .child(each(items, |s| s.name.clone(), move |item, i| {
+                        .child(each(items, |s| s.insert.clone(), move |item, i| {
                             let accept_row = accept_menu.clone();
                             view()
                                 .flex_row()
@@ -14844,8 +15036,23 @@ fn composer(
                                         .flex_shrink_0()
                                         .text_color(move || {
                                             let vars = theme::current().vars;
-                                            let rivet = item.with(|i| i.insert.starts_with(RIVET_COMMAND_PREFIX));
-                                            Hsla::from(rgb(if rivet { vars.info } else { vars.accent }))
+                                            let tone = item.with(|i| {
+                                                let ins = i.insert.trim_end();
+                                                if ins.eq_ignore_ascii_case("@skip") || ins.eq_ignore_ascii_case("@next") {
+                                                    warning()
+                                                } else if ins.eq_ignore_ascii_case("@plan") {
+                                                    success()
+                                                } else if ins.eq_ignore_ascii_case("@end") {
+                                                    muted()
+                                                } else if ins.starts_with(RIVET_COMMAND_PREFIX)
+                                                    || ins.eq_ignore_ascii_case("@q")
+                                                {
+                                                    rgb(vars.info)
+                                                } else {
+                                                    rgb(vars.accent)
+                                                }
+                                            });
+                                            Hsla::from(tone)
                                         }),
                                 )
                                 .child(dynamic(move || {
@@ -14871,7 +15078,7 @@ fn composer(
                 )
         }))
         .child(active_todo_header(parked_header_live.clone()))
-        .child(parked_queue_header(shell, id, parked_header_live))
+        .child(parked_queue_header(shell, id, parked_header_live, walk_action))
         .child(
             scroll()
                 .w_full()
@@ -15045,11 +15252,15 @@ fn composer(
                         .items_center()
                         .gap_2()
                         .flex_shrink_0()
-                        .child(when(
-                            move || is_busy() && has_draft(),
-                            move || {
-                                let queue_btn = queue_btn.clone();
-                                let btn = view()
+                        .child(dynamic(move || {
+                            if !is_busy() || !has_draft() {
+                                return None;
+                            }
+                            let queue_btn = queue_btn.clone();
+                            let btn = if let Some(action) = walk_action.get() {
+                                walk_action_button(action, queue_btn)
+                            } else {
+                                view()
                                     .w(px(32.0))
                                     .h(px(32.0))
                                     .items_center()
@@ -15063,19 +15274,28 @@ fn composer(
                                             .text_size(px(16.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(move || rgb(theme::current().xterm.background)),
-                                    );
-                                if !reduce_motion() {
-                                    let p = animated_value(0.0);
-                                    let s = p.interpolate(&[0.0, 1.0], &[0.82, 1.0]);
-                                    let _ = p.timing(1.0, 150.0, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
-                                    cleanup(move || p.stop());
-                                    btn.bind_opacity(&p).bind_scale(&s)
-                                } else {
-                                    btn
+                                    )
+                            };
+                            if !reduce_motion() {
+                                let p = animated_value(0.0);
+                                let s = p.interpolate(&[0.0, 1.0], &[0.82, 1.0]);
+                                let _ = p.timing(1.0, 150.0, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+                                cleanup(move || p.stop());
+                                Some(btn.bind_opacity(&p).bind_scale(&s).into_element())
+                            } else {
+                                Some(btn.into_element())
+                            }
+                        }))
+                        .child(dynamic(move || {
+                            if !is_busy() {
+                                if let Some(action) = walk_action.get() {
+                                    return walk_action_button(action, send_btn.clone())
+                                        .bind_scale(&btn_scale)
+                                        .into_element();
                                 }
-                            },
-                        ))
-                        .child(
+                            }
+                            let send_btn = send_btn.clone();
+                            let stop_live = stop_live.clone();
                             view()
                                 .flex_shrink_0()
                                 .w(px(32.0))
@@ -15098,9 +15318,16 @@ fn composer(
                                     text(move || if is_busy() { "■" } else { "↑" })
                                         .text_size(move || if is_busy() { px(12.0) } else { px(16.0) })
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(move || if is_busy() { rgb(FG) } else { rgb(theme::current().xterm.background) }),
-                                ),
-                        ),
+                                        .text_color(move || {
+                                            if is_busy() {
+                                                rgb(FG)
+                                            } else {
+                                                rgb(theme::current().xterm.background)
+                                            }
+                                        }),
+                                )
+                                .into_element()
+                        })),
                 ),
         )
 }
@@ -15599,17 +15826,54 @@ fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: Option<Rc<d
         ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandSpanTone {
+    Harness,
+    Rivet,
+    WalkSkip,
+    WalkPlan,
+    WalkEnd,
+}
+
 /// Byte range of a leading command token, the harness's `/command` or Rivet's
 /// own `@rivet/command`, and whether it is Rivet's.
+#[cfg(test)]
 fn leading_command_span(body: &str) -> Option<(usize, usize, bool)> {
+    leading_command_span_in(body, false).map(|(s, e, tone)| (s, e, tone != CommandSpanTone::Harness))
+}
+
+/// Byte range and visual tone of a leading command token in `body`.
+/// In `@rivet/q` walk mode, also recognizes the short `@q`, `@skip`, `@next`,
+/// `@plan`, and `@end` prefixes.
+fn leading_command_span_in(body: &str, in_walk: bool) -> Option<(usize, usize, CommandSpanTone)> {
     let lead = body.len() - body.trim_start_matches([' ', '\t']).len();
     let token = &body[lead..];
-    let (prefix_len, rest, rivet) = match token.strip_prefix('/') {
-        Some(rest) => (1, rest, false),
-        None => (RIVET_COMMAND_PREFIX.len(), strip_rivet_prefix(token)?, true),
+    if in_walk {
+        if let Some(after_q) = token.strip_prefix("@q").or_else(|| token.strip_prefix("@Q")) {
+            if after_q.is_empty() || after_q.starts_with(char::is_whitespace) {
+                return Some((lead, lead + 2, CommandSpanTone::Rivet));
+            }
+        }
+        let word_end = token.find(char::is_whitespace).unwrap_or(token.len());
+        let word = &token[..word_end];
+        if token[word_end..].trim().is_empty() {
+            if word.eq_ignore_ascii_case("@skip") || word.eq_ignore_ascii_case("@next") {
+                return Some((lead, lead + word_end, CommandSpanTone::WalkSkip));
+            }
+            if word.eq_ignore_ascii_case("@plan") {
+                return Some((lead, lead + word_end, CommandSpanTone::WalkPlan));
+            }
+            if word.eq_ignore_ascii_case("@end") {
+                return Some((lead, lead + word_end, CommandSpanTone::WalkEnd));
+            }
+        }
+    }
+    let (prefix_len, rest, tone) = match token.strip_prefix('/') {
+        Some(rest) => (1, rest, CommandSpanTone::Harness),
+        None => (RIVET_COMMAND_PREFIX.len(), strip_rivet_prefix(token)?, CommandSpanTone::Rivet),
     };
     let cmd_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    (cmd_len > 0).then_some((lead, lead + prefix_len + cmd_len, rivet))
+    (cmd_len > 0).then_some((lead, lead + prefix_len + cmd_len, tone))
 }
 
 /// Paints a user message with `[Image #N]`, `[Note: ...]`, and inline link chip
@@ -15624,6 +15888,18 @@ fn paint_tagged_text(
     links: &[(String, String)],
     on_open_link: Option<&Rc<dyn Fn(String)>>,
 ) -> AnyElement {
+    paint_tagged_text_in(body, font_size, line_height, max_lines, links, on_open_link, false)
+}
+
+fn paint_tagged_text_in(
+    body: &str,
+    font_size: f32,
+    line_height: Option<f32>,
+    max_lines: Option<u32>,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+    in_walk: bool,
+) -> AnyElement {
     let v = theme::current().vars;
     let mut out = text("")
         .font_family(terminals::font_family())
@@ -15637,12 +15913,19 @@ fn paint_tagged_text(
     }
     let mut pos = 0;
     // Highlight a leading command token in the composer and sent user bubbles:
-    // the harness's `/command` in accent, Rivet's `@rivet/command` in info.
-    if let Some((lead, end, rivet)) = leading_command_span(body) {
+    // the harness's `/command` in accent, Rivet's `@rivet/command` / walk `@q` in info,
+    // and walk `@skip` / `@next` in warning.
+    if let Some((lead, end, tone)) = leading_command_span_in(body, in_walk) {
         if lead > 0 {
             out = out.child(body[..lead].to_owned());
         }
-        let c = rgb(if rivet { v.info } else { v.accent });
+        let c = match tone {
+            CommandSpanTone::Harness => rgb(v.accent),
+            CommandSpanTone::Rivet => rgb(v.info),
+            CommandSpanTone::WalkSkip => warning(),
+            CommandSpanTone::WalkPlan => success(),
+            CommandSpanTone::WalkEnd => muted(),
+        };
         out = out.child(
             text(body[lead..end].to_owned())
                 .text_color(c)
@@ -16600,35 +16883,30 @@ fn utf16_of(s: &str, byte: usize) -> u32 {
     s[..byte.min(s.len())].encode_utf16().count() as u32
 }
 
-/// Matches the composer's leading command token while the caret is still in
-/// it: `/<query>` against the harness's slash commands, and `@rivet/<query>`
-/// (or any prefix of `@rivet/`) against Rivet's own commands.
-fn slash_suggestions(text: &str, caret_byte: usize, server_cmds: &[SlashCommand], in_walk: bool) -> Option<SlashMenu> {
-    let head = &text[..caret_byte.min(text.len())];
-    let token = head.trim_start_matches([' ', '\t']);
-    let from = head.len() - token.len();
-    // Stop suggesting once the user moves past the command word into arguments.
-    if token.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let rivet;
-    let (prefix, query, commands): (&str, String, &[SlashCommand]) = if let Some(rest) = token.strip_prefix('/') {
-        ("/", rest.to_ascii_lowercase(), server_cmds)
-    } else if token.starts_with('@') {
-        let lower = token.to_ascii_lowercase();
-        let query = match lower.strip_prefix(RIVET_COMMAND_PREFIX) {
-            Some(q) => q.to_owned(),
-            None if RIVET_COMMAND_PREFIX.starts_with(lower.as_str()) => String::new(),
-            None => return None,
-        };
-        rivet = rivet_commands(in_walk);
-        (RIVET_COMMAND_PREFIX, query, &rivet)
-    } else {
-        return None;
+fn walk_shorthand_commands() -> Vec<SlashCommand> {
+    let cmd = |name: &str, description: &str, hint: Option<&str>| SlashCommand {
+        name: name.into(),
+        description: description.into(),
+        hint: hint.map(Into::into),
     };
-    let mut exact = Vec::new();
-    let mut prefix_matches = Vec::new();
-    let mut contains = Vec::new();
+    vec![
+        cmd("q", "Enqueue this item (with optional note) and advance", Some("[note]")),
+        cmd("skip", "Skip this walk item and advance", None),
+        cmd("next", "Skip this walk item and advance", None),
+        cmd("plan", "Plan all queued items and end the walk", None),
+        cmd("end", "End the active walk without clearing the queue", None),
+    ]
+}
+
+fn collect_command_suggestions(
+    prefix: &str,
+    query: &str,
+    commands: &[SlashCommand],
+    match_desc: bool,
+    exact: &mut Vec<SlashSuggestion>,
+    prefix_matches: &mut Vec<SlashSuggestion>,
+    contains: &mut Vec<SlashSuggestion>,
+) {
     for cmd in commands {
         let name_lower = cmd.name.to_ascii_lowercase();
         let desc_lower = cmd.description.to_ascii_lowercase();
@@ -16643,14 +16921,93 @@ fn slash_suggestions(text: &str, caret_byte: usize, server_cmds: &[SlashCommand]
             prefix_matches.push(item);
         } else if name_lower == query {
             exact.push(item);
-        } else if name_lower.starts_with(&query) {
+        } else if name_lower.starts_with(query) {
             prefix_matches.push(item);
-        } else if name_lower.contains(&query) || desc_lower.contains(&query) {
+        } else if match_desc && (name_lower.contains(query) || desc_lower.contains(query)) {
             contains.push(item);
         }
     }
-    prefix_matches.sort_by(|a, b| a.name.cmp(&b.name));
-    contains.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
+/// Matches the composer's leading command token while the caret is still in
+/// it: `/<query>` against the harness's slash commands, `@rivet/<query>`
+/// (or any prefix of `@rivet/`) against Rivet's own commands, and while in a
+/// `@rivet/q` walk, `@q`, `@skip`, and `@next`.
+fn slash_suggestions(text: &str, caret_byte: usize, server_cmds: &[SlashCommand], in_walk: bool) -> Option<SlashMenu> {
+    let head = &text[..caret_byte.min(text.len())];
+    let token = head.trim_start_matches([' ', '\t']);
+    let from = head.len() - token.len();
+    // Stop suggesting once the user moves past the command word into arguments.
+    if token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let mut exact = Vec::new();
+    let mut prefix_matches = Vec::new();
+    let mut contains = Vec::new();
+    if let Some(rest) = token.strip_prefix('/') {
+        let query = rest.to_ascii_lowercase();
+        collect_command_suggestions("/", &query, server_cmds, true, &mut exact, &mut prefix_matches, &mut contains);
+        prefix_matches.sort_by(|a, b| a.name.cmp(&b.name));
+        contains.sort_by(|a, b| a.name.cmp(&b.name));
+    } else if token.starts_with('@') {
+        let lower = token.to_ascii_lowercase();
+        if let Some(q) = lower.strip_prefix(RIVET_COMMAND_PREFIX) {
+            let rivet = rivet_commands(in_walk);
+            collect_command_suggestions(
+                RIVET_COMMAND_PREFIX,
+                q,
+                &rivet,
+                true,
+                &mut exact,
+                &mut prefix_matches,
+                &mut contains,
+            );
+            prefix_matches.sort_by(|a, b| a.name.cmp(&b.name));
+            contains.sort_by(|a, b| a.name.cmp(&b.name));
+        } else {
+            let mut matched_any_group = false;
+            if in_walk {
+                let short_q = &lower[1..];
+                let shorts = walk_shorthand_commands();
+                let mut short_prefix = Vec::new();
+                collect_command_suggestions(
+                    "@",
+                    short_q,
+                    &shorts,
+                    false,
+                    &mut exact,
+                    &mut short_prefix,
+                    &mut contains,
+                );
+                if !exact.is_empty() || !short_prefix.is_empty() || !contains.is_empty() {
+                    matched_any_group = true;
+                }
+                prefix_matches.extend(short_prefix);
+            }
+            if RIVET_COMMAND_PREFIX.starts_with(lower.as_str()) {
+                matched_any_group = true;
+                let rivet = rivet_commands(in_walk);
+                let mut rivet_prefix = Vec::new();
+                collect_command_suggestions(
+                    RIVET_COMMAND_PREFIX,
+                    "",
+                    &rivet,
+                    false,
+                    &mut exact,
+                    &mut rivet_prefix,
+                    &mut contains,
+                );
+                rivet_prefix.sort_by(|a, b| a.name.cmp(&b.name));
+                prefix_matches.extend(rivet_prefix);
+            }
+            if !matched_any_group {
+                return None;
+            }
+            contains.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+    } else {
+        return None;
+    }
     let mut items = Vec::new();
     items.extend(exact);
     items.extend(prefix_matches);
@@ -16664,7 +17021,7 @@ fn slash_suggestions(text: &str, caret_byte: usize, server_cmds: &[SlashCommand]
 fn slash_menu_matches_exact(text: &str, caret_byte: usize, menu: &SlashMenu, item: &SlashSuggestion) -> bool {
     let at = caret_byte.min(text.len());
     let typed = text.get(menu.from.min(at)..at).unwrap_or("").trim();
-    typed == item.insert.trim_end()
+    typed.eq_ignore_ascii_case(item.insert.trim_end())
 }
 
 #[cfg(test)]
@@ -20883,10 +21240,31 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                 assert_eq!(walk.cursor, 0);
                 assert!(!walk.expanded);
 
-                // 2. Strict mode: plain follow-up question passes through to ACP without moving cursor.
+                // 2. Strict mode: plain follow-up question passes through to ACP without moving cursor,
+                //    auto-prepending a `<q-item>` semantic block once per cursor while leaving slash commands alone.
                 set_composer_plain_text(&live, "why does retry skip the timestamp?".into(), false);
                 assert!(!try_handle_parked_command(shell, 1, &live, &[]));
                 assert_eq!(live.parked_walk.get_untracked().unwrap().cursor, 0);
+                assert_eq!(prepend_walk_focus_if_needed(&live, "/compact".into()), "/compact");
+                let first_sent = prepend_walk_focus_if_needed(&live, "why does retry skip the timestamp?".into());
+                assert_eq!(
+                    first_sent,
+                    "<q-item>1/2: `src/retry.rs:42` skips timestamp write</q-item>\nwhy does retry skip the timestamp?"
+                );
+                assert_eq!(
+                    parse_semantic_parts(&first_sent, false),
+                    vec![
+                        ComposerPart::Block {
+                            tag: "q-item".into(),
+                            content: "1/2: `src/retry.rs:42` skips timestamp write".into(),
+                        },
+                        ComposerPart::Text("\nwhy does retry skip the timestamp?".into()),
+                    ]
+                );
+                assert_eq!(
+                    prepend_walk_focus_if_needed(&live, "and on restart?".into()),
+                    "and on restart?"
+                );
 
                 // 3. `@rivet/q <note>` queues the item, records the answer under item 0, and advances to item 1.
                 set_composer_plain_text(&live, "@rivet/q write timestamp on retry".into(), false);
@@ -20897,6 +21275,16 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                 assert_eq!(
                     walk.items[0].answer,
                     Some(WalkAnswer::Queued("write timestamp on retry".into()))
+                );
+                // Advancing to item 1 emits item 1's `<q-item>` block on the next submission,
+                // unless the draft already contains a `<q-item>` block (e.g., prompt pullback).
+                assert_eq!(
+                    prepend_walk_focus_if_needed(&live, "<q-item>custom</q-item>\nquestion".into()),
+                    "<q-item>custom</q-item>\nquestion"
+                );
+                assert_eq!(
+                    prepend_walk_focus_if_needed(&live, "is this flag still read?".into()),
+                    "<q-item>2/2: stale flag in `src/flags.rs:10`</q-item>\nis this flag still read?"
                 );
 
                 // 4. `skip` marks item 1 skipped and finishes the walk with a summary notice.
@@ -20923,6 +21311,62 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                 );
                 confirm_clear_parked(&live);
                 assert_eq!(live.parked_count.get_untracked(), 0);
+
+                // 6. Walk shorthands: bare `@q` enqueues current item as-is, `@q <note>` queues note, `@next` / `@skip` advance.
+                set_composer_plain_text(&live, "@rivet/q\n- Fix retry in `src/retry.rs:42`\n- Clean up stale flag\n- Drop old cache".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                assert_eq!(live.parked_walk.get_untracked().unwrap().items.len(), 3);
+
+                set_composer_plain_text(&live, "@q".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                assert_eq!(live.parked_count.get_untracked(), 1);
+                let walk = live.parked_walk.get_untracked().expect("walk on item 1");
+                assert_eq!(walk.cursor, 1);
+                assert_eq!(
+                    walk.items[0].answer,
+                    Some(WalkAnswer::Queued("Fix retry in `src/retry.rs:42`".into()))
+                );
+
+                set_composer_plain_text(&live, "@next".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                let walk = live.parked_walk.get_untracked().expect("walk on item 2");
+                assert_eq!(walk.cursor, 2);
+                assert_eq!(walk.items[1].answer, Some(WalkAnswer::Skipped));
+
+                set_composer_plain_text(&live, "@q drop legacy cache key".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                assert!(live.parked_walk.get_untracked().is_none());
+                assert_eq!(live.parked_count.get_untracked(), 2);
+                assert_eq!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::Notice("Done — 2 queued.".into()))
+                );
+
+                // `@end` closes the walk early without clearing queued items.
+                set_composer_plain_text(&live, "@rivet/q\nOnly one item".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                set_composer_plain_text(&live, "@end".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                assert!(live.parked_walk.get_untracked().is_none());
+                assert_eq!(live.parked_count.get_untracked(), 2);
+
+                // `@plan` ends the walk and queues the combined plan prompt (or notices if session exited).
+                set_composer_plain_text(&live, "@rivet/q\nOnly one item".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                set_composer_plain_text(&live, "@plan".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                assert!(live.parked_walk.get_untracked().is_none());
+
+                // `@skip` finishes a 1-item walk cleanly.
+                set_composer_plain_text(&live, "@rivet/q\nOnly one item".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                set_composer_plain_text(&live, "@skip".into(), false);
+                assert!(try_handle_parked_command(shell, 1, &live, &[]));
+                assert!(live.parked_walk.get_untracked().is_none());
+                assert_eq!(
+                    live.parked_overlay.get_untracked(),
+                    Some(ParkedOverlay::Notice("Done — 0 queued.".into()))
+                );
 
                 parked_queue::set_test_queue_root(None);
                 let _ = std::fs::remove_dir_all(&tmp_root_run);
@@ -21318,6 +21762,28 @@ Active phase 2/2 \"Verify & Push\" (0/2).
         assert!(slash_menu_matches_exact("/reload", 7, &exact_slash, &exact_slash.items[0]));
         let walk = slash_suggestions("@rivet/", 7, &server, true).unwrap();
         assert!(walk.items.iter().any(|i| i.name == "end"));
+        let walk_at = slash_suggestions("@", 1, &server, true).unwrap();
+        assert_eq!(
+            walk_at.items.iter().take(5).map(|i| i.insert.as_str()).collect::<Vec<_>>(),
+            ["@q ", "@skip", "@next", "@plan", "@end"]
+        );
+        let walk_q = slash_suggestions("@q", 2, &server, true).unwrap();
+        assert_eq!(walk_q.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@q "]);
+        assert!(slash_menu_matches_exact("@q", 2, &walk_q, &walk_q.items[0]));
+        let walk_skip = slash_suggestions("@sk", 3, &server, true).unwrap();
+        assert_eq!(walk_skip.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@skip"]);
+        let walk_next = slash_suggestions("@ne", 3, &server, true).unwrap();
+        assert_eq!(walk_next.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@next"]);
+        let walk_plan = slash_suggestions("@pl", 3, &server, true).unwrap();
+        assert_eq!(walk_plan.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@plan"]);
+        let walk_end = slash_suggestions("@en", 3, &server, true).unwrap();
+        assert_eq!(walk_end.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@end"]);
+        assert!(slash_suggestions("@note", 5, &server, true).is_none());
+        assert!(slash_suggestions("@q", 2, &server, false).is_none());
+        assert!(slash_suggestions("@skip", 5, &server, false).is_none());
+        assert!(slash_suggestions("@next", 5, &server, false).is_none());
+        assert!(slash_suggestions("@plan", 5, &server, false).is_none());
+        assert!(slash_suggestions("@end", 4, &server, false).is_none());
         assert!(slash_suggestions("@alice", 6, &server, false).is_none());
     }
 
@@ -21330,6 +21796,20 @@ Active phase 2/2 \"Verify & Push\" (0/2).
         assert_eq!(leading_command_span("/"), None);
         assert_eq!(leading_command_span("@alice hi"), None);
         assert_eq!(leading_command_span("ask @rivet/reload"), None);
+        assert_eq!(leading_command_span_in("@q fix retry", false), None);
+        assert_eq!(leading_command_span_in("@q fix retry", true), Some((0, 2, CommandSpanTone::Rivet)));
+        assert_eq!(leading_command_span_in("  @Q", true), Some((2, 4, CommandSpanTone::Rivet)));
+        assert_eq!(leading_command_span_in("@query", true), None);
+        assert_eq!(leading_command_span_in("@skip", true), Some((0, 5, CommandSpanTone::WalkSkip)));
+        assert_eq!(leading_command_span_in("@next", true), Some((0, 5, CommandSpanTone::WalkSkip)));
+        assert_eq!(leading_command_span_in("@plan", true), Some((0, 5, CommandSpanTone::WalkPlan)));
+        assert_eq!(leading_command_span_in("@end", true), Some((0, 4, CommandSpanTone::WalkEnd)));
+        assert_eq!(leading_command_span_in("@skip extra", true), None);
+        assert_eq!(leading_command_span_in("@plan extra", true), None);
+        assert_eq!(leading_command_span_in("@end extra", true), None);
+        assert_eq!(leading_command_span_in("@skip", false), None);
+        assert_eq!(leading_command_span_in("@plan", false), None);
+        assert_eq!(leading_command_span_in("@end", false), None);
     }
 
     #[test]
