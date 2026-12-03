@@ -21,6 +21,7 @@ mod keybindings;
 mod kitty;
 mod mcp;
 mod notes;
+mod outage;
 mod panes;
 mod parked_queue;
 mod ports;
@@ -68,6 +69,7 @@ pub fn App() -> impl IntoElement {
     let shell = state::provide();
     let hub = hub::provide(shell);
     notes::provide(shell);
+    outage::provide(shell);
     group_memory::provide(shell);
     mcp::start(shell);
     let hints = hints::provide();

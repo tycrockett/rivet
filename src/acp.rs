@@ -280,6 +280,9 @@ pub enum AcpEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Real-time outage, overload, rate-limit, or retry notice emitted while
+    /// the agent is still running (from stderr, retry RPCs, or status updates).
+    OutageNotice(crate::outage::SessionOutageSignal),
     Error(String),
     Exited {
         code: Option<i32>,
@@ -1267,12 +1270,21 @@ impl LocalClient {
             }
         });
 
-        // Capture the tail of stderr so startup/protocol failures surface clearly.
+        // Capture the tail of stderr so startup/protocol failures surface clearly,
+        // and emit real-time outage/retry notices while the subprocess is still alive.
         let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
         let stderr_buf = stderr_tail.clone();
+        let stderr_tx = event_tx.clone();
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
+            let mut last_notice: Option<crate::outage::SessionOutageSignal> = None;
             for line in reader.lines().map_while(Result::ok) {
+                if let Some(sig) = crate::outage::classify_stderr_line(&line) {
+                    if last_notice.as_ref() != Some(&sig) {
+                        last_notice = Some(sig.clone());
+                        let _ = stderr_tx.send(AcpEvent::OutageNotice(sig));
+                    }
+                }
                 let mut q = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
                 if q.len() >= STDERR_TAIL_LINES {
                     q.pop_front();
@@ -2914,6 +2926,28 @@ fn handle_claude_stream_message(
                         }
                     }
                 }
+                "api_retry" => {
+                    let raw = msg
+                        .get("error")
+                        .or_else(|| msg.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Retrying model request");
+                    let mut sig = crate::outage::classify_error_text(raw).unwrap_or_else(|| {
+                        crate::outage::SessionOutageSignal {
+                            kind: crate::outage::SessionOutageKind::Retrying,
+                            title: "Retrying model request".to_owned(),
+                            detail: raw.to_owned(),
+                            retrying: true,
+                        }
+                    });
+                    sig.retrying = true;
+                    if !sig.title.to_ascii_lowercase().contains("retry") {
+                        sig.title.push_str(" — retrying");
+                    }
+                    let _ = tx.send(AcpEvent::OutageNotice(sig));
+                }
                 _ => {}
             }
         }
@@ -3003,6 +3037,11 @@ fn handle_claude_stream_message(
         "assistant" => {
             if msg.get("parent_tool_use_id").and_then(Value::as_str).is_some() {
                 return;
+            }
+            if let Some(err) = msg.get("error").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(sig) = crate::outage::classify_error_text(err) {
+                    let _ = tx.send(AcpEvent::OutageNotice(sig));
+                }
             }
             let Some(message) = msg.get("message") else {
                 return;
@@ -3109,6 +3148,22 @@ fn handle_claude_stream_message(
                     output: Some(output),
                     raw_input: None,
                 }));
+            }
+        }
+        "rate_limit_event" => {
+            if let Some(info) = msg.get("rate_limit_info") {
+                let status = info.get("status").and_then(Value::as_str).unwrap_or("");
+                if !status.is_empty() && status != "allowed" {
+                    let rate_type = info.get("rateLimitType").and_then(Value::as_str).unwrap_or("rate limit");
+                    let detail = format!("Claude Code rate limit ({rate_type}): {status}");
+                    let sig = crate::outage::classify_error_text(&detail).unwrap_or(crate::outage::SessionOutageSignal {
+                        kind: crate::outage::SessionOutageKind::RateLimited,
+                        title: "Rate limited".to_owned(),
+                        detail,
+                        retrying: false,
+                    });
+                    let _ = tx.send(AcpEvent::OutageNotice(sig));
+                }
             }
         }
         "result" => {
@@ -3544,6 +3599,40 @@ fn handle_rho_rpc_message(
                 let _ = tx.send(AcpEvent::Usage(usage));
             }
         }
+        "retry" | "auto_retry_start" | "api_retry" => {
+            let raw = msg
+                .get("error")
+                .or_else(|| msg.get("message"))
+                .or_else(|| msg.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Retrying model request");
+            let mut sig = crate::outage::classify_error_text(raw).unwrap_or_else(|| {
+                crate::outage::SessionOutageSignal {
+                    kind: crate::outage::SessionOutageKind::Retrying,
+                    title: "Retrying model request".to_owned(),
+                    detail: raw.to_owned(),
+                    retrying: true,
+                }
+            });
+            sig.retrying = true;
+            if !sig.title.to_ascii_lowercase().contains("retry") {
+                sig.title.push_str(" — retrying");
+            }
+            let _ = tx.send(AcpEvent::OutageNotice(sig));
+        }
+        "warning" | "notice" => {
+            if let Some(raw) = msg
+                .get("message")
+                .or_else(|| msg.get("error"))
+                .and_then(Value::as_str)
+            {
+                if let Some(sig) = crate::outage::classify_error_text(raw) {
+                    let _ = tx.send(AcpEvent::OutageNotice(sig));
+                }
+            }
+        }
         "error" => {
             let message = msg
                 .get("message")
@@ -3597,6 +3686,20 @@ fn handle_message(
         if method == "session/update" {
             for event in parse_session_updates_with_state(msg.get("params"), state) {
                 let _ = tx.send(event);
+            }
+        } else if matches!(method, "$/logMessage" | "notifications/message" | "window/logMessage" | "session/error") {
+            let text = msg
+                .get("params")
+                .and_then(|p| {
+                    p.get("message")
+                        .or_else(|| p.get("data"))
+                        .or_else(|| p.get("error"))
+                        .and_then(Value::as_str)
+                });
+            if let Some(raw) = text {
+                if let Some(sig) = crate::outage::classify_error_text(raw) {
+                    let _ = tx.send(AcpEvent::OutageNotice(sig));
+                }
             }
         }
         return;
@@ -4198,6 +4301,25 @@ fn parse_session_update(params: Option<&Value>) -> Option<AcpEvent> {
         }
         "usage_update" | "context_usage_update" | "session_usage_update" => {
             extract_context_usage(update).map(AcpEvent::Usage)
+        }
+        "retry" | "api_retry" | "error" | "warning" | "status_update" => {
+            let raw = update
+                .get("message")
+                .or_else(|| update.get("error"))
+                .or_else(|| update.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| extract_content_text(update.get("content")));
+            let is_retry = matches!(kind, "retry" | "api_retry");
+            let sig = raw.as_deref().and_then(crate::outage::classify_error_text).or_else(|| {
+                is_retry.then(|| crate::outage::SessionOutageSignal {
+                    kind: crate::outage::SessionOutageKind::Retrying,
+                    title: "Retrying model request".to_owned(),
+                    detail: raw.unwrap_or_else(|| "Agent is retrying the model request".to_owned()),
+                    retrying: true,
+                })
+            })?;
+            Some(AcpEvent::OutageNotice(sig))
         }
         _ => None,
     }
@@ -7071,6 +7193,62 @@ done
         // Fallback when set_config_option returns -32601 -> session/set_model.
         client.set_model(Some("model"), "m1").unwrap();
         assert_eq!(next_steer_event(&mut rx), AcpEvent::CurrentModel("m1".into()));
+
+        client.close();
+    }
+
+    #[test]
+    fn streams_live_stderr_outage_notice_while_session_stays_alive() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"omp"}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_outage"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' 'HTTP 529 overloaded_error: Overloaded, retrying in 4s...' >&2
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#;
+        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], Vec::new(), None).unwrap();
+        assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { .. }));
+
+        client
+            .send_prompt("hello", None, &[PromptBlock::Text("hello".into())])
+            .unwrap();
+        let mut saw_outage = false;
+        let mut saw_done = false;
+        while !(saw_outage && saw_done) {
+            match next_steer_event(&mut rx) {
+                AcpEvent::OutageNotice(sig) => {
+                    assert_eq!(sig.kind, crate::outage::SessionOutageKind::Overloaded);
+                    assert!(sig.retrying);
+                    saw_outage = true;
+                }
+                AcpEvent::TurnDone { error: None, .. } => {
+                    saw_done = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_outage, "expected live OutageNotice from stderr before exit");
+        assert!(saw_done, "expected TurnDone to follow");
+
+        let parsed = parse_session_update(Some(&json!({
+            "update": {
+                "sessionUpdate": "retry",
+                "message": "503 Service Unavailable"
+            }
+        })));
+        assert!(matches!(
+            parsed,
+            Some(AcpEvent::OutageNotice(sig)) if sig.kind == crate::outage::SessionOutageKind::ServiceUnavailable
+        ));
 
         client.close();
     }

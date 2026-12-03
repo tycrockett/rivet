@@ -46,6 +46,7 @@ use crate::{
     acpd::{AttachedSession, DaemonQueuedPrompt, DaemonStatus, ReplayItem},
     git,
     icons::{self, ToolIcon},
+    outage::{self, OutageSeverity, Provider, ProviderCheckState, ProviderIncident, SessionOutageSignal},
     parked_queue::{self, ParkedItem, QCommand, WalkAnswer, WalkState},
     state::{AgentStatus, Select, Shell},
     terminals,
@@ -85,6 +86,14 @@ const SUBMIT_GLOW_MS: f32 = 360.0;
 const QUEUE_ENTER_MS: f32 = 220.0;
 /// Starting vertical offset (pt) of the 1-line queued prompt card rising from the composer.
 const QUEUE_ENTER_OFFSET_Y: f32 = 10.0;
+/// Silence duration (ms) during an active turn with no running tools before
+/// surfacing an unresponsive-model warning.
+const MODEL_STALL_THRESHOLD_MS: f64 = 25_000.0;
+/// Silence duration (ms) during `AgentStatus::Starting` before surfacing a
+/// slow/unresponsive session startup warning.
+const STARTUP_STALL_THRESHOLD_MS: f64 = 20_000.0;
+/// Unresponsive duration (seconds) after which a stall escalates to `Major` severity.
+const STALL_MAJOR_SECS: u64 = 60;
 /// Same corner radius as the palette frame, cards, and terminal boxes.
 const RADIUS: f32 = 12.0;
 const FG: u32 = 0xffffff;
@@ -1010,12 +1019,281 @@ struct LiveAgent {
     pending_queue_clear: Rc<RefCell<Option<PathBuf>>>,
     /// Active `/reload` transition waiting for the replacement subprocess to replay or reach `Ready`.
     pending_reload: Rc<RefCell<Option<PendingReload>>>,
+    /// Outage, retry, and unresponsive-model tracking signals for this ACP session.
+    outage: OutageSignals,
 }
 
 impl LiveAgent {
     fn client(&self) -> Option<Arc<AcpClient>> {
         self.client.borrow().clone()
     }
+}
+
+#[derive(Clone, Copy)]
+struct OutageSignals {
+    /// Active outage / overload / retry signal reported by this ACP session.
+    session_notice: Signal<Option<SessionOutageSignal>>,
+    /// Wall-clock timestamp (`unix_ms`) of the last meaningful model/turn activity.
+    last_activity_ms: Signal<f64>,
+    /// Elapsed silence in seconds once the stall threshold is crossed.
+    unresponsive_secs: Signal<Option<u64>>,
+    /// Key of the currently dismissed banner so it stays quiet until a different outage occurs.
+    dismissed_key: Signal<Option<String>>,
+}
+
+impl OutageSignals {
+    fn new(owner: Owner) -> Self {
+        let now = nsh_core::time::unix_ms();
+        owner.run(|| Self {
+            session_notice: signal(None),
+            last_activity_ms: signal(now),
+            unresponsive_secs: signal(None),
+            dismissed_key: signal(None),
+        })
+    }
+
+    #[cfg(test)]
+    fn in_current_owner() -> Self {
+        let now = nsh_core::time::unix_ms();
+        Self {
+            session_notice: signal(None),
+            last_activity_ms: signal(now),
+            unresponsive_secs: signal(None),
+            dismissed_key: signal(None),
+        }
+    }
+}
+
+/// Resolved presentation model for the ACP outage / unresponsive-model banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutageBanner {
+    key: String,
+    severity: OutageSeverity,
+    badge: String,
+    title: String,
+    detail: Option<String>,
+    status_url: Option<String>,
+    refresh_provider: Option<Provider>,
+    can_stop: bool,
+    can_reload: bool,
+    checking: bool,
+}
+
+fn format_stall_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    }
+}
+
+fn compute_stall_secs(
+    status: AgentStatus,
+    has_active_tool: bool,
+    last_activity_ms: f64,
+    now_ms: f64,
+) -> Option<u64> {
+    let threshold = match status {
+        AgentStatus::Starting => STARTUP_STALL_THRESHOLD_MS,
+        AgentStatus::Running if !has_active_tool => MODEL_STALL_THRESHOLD_MS,
+        _ => return None,
+    };
+    let elapsed_ms = (now_ms - last_activity_ms).max(0.0);
+    if elapsed_ms < threshold {
+        return None;
+    }
+    Some((elapsed_ms / 1000.0).floor() as u64)
+}
+
+fn resolve_outage_banner(
+    status: AgentStatus,
+    provider: Option<Provider>,
+    provider_state: &ProviderCheckState,
+    fallback_incident: Option<&ProviderIncident>,
+    session_notice: Option<&SessionOutageSignal>,
+    unresponsive_secs: Option<u64>,
+    checking_status: bool,
+    dismissed_key: Option<&str>,
+) -> Option<OutageBanner> {
+    let active_incident = provider_state.incident().or(fallback_incident);
+    let can_stop = status == AgentStatus::Running;
+    let can_reload = matches!(status, AgentStatus::Starting | AgentStatus::Exited);
+
+    let banner = if let Some(inc) = active_incident {
+        let mut details = Vec::new();
+        if let Some(sig) = session_notice {
+            details.push(sig.title.clone());
+        } else if let Some(secs) = unresponsive_secs {
+            let dur = format_stall_duration(secs);
+            if status == AgentStatus::Starting {
+                details.push(format!("Session unresponsive for {dur}"));
+            } else {
+                details.push(format!("Model unresponsive for {dur}"));
+            }
+        }
+        if let Some(d) = inc.detail.as_deref().filter(|s| !s.is_empty()) {
+            details.push(d.to_owned());
+        }
+        let severity = match session_notice {
+            Some(sig) => inc.severity.max(sig.kind.severity()),
+            None => inc.severity,
+        };
+        let badge = match severity {
+            OutageSeverity::Major => "OUTAGE",
+            OutageSeverity::Degraded => "DEGRADED",
+        };
+        OutageBanner {
+            key: format!("incident:{}:{}", inc.provider.label(), inc.id),
+            severity,
+            badge: badge.to_owned(),
+            title: format!("{}: {}", inc.provider.label(), inc.title),
+            detail: (!details.is_empty()).then(|| details.join(" · ")),
+            status_url: Some(inc.url.clone()),
+            refresh_provider: Some(inc.provider),
+            can_stop: can_stop && (unresponsive_secs.is_some() || session_notice.is_some()),
+            can_reload: can_reload && (unresponsive_secs.is_some() || session_notice.is_some()),
+            checking: checking_status,
+        }
+    } else if let Some(sig) = session_notice {
+        let badge = if sig.retrying {
+            "RETRYING"
+        } else if sig.kind.severity() == OutageSeverity::Major {
+            "OUTAGE"
+        } else {
+            "DEGRADED"
+        };
+        let mut detail = sig.detail.clone();
+        if let Some(secs) = unresponsive_secs {
+            let dur = format_stall_duration(secs);
+            if !detail.is_empty() {
+                detail = format!("No response for {dur} · {detail}");
+            } else {
+                detail = format!("No response for {dur}");
+            }
+        }
+        OutageBanner {
+            key: format!("session:{:?}:{}", sig.kind, sig.title),
+            severity: sig.kind.severity(),
+            badge: badge.to_owned(),
+            title: sig.title.clone(),
+            detail: (!detail.is_empty()).then_some(detail),
+            status_url: provider.map(|p| p.status_url().to_owned()),
+            refresh_provider: provider,
+            can_stop,
+            can_reload,
+            checking: checking_status,
+        }
+    } else if let Some(secs) = unresponsive_secs {
+        let dur = format_stall_duration(secs);
+        let severity = if secs >= STALL_MAJOR_SECS {
+            OutageSeverity::Major
+        } else {
+            OutageSeverity::Degraded
+        };
+        let (key, title) = if status == AgentStatus::Starting {
+            ("stall:starting".to_owned(), format!("Session not responding ({dur})"))
+        } else {
+            ("stall:running".to_owned(), format!("Model not responding ({dur})"))
+        };
+        let detail = if checking_status {
+            match provider {
+                Some(p) => format!("Checking {} status…", p.label()),
+                None => "Checking provider status…".to_owned(),
+            }
+        } else if let Some(p) = provider {
+            if matches!(provider_state, ProviderCheckState::Operational) {
+                format!("{} status reports operational — request may be stuck or silently retrying.", p.label())
+            } else {
+                format!("No output received yet — check {} status or stop and retry.", p.label())
+            }
+        } else {
+            "No output received yet — the model may be overloaded, rate-limited, or stuck.".to_owned()
+        };
+        OutageBanner {
+            key,
+            severity,
+            badge: "UNRESPONSIVE".to_owned(),
+            title,
+            detail: Some(detail),
+            status_url: provider.map(|p| p.status_url().to_owned()),
+            refresh_provider: provider,
+            can_stop,
+            can_reload,
+            checking: checking_status,
+        }
+    } else {
+        return None;
+    };
+
+    if dismissed_key == Some(banner.key.as_str()) {
+        return None;
+    }
+    Some(banner)
+}
+
+fn tab_provider(live: &LiveAgent) -> Option<Provider> {
+    let model = live.model.get();
+    let model_id = live.models.with(|m| {
+        m.as_ref()
+            .map(|sm| sm.current_id.clone())
+            .filter(|s| !s.is_empty())
+    });
+    let agent_name = live.agent_name.get();
+    outage::infer_provider(model.as_deref(), model_id.as_deref(), Some(&agent_name), &live.harness)
+}
+
+fn tab_provider_untracked(live: &LiveAgent) -> Option<Provider> {
+    let model = live.model.get_untracked();
+    let model_id = live.models.with_untracked(|m| {
+        m.as_ref()
+            .map(|sm| sm.current_id.clone())
+            .filter(|s| !s.is_empty())
+    });
+    let agent_name = live.agent_name.get_untracked();
+    outage::infer_provider(model.as_deref(), model_id.as_deref(), Some(&agent_name), &live.harness)
+}
+
+fn has_active_tool_untracked(live: &LiveAgent) -> bool {
+    live.tool_calls
+        .borrow()
+        .values()
+        .any(|t| matches!(t.status.get_untracked(), ToolStatus::Pending | ToolStatus::InProgress))
+}
+
+fn touch_model_activity(live: &LiveAgent, clear_notice: bool) {
+    live.outage.last_activity_ms.set(nsh_core::time::unix_ms());
+    if live.outage.unresponsive_secs.get_untracked().is_some() {
+        live.outage.unresponsive_secs.set(None);
+    }
+    if live
+        .outage
+        .dismissed_key
+        .with_untracked(|k| k.as_deref().is_some_and(|s| s.starts_with("stall:")))
+    {
+        live.outage.dismissed_key.set(None);
+    }
+    if clear_notice && live.outage.session_notice.with_untracked(Option::is_some) {
+        live.outage.session_notice.set(None);
+    }
+}
+
+fn record_session_outage(live: &LiveAgent, sig: SessionOutageSignal) {
+    let next_key = format!("session:{:?}:{}", sig.kind, sig.title);
+    if live
+        .outage
+        .dismissed_key
+        .with_untracked(|k| k.as_deref().is_some_and(|s| s.starts_with("session:") && s != next_key))
+    {
+        live.outage.dismissed_key.set(None);
+    }
+    live.outage.session_notice.set(Some(sig));
+    outage::trigger_refresh(tab_provider_untracked(live), false);
 }
 
 /// Picks the byte length of the next progressive slice to reveal from buffered
@@ -1611,6 +1889,7 @@ pub fn start(
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
             refresh_parked_count_async(live.clone());
@@ -1675,6 +1954,7 @@ pub fn start(
                         parked_count: owner.run(|| signal(0)),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
                         pending_reload: Rc::new(RefCell::new(None)),
+                        outage: OutageSignals::new(owner),
                     },
                 )
             });
@@ -1784,6 +2064,7 @@ pub fn attach(
         parked_count: owner.run(|| signal(0)),
         pending_queue_clear: Rc::new(RefCell::new(None)),
         pending_reload: Rc::new(RefCell::new(None)),
+        outage: OutageSignals::new(owner),
     };
 
     refresh_parked_count_async(live.clone());
@@ -1874,6 +2155,11 @@ pub fn attach(
     live.status.set(final_status);
     if let Some(err) = snapshot.last_error {
         live.error.set(Some(err));
+    }
+    if let Some(sig) = snapshot.last_outage {
+        live.outage.session_notice.set(Some(sig));
+    } else if let Some(sig) = live.error.with_untracked(|e| e.as_deref().and_then(outage::classify_error_text)) {
+        live.outage.session_notice.set(Some(sig));
     }
     if final_status == AgentStatus::Exited && live.error.with_untracked(Option::is_none) {
         let detail = snapshot.exit_stderr.trim();
@@ -2305,6 +2591,7 @@ fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: 
     let blocks = build_prompt_blocks(&display_text, &attachments);
     let attachments_json = serialize_attachments(&attachments);
     live.error.set(None);
+    touch_model_activity(&live, true);
     clear_pending_permissions(&live);
     clear_pending_elicitations(&live, true);
     live.turn_had_ask_tool.set(false);
@@ -2374,6 +2661,18 @@ fn ingest_event(shell: Shell, id: u64, live: &LiveAgent, batcher: &StreamBatcher
         if should_clear {
             clear_transcript_for_reload(live);
         }
+    }
+    match &event {
+        AcpEvent::TextChunk(s) | AcpEvent::ThoughtChunk(s) if !s.is_empty() => {
+            touch_model_activity(live, true);
+        }
+        AcpEvent::ToolCall(_) | AcpEvent::ToolCallUpdate(_) => {
+            touch_model_activity(live, true);
+        }
+        AcpEvent::PermissionRequest(_) | AcpEvent::ElicitationRequest(_) => {
+            touch_model_activity(live, false);
+        }
+        _ => {}
     }
     match event {
         AcpEvent::TextChunk(chunk) => batcher.push_text(chunk),
@@ -2607,7 +2906,11 @@ fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<
     }
     live.turn_pr_refreshed.set(false);
     let has_queued = !live.queued_prompts.with_untracked(Vec::is_empty);
+    touch_model_activity(live, error.is_none());
     if let Some(msg) = error {
+        if let Some(sig) = outage::classify_error_text(&msg) {
+            record_session_outage(live, sig);
+        }
         live.error.set(Some(msg));
     } else if !cancelled && !has_queued && live.question.with_untracked(Option::is_none) {
         if let Some(questions) = extract_turn_questions(live, raw_ask.as_ref(), had_ask) {
@@ -2741,6 +3044,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             live.turn_had_elicitation.set(false);
             live.turn_pr_refreshed.set(false);
             *live.pending_ask_input.borrow_mut() = None;
+            touch_model_activity(live, true);
             live.status.set(AgentStatus::Idle);
             if let Some(client) = live.client() {
                 live.supports_steering.set(client.refresh_supports_steering());
@@ -2895,9 +3199,20 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             });
         }
         AcpEvent::UserChunk(chunk) => append_user(live, chunk),
-        AcpEvent::TextChunk(chunk) => append_assistant(live, chunk),
-        AcpEvent::ThoughtChunk(chunk) => append_thought(live, chunk),
+        AcpEvent::TextChunk(chunk) => {
+            if !chunk.is_empty() {
+                touch_model_activity(live, true);
+            }
+            append_assistant(live, chunk);
+        }
+        AcpEvent::ThoughtChunk(chunk) => {
+            if !chunk.is_empty() {
+                touch_model_activity(live, true);
+            }
+            append_thought(live, chunk);
+        }
         AcpEvent::ToolCall(tc) => {
+            touch_model_activity(live, true);
             record_ask_tool_call(live, &tc.id, tc.name.as_deref(), &tc.title, Some(tc.status), tc.raw_input.as_ref());
             let existing = live.tool_calls.borrow().get(&tc.id).copied();
             if let Some(tool) = existing {
@@ -3031,6 +3346,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 live.queue_nav.set(None);
             }
             live.error.set(None);
+            touch_model_activity(live, true);
             if live.pending_elicitations.borrow().is_empty() {
                 live.question.set(None);
             }
@@ -3068,27 +3384,41 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 }
             });
         }
+        AcpEvent::OutageNotice(sig) => {
+            record_session_outage(live, sig);
+        }
         AcpEvent::Error(msg) => {
+            if let Some(sig) = outage::classify_error_text(&msg) {
+                record_session_outage(live, sig);
+            }
             live.error.set(Some(msg));
         }
         AcpEvent::SteerCompleted { prompt_required, error } => {
             let local_item = live.local_steering_in_flight.borrow_mut().pop_front();
             if let Some(msg) = error {
+                if let Some(sig) = outage::classify_error_text(&msg) {
+                    record_session_outage(live, sig);
+                }
                 live.error.set(Some(msg));
             } else if prompt_required {
                 if let Some(client) = live.client() {
                     if client.is_daemon() {
                         if live.status.get_untracked() == AgentStatus::Idle {
+                            touch_model_activity(live, true);
                             live.status.set(AgentStatus::Running);
                             shell.update_agent(id, |a| a.status = AgentStatus::Running);
                         }
                     } else if let Some(item) = local_item {
                         let blocks = build_prompt_blocks(&item.text, &item.attachments);
+                        touch_model_activity(live, true);
                         live.status.set(AgentStatus::Running);
                         shell.update_agent(id, |a| a.status = AgentStatus::Running);
                         if let Err(e) = client.send_prompt_blocks(&blocks) {
                             live.status.set(AgentStatus::Idle);
                             shell.update_agent(id, |a| a.status = AgentStatus::Idle);
+                            if let Some(sig) = outage::classify_error_text(&e) {
+                                record_session_outage(live, sig);
+                            }
                             live.error.set(Some(e));
                         }
                     }
@@ -3108,9 +3438,15 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             settle_running_tools(live, ToolStatus::Failed);
             clear_pending_permissions(live);
             clear_pending_elicitations(live, true);
+            live.outage.unresponsive_secs.set(None);
             live.status.set(AgentStatus::Exited);
             shell.update_agent(id, |a| a.status = AgentStatus::Exited);
             let detail = stderr.trim();
+            if live.outage.session_notice.with_untracked(Option::is_none) {
+                if let Some(sig) = outage::classify_error_text(detail) {
+                    record_session_outage(live, sig);
+                }
+            }
             if !detail.is_empty() {
                 live.error.set(Some(format!("Process exited ({}) — {detail}", exit_label(code))));
             } else if code.is_some_and(|c| c != 0) {
@@ -3400,6 +3736,7 @@ fn reload_session(shell: Shell, id: u64, live: &LiveAgent) {
     live.force_dispatch_on_cancel.set(false);
     live.local_steering_in_flight.borrow_mut().clear();
     live.error.set(None);
+    touch_model_activity(live, true);
     live.commands.set(Vec::new());
     if let Some(old_client) = live.client.borrow_mut().take() {
         old_client.close();
@@ -4786,8 +5123,9 @@ fn dot_wave_backdrop(play_on_mount: bool) -> ShaderView {
 }
 
 /// Spinning ring loader shown beneath the last chat entry while the ACP session
-/// is starting or actively running a turn.
-fn chat_spinner(status: Signal<AgentStatus>) -> impl IntoElement {
+/// is starting or actively running a turn, with a subtle status hint if the
+/// model is unresponsive or retrying after a provider error.
+fn chat_spinner(status: Signal<AgentStatus>, outage: OutageSignals) -> impl IntoElement {
     when(
         move || matches!(status.get(), AgentStatus::Starting | AgentStatus::Running),
         move || {
@@ -4795,10 +5133,29 @@ fn chat_spinner(status: Signal<AgentStatus>) -> impl IntoElement {
             let spin = Animation::timing(&angle, 360.0, Timing::new(850.0, Easing::Linear)).looped(None);
             let _ = spin.start();
             cleanup(move || spin.stop());
+            let hint = computed(move || {
+                if let Some(sig) = outage.session_notice.get() {
+                    return Some((sig.title, sig.kind.severity()));
+                }
+                let secs = outage.unresponsive_secs.get()?;
+                let dur = format_stall_duration(secs);
+                let label = if status.get() == AgentStatus::Starting {
+                    format!("Starting session · {dur}")
+                } else {
+                    format!("Waiting on model · {dur}")
+                };
+                let sev = if secs >= STALL_MAJOR_SECS {
+                    OutageSeverity::Major
+                } else {
+                    OutageSeverity::Degraded
+                };
+                Some((label, sev))
+            });
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
+                .gap_2()
                 .px_1()
                 .py_1()
                 .child(
@@ -4809,9 +5166,26 @@ fn chat_spinner(status: Signal<AgentStatus>) -> impl IntoElement {
                         .rounded_full()
                         .border_2()
                         .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.16))
-                        .border_t_color(move || Hsla::from(rgb(theme::current().vars.accent)))
+                        .border_t_color(move || match hint.get().map(|(_, s)| s) {
+                            Some(OutageSeverity::Major) => Hsla::from(error_tone()),
+                            Some(OutageSeverity::Degraded) => Hsla::from(warning()),
+                            None => Hsla::from(rgb(theme::current().vars.accent)),
+                        })
                         .bind_rotate(&angle),
                 )
+                .child(dynamic(move || {
+                    let (label, sev) = hint.get()?;
+                    let tone = match sev {
+                        OutageSeverity::Major => error_tone(),
+                        OutageSeverity::Degraded => warning(),
+                    };
+                    Some(
+                        text(label)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tone),
+                    )
+                }))
         },
     )
 }
@@ -4865,6 +5239,33 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     let follow_on_scroll = live.follow_tail.clone();
     let follow_on_content = live.follow_tail.clone();
     let status_on_content = live.status;
+
+    // Watch for an unresponsive model or slow session startup while this tab is mounted.
+    // On the initial transition into a stall, trigger an immediate provider status check.
+    {
+        let update_stall = {
+            let live = live.clone();
+            move || {
+                let st = live.status.get_untracked();
+                let active_tool = has_active_tool_untracked(&live);
+                let next = compute_stall_secs(
+                    st,
+                    active_tool,
+                    live.outage.last_activity_ms.get_untracked(),
+                    nsh_core::time::unix_ms(),
+                );
+                let prev = live.outage.unresponsive_secs.get_untracked();
+                if next != prev {
+                    live.outage.unresponsive_secs.set(next);
+                    if prev.is_none() && next.is_some() {
+                        outage::trigger_refresh(tab_provider_untracked(&live), false);
+                    }
+                }
+            }
+        };
+        update_stall();
+        set_interval(Duration::from_secs(2), update_stall);
+    }
 
     let play_wave = should_play_load_wave(
         live.status.get_untracked(),
@@ -4962,7 +5363,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                 }
                                             },
                                         ))
-                                        .child(chat_spinner(live.status)),
+                                        .child(chat_spinner(live.status, live.outage)),
                                 ),
                         )
                         .child(sticky_prompt_overlay(
@@ -4982,7 +5383,8 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                         .gap_2()
                         .child(permission_bar(shell, id, live.clone()))
                         .child(question_bar(shell, id, live.clone()))
-                        .child(error_bar(live.error))
+                        .child(outage_bar(shell, id, live.clone()))
+                        .child(error_bar(live.error, live.outage))
                         .child(queued_prompt_bar(shell, id, live.clone()))
                         .child(composer(shell, id, live)),
                 ),
@@ -10282,9 +10684,169 @@ fn question_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     })
 }
 
-fn error_bar(error: Signal<Option<String>>) -> impl IntoElement {
+fn outage_action_button(label: impl Into<SharedString>, tone: Rgba, on_press: impl Fn() + 'static) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .rounded_full()
+        .px(px(8.0))
+        .py(px(3.0))
+        .bg(rgba(0xffffff1a))
+        .hover(|s| s.bg(rgba(0xffffff2e)))
+        .cursor_pointer()
+        .on_press(on_press)
+        .child(
+            text(label.into())
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tone),
+        )
+}
+
+/// Surfaces active provider outages, overload/retry signals, and unresponsive
+/// model stalls right above the ACP composer with direct recovery actions.
+fn outage_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
+    let monitor = outage::maybe_monitor();
+    dynamic(move || {
+        let status = live.status.get();
+        let provider = tab_provider(&live);
+        let (provider_state, fallback_incident, checking) = match monitor {
+            Some(m) => match provider {
+                Some(p) => (m.state_of(p), None, m.is_checking(Some(p))),
+                None => {
+                    let fallback = m.active_incidents().into_iter().next();
+                    (ProviderCheckState::Unknown, fallback, m.is_checking(None))
+                }
+            },
+            None => (ProviderCheckState::Unknown, None, false),
+        };
+        let session_notice = live.outage.session_notice.get();
+        let unresponsive_secs = live.outage.unresponsive_secs.get();
+        let dismissed = live.outage.dismissed_key.get();
+
+        let banner = resolve_outage_banner(
+            status,
+            provider,
+            &provider_state,
+            fallback_incident.as_ref(),
+            session_notice.as_ref(),
+            unresponsive_secs,
+            checking,
+            dismissed.as_deref(),
+        )?;
+
+        let (bg_color, accent_color) = match banner.severity {
+            OutageSeverity::Major => (mix(0xf87171, 0x27272a, 0.24), error_tone()),
+            OutageSeverity::Degraded => (mix(0xf59e0b, 0x27272a, 0.22), warning()),
+        };
+
+        let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+        if banner.can_stop {
+            let stop_live = live.clone();
+            actions = actions.child(outage_action_button("Stop", rgb(FG), move || {
+                cancel_turn(shell, id, &stop_live);
+            }));
+        }
+        if banner.can_reload {
+            let reload_live = live.clone();
+            actions = actions.child(outage_action_button("Reload", rgb(FG), move || {
+                reload_session(shell, id, &reload_live);
+            }));
+        }
+        if let Some(url) = banner.status_url.clone() {
+            actions = actions.child(outage_action_button("Status ↗", accent_color, move || {
+                let _ = open_url(url.clone());
+            }));
+        }
+        let refresh_provider = banner.refresh_provider;
+        let refresh_label = if banner.checking { "Checking…" } else { "↻" };
+        actions = actions.child(outage_action_button(refresh_label, muted(), move || {
+            outage::trigger_refresh(refresh_provider, true);
+        }));
+        let dismiss_key = banner.key.clone();
+        let dismiss_sig = live.outage.dismissed_key;
+        actions = actions.child(outage_action_button("×", muted(), move || {
+            dismiss_sig.set(Some(dismiss_key.clone()));
+        }));
+
+        let header = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .bg(Hsla::from(accent_color).opacity(0.22))
+                            .child(
+                                text(banner.badge)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(accent_color),
+                            ),
+                    )
+                    .child(
+                        text(banner.title)
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(FG)),
+                    ),
+            )
+            .child(actions);
+
+        let mut card = view()
+            .w_full()
+            .flex_col()
+            .gap_1()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(Hsla::from(accent_color).opacity(0.45))
+            .px_3()
+            .py_2()
+            .bg(bg_color)
+            .child(header);
+
+        if let Some(detail) = banner.detail {
+            card = card.child(
+                text(detail)
+                    .font_family(terminals::font_family())
+                    .number_of_lines(2)
+                    .text_size(px(10.5))
+                    .line_height(px(16.0))
+                    .text_color(Hsla::from(rgb(FG)).opacity(0.8)),
+            );
+        }
+
+        Some(card)
+    })
+}
+
+fn error_bar(error: Signal<Option<String>>, outage: OutageSignals) -> impl IntoElement {
     dynamic(move || {
         let msg = error.get()?;
+        // Avoid showing the same provider outage twice when `outage_bar` is already displaying it.
+        if let Some(sig) = outage.session_notice.get() {
+            let session_key = format!("session:{:?}:{}", sig.kind, sig.title);
+            let dismissed = outage
+                .dismissed_key
+                .with(|k| k.as_deref() == Some(session_key.as_str()));
+            if !dismissed && outage::classify_error_text(&msg).is_some() {
+                return None;
+            }
+        }
         Some(
             view()
                 .w_full()
@@ -15694,6 +16256,7 @@ Which loader style do you want on the card?
             usage: Some(ContextUsage { used: 12_000, size: Some(200_000) }),
             status: DaemonStatus::Permission,
             last_error: None,
+            last_outage: None,
             exit_code: None,
             exit_stderr: String::new(),
             pending_permission: Some(PermissionRequest {
@@ -16133,6 +16696,7 @@ Which loader style do you want on the card?
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::in_current_owner(),
                 };
 
                 // 1. Typing `$role ` at start creates [Block(role), Text("")], focusing role.
@@ -16584,6 +17148,7 @@ Which loader style do you want on the card?
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live.clone()));
             TEST_LIVE.with(|c| *c.borrow_mut() = Some(live));
@@ -16784,6 +17349,7 @@ Which loader style do you want on the card?
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
 
@@ -17014,6 +17580,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::in_current_owner(),
                 };
 
                 let mk_tool = |name: &str| {
@@ -17113,6 +17680,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::in_current_owner(),
                 };
 
                 let mk_todo = |status: ToolStatus, out: &str| {
@@ -17274,6 +17842,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: owner.run(|| signal(0)),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::in_current_owner(),
                 };
 
                 let raw_ask_input = serde_json::json!({
@@ -17493,6 +18062,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         parked_count: signal(0),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
                         pending_reload: Rc::new(RefCell::new(None)),
+                        outage: OutageSignals::in_current_owner(),
                     }
                 });
 
@@ -17709,6 +18279,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         parked_count: signal(0),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
                         pending_reload: Rc::new(RefCell::new(None)),
+                        outage: OutageSignals::in_current_owner(),
                     }
                 });
 
@@ -17873,6 +18444,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::new(owner),
                 });
 
                 let mk_perm = |id: u64, tc_id: &str, title: &str| PermissionRequest {
@@ -18045,6 +18617,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::new(owner),
                 });
 
                 let mk_elic = |id: u64, msg: &str| crate::acp::ElicitationRequest {
@@ -18462,6 +19035,7 @@ done
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::new(owner),
                 });
 
                 // 1. Silent session/load (same session_id, zero replay chunks) keeps existing entries.
@@ -18561,5 +19135,121 @@ done
             })),
         }))
         .expect("reload resume/fallback semantics test passes");
+    }
+
+    #[test]
+    fn stall_detection_ignores_idle_and_active_tools_and_flags_silent_models() {
+        assert_eq!(compute_stall_secs(AgentStatus::Idle, false, 0.0, 100_000.0), None);
+        assert_eq!(compute_stall_secs(AgentStatus::Permission, false, 0.0, 100_000.0), None);
+        assert_eq!(compute_stall_secs(AgentStatus::Exited, false, 0.0, 100_000.0), None);
+        // Running tool calls (e.g. long bash/test command) must not trigger a model stall.
+        assert_eq!(compute_stall_secs(AgentStatus::Running, true, 0.0, 100_000.0), None);
+        // Below thresholds: no stall yet.
+        assert_eq!(compute_stall_secs(AgentStatus::Running, false, 10_000.0, 34_999.0), None);
+        assert_eq!(compute_stall_secs(AgentStatus::Starting, false, 10_000.0, 29_999.0), None);
+        // At/above thresholds: reports elapsed silent seconds.
+        assert_eq!(compute_stall_secs(AgentStatus::Running, false, 10_000.0, 42_500.0), Some(32));
+        assert_eq!(compute_stall_secs(AgentStatus::Starting, false, 10_000.0, 31_000.0), Some(21));
+    }
+
+    #[test]
+    fn outage_banner_merges_provider_incidents_session_errors_stalls_and_dismissals() {
+        let incident = ProviderIncident {
+            provider: Provider::Anthropic,
+            id: "inc_529".into(),
+            severity: OutageSeverity::Major,
+            title: "Elevated errors on Claude API".into(),
+            detail: Some("Investigating 529 errors.".into()),
+            url: "https://status.claude.com/incidents/inc_529".into(),
+        };
+        let state_outage = ProviderCheckState::Outage(incident.clone());
+
+        // 1. Confirmed provider outage combined with stall shows merged detail and Stop action.
+        let merged = resolve_outage_banner(
+            AgentStatus::Running,
+            Some(Provider::Anthropic),
+            &state_outage,
+            None,
+            None,
+            Some(35),
+            false,
+            None,
+        )
+        .expect("merged banner");
+        assert_eq!(merged.badge, "OUTAGE");
+        assert_eq!(merged.severity, OutageSeverity::Major);
+        assert_eq!(merged.title, "Anthropic: Elevated errors on Claude API");
+        assert!(merged.detail.as_deref().unwrap().contains("Model unresponsive for 35s"));
+        assert!(merged.detail.as_deref().unwrap().contains("Investigating 529 errors."));
+        assert!(merged.can_stop);
+        assert_eq!(merged.status_url.as_deref(), Some("https://status.claude.com/incidents/inc_529"));
+
+        // Dismissing that specific incident hides it, while a different incident ID still shows.
+        assert_eq!(
+            resolve_outage_banner(
+                AgentStatus::Running,
+                Some(Provider::Anthropic),
+                &state_outage,
+                None,
+                None,
+                Some(35),
+                false,
+                Some(&merged.key),
+            ),
+            None
+        );
+
+        // 2. Live session retry signal without a status-page outage yet.
+        let retry_sig = outage::classify_error_text("HTTP 529 overloaded_error — retrying in 5s").unwrap();
+        let retrying = resolve_outage_banner(
+            AgentStatus::Running,
+            Some(Provider::Anthropic),
+            &ProviderCheckState::Operational,
+            None,
+            Some(&retry_sig),
+            None,
+            false,
+            None,
+        )
+        .expect("retrying banner");
+        assert_eq!(retrying.badge, "RETRYING");
+        assert!(retrying.can_stop);
+        assert_eq!(retrying.status_url.as_deref(), Some("https://status.claude.com"));
+
+        // 3. Unresponsive model alone: Degraded at 30s, escalates to Major at 65s.
+        let stall_30 = resolve_outage_banner(
+            AgentStatus::Running,
+            Some(Provider::OpenAi),
+            &ProviderCheckState::Operational,
+            None,
+            None,
+            Some(30),
+            false,
+            None,
+        )
+        .expect("stall 30s");
+        assert_eq!(stall_30.badge, "UNRESPONSIVE");
+        assert_eq!(stall_30.severity, OutageSeverity::Degraded);
+        assert_eq!(stall_30.title, "Model not responding (30s)");
+        assert!(stall_30.detail.as_deref().unwrap().contains("OpenAI status reports operational"));
+        assert!(stall_30.can_stop);
+        assert!(!stall_30.can_reload);
+
+        let stall_65 = resolve_outage_banner(
+            AgentStatus::Starting,
+            Some(Provider::Google),
+            &ProviderCheckState::Unknown,
+            None,
+            None,
+            Some(65),
+            true,
+            None,
+        )
+        .expect("stall 65s");
+        assert_eq!(stall_65.severity, OutageSeverity::Major);
+        assert_eq!(stall_65.title, "Session not responding (1m 5s)");
+        assert_eq!(stall_65.detail.as_deref(), Some("Checking Google status…"));
+        assert!(stall_65.can_reload);
+        assert!(!stall_65.can_stop);
     }
 }

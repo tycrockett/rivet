@@ -47,7 +47,7 @@ use crate::{
 
 /// Bumped when the wire changes: a client that finds another version replaces
 /// the daemon, which ends its sessions.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Idle shutdown: no live session and no client for this long.
 /// `RIVET_ACPD_IDLE_MS` shortens it, for tests.
@@ -337,6 +337,8 @@ pub struct AttachedSession {
     pub usage: Option<ContextUsage>,
     pub status: DaemonStatus,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_outage: Option<crate::outage::SessionOutageSignal>,
     pub exit_code: Option<i32>,
     pub exit_stderr: String,
     #[serde(default)]
@@ -392,6 +394,7 @@ struct DaemonSession {
     usage: Option<ContextUsage>,
     status: DaemonStatus,
     last_error: Option<String>,
+    last_outage: Option<crate::outage::SessionOutageSignal>,
     exit_code: Option<i32>,
     exit_stderr: String,
     pending_permissions: VecDeque<PermissionRequest>,
@@ -483,6 +486,7 @@ impl DaemonSession {
             usage: self.usage,
             status: self.status,
             last_error: self.last_error.clone(),
+            last_outage: self.last_outage.clone(),
             exit_code: self.exit_code,
             exit_stderr: self.exit_stderr.clone(),
             pending_permission: self.pending_permissions.front().cloned(),
@@ -740,6 +744,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         usage: None,
                         status: DaemonStatus::Starting,
                         last_error: None,
+                        last_outage: None,
                         exit_code: None,
                         exit_stderr: String::new(),
                         pending_permissions: VecDeque::new(),
@@ -846,6 +851,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         DaemonStatus::Idle => {
                             s.status = DaemonStatus::Running;
                             s.last_error = None;
+                            s.last_outage = None;
                             s.pending_permissions.clear();
                             s.pending_elicitations.clear();
                             s.replay.push_user_prompt(display_text, attachments);
@@ -970,6 +976,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                                     let item = s.queued_prompts.remove(0);
                                     s.steering_in_flight.push_back(item.clone());
                                     s.last_error = None;
+                                    s.last_outage = None;
                                     s.replay.push_user_prompt(item.text.clone(), item.attachments.clone());
                                     let acp_client = s.client.clone();
                                     st.broadcast_event(
@@ -1261,14 +1268,17 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             PumpAction::None
         }
         AcpEvent::TextChunk(chunk) => {
+            s.last_outage = None;
             s.replay.push_assistant(chunk);
             PumpAction::None
         }
         AcpEvent::ThoughtChunk(chunk) => {
+            s.last_outage = None;
             s.replay.push_thought(chunk);
             PumpAction::None
         }
         AcpEvent::ToolCall(tc) => {
+            s.last_outage = None;
             s.replay.push_tool_call(tc.clone());
             if !matches!(tc.status, crate::acp::ToolStatus::Pending | crate::acp::ToolStatus::InProgress) {
                 s.prune_permissions_for_tool(&tc.id);
@@ -1276,6 +1286,7 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             PumpAction::None
         }
         AcpEvent::ToolCallUpdate(patch) => {
+            s.last_outage = None;
             s.replay.apply_tool_patch(patch);
             if patch
                 .status
@@ -1299,6 +1310,11 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             s.pending_elicitations.clear();
             if let Some(err) = error {
                 s.last_error = Some(err.clone());
+                if let Some(sig) = crate::outage::classify_error_text(err) {
+                    s.last_outage = Some(sig);
+                }
+            } else {
+                s.last_outage = None;
             }
             let cancelled = stop_reason.as_deref() == Some("cancelled");
             let had_error = error.is_some();
@@ -1321,6 +1337,9 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             let item = s.steering_in_flight.pop_front();
             if let Some(err) = error {
                 s.last_error = Some(err.clone());
+                if let Some(sig) = crate::outage::classify_error_text(err) {
+                    s.last_outage = Some(sig);
+                }
                 return PumpAction::None;
             }
             if *prompt_required {
@@ -1339,14 +1358,24 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             }
             PumpAction::None
         }
+        AcpEvent::OutageNotice(sig) => {
+            s.last_outage = Some(sig.clone());
+            PumpAction::None
+        }
         AcpEvent::Error(msg) => {
             s.last_error = Some(msg.clone());
+            if let Some(sig) = crate::outage::classify_error_text(msg) {
+                s.last_outage = Some(sig);
+            }
             PumpAction::None
         }
         AcpEvent::Exited { code, stderr } => {
             s.status = DaemonStatus::Exited;
             s.exit_code = *code;
             s.exit_stderr = stderr.clone();
+            if s.last_outage.is_none() {
+                s.last_outage = crate::outage::classify_error_text(stderr);
+            }
             s.pending_permissions.clear();
             s.pending_elicitations.clear();
             s.queued_prompts.clear();
@@ -1368,6 +1397,7 @@ fn dispatch_steer_fallback(shared: &Shared, daemon_id: &str, item: DaemonQueuedP
         }
         s.status = DaemonStatus::Running;
         s.last_error = None;
+        s.last_outage = None;
         s.pending_permissions.clear();
         s.pending_elicitations.clear();
         s.client.clone()
@@ -1394,6 +1424,7 @@ fn dispatch_next_queued(shared: &Shared, daemon_id: &str) {
         let item = s.queued_prompts.remove(0);
         s.status = DaemonStatus::Running;
         s.last_error = None;
+        s.last_outage = None;
         s.pending_permissions.clear();
         s.pending_elicitations.clear();
         s.replay.push_user_prompt(item.text.clone(), item.attachments.clone());
