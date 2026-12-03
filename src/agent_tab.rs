@@ -14337,7 +14337,6 @@ fn composer(
 
     let send_btn = send_submit.clone();
     let queue_btn = send_submit.clone();
-    let cmd_enter_submit = send_submit.clone();
     let accept_for_keys = accept_slash.clone();
     let accept_for_menu = accept_slash.clone();
     let q_down_live = live.clone();
@@ -14403,7 +14402,8 @@ fn composer(
     };
     let is_busy = move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission);
 
-    // Intercept Cmd+V and Cmd+Enter while any composer input has focus.
+    // Intercept Cmd+V while any composer input has focus. Leave Cmd+Enter
+    // unbound so the app-level `hints.activate` keybinding (⌘⏎) still works.
     {
         let active_paste = active_input.clone();
         effect(move || {
@@ -14418,10 +14418,6 @@ fn composer(
                 spawn(async move {
                     handle_paste(&live, target).await;
                 });
-            });
-            let submit = cmd_enter_submit.clone();
-            on_key_with("cmd+enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-                submit();
             });
         });
     }
