@@ -1217,6 +1217,23 @@ fn harness_command(resolved: &ResolvedInvocation, args: &[String], cwd: &str, pr
     cmd
 }
 
+/// Spawns a separate, session-less instance of the ACP harness `program args`
+/// in `cwd` (stdin/stdout piped, stderr discarded) for one-off requests such as
+/// `session/list`. Errors for `rho --mode rpc` and Claude stream-json harnesses,
+/// which do not speak ACP.
+pub(crate) fn spawn_acp_probe(cwd: &str, program: &str, args: &[String]) -> Result<Child, String> {
+    let resolved = resolve_invocation(program, args);
+    let protocol = protocol_of(&resolved.args);
+    if protocol != Protocol::Acp {
+        let harness = harness_key(&resolved.bin.to_string_lossy());
+        return Err(format!("`{harness}` is not running over ACP, so Rivet cannot list its sessions"));
+    }
+    harness_command(&resolved, &resolved.args, cwd, protocol)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not start `{program}`: {e}"))
+}
+
 impl LocalClient {
     fn spawn(
         cwd: &str,

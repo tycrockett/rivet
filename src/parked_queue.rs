@@ -1,4 +1,4 @@
-//! Branch-scoped parked queue (`/q`) storage, routing, and walk-list splitting.
+//! Branch-scoped parked queue (`@rivet/q`) storage, routing, and walk-list splitting.
 //!
 //! Shares `~/.claude/queue/<repo|_global>/<branch|_nobranch>.md` with the CLI `/q`
 //! skill so Rivet ACP tabs and terminal Claude sessions stay in sync.
@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::git;
+use crate::{agent_tab::RIVET_COMMAND_PREFIX, git};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParkedItem {
@@ -276,7 +276,7 @@ pub fn delete_file(path: &Path) -> Result<(), String> {
     fs::remove_file(path).map_err(|e| format!("remove queue file: {e}"))
 }
 
-/// Parses composer text into a local `/q` or sticky-walk command, or returns `None`
+/// Parses composer text into a local `@rivet/q` or sticky-walk command, or returns `None`
 /// so normal chat messages pass straight through to ACP.
 pub fn parse_command(input: &str, in_walk: bool) -> Option<QCommand> {
     let trimmed = input.trim();
@@ -289,12 +289,14 @@ pub fn parse_command(input: &str, in_walk: bool) -> Option<QCommand> {
         if lower == "skip" || lower == "next" {
             return Some(QCommand::WalkSkip);
         }
-        if lower == "/end" || lower == "/end q" {
-            return Some(QCommand::WalkEnd);
+        if let Some(rest) = lower.strip_prefix(RIVET_COMMAND_PREFIX) {
+            if rest == "end" || rest == "end q" {
+                return Some(QCommand::WalkEnd);
+            }
         }
     }
 
-    let after_q = trimmed.strip_prefix("/q")?;
+    let after_q = trimmed.strip_prefix(RIVET_COMMAND_PREFIX)?.strip_prefix('q')?;
     if !after_q.is_empty() && !after_q.starts_with(char::is_whitespace) {
         return None;
     }
@@ -303,7 +305,7 @@ pub fn parse_command(input: &str, in_walk: bool) -> Option<QCommand> {
         return Some(QCommand::Walk { pasted: None });
     }
 
-    // Text pasted on lines below `/q` starts a walk on that text directly.
+    // Text pasted on lines below `@rivet/q` starts a walk on that text directly.
     if let Some((first_line, rest)) = after_q.split_once('\n') {
         if first_line.trim().is_empty() && !rest.trim().is_empty() {
             return Some(QCommand::Walk {
@@ -576,36 +578,38 @@ mod tests {
 
     #[test]
     fn command_routing_matches_reserved_set() {
-        assert_eq!(parse_command("/q", false), Some(QCommand::Walk { pasted: None }));
-        assert_eq!(parse_command("/q list", false), Some(QCommand::List));
-        assert_eq!(parse_command("/q plan", false), Some(QCommand::Plan));
-        assert_eq!(parse_command("/q clear", false), Some(QCommand::Clear));
+        assert_eq!(parse_command("@rivet/q", false), Some(QCommand::Walk { pasted: None }));
+        assert_eq!(parse_command("@rivet/q list", false), Some(QCommand::List));
+        assert_eq!(parse_command("@rivet/q plan", false), Some(QCommand::Plan));
+        assert_eq!(parse_command("@rivet/q clear", false), Some(QCommand::Clear));
         assert_eq!(
-            parse_command("/q clear the stale flags", false),
+            parse_command("@rivet/q clear the stale flags", false),
             Some(QCommand::Add("clear the stale flags".into()))
         );
         assert_eq!(
-            parse_command("/q list endpoints in auth", false),
+            parse_command("@rivet/q list endpoints in auth", false),
             Some(QCommand::Add("list endpoints in auth".into()))
         );
-        assert_eq!(parse_command("/quit", false), None);
+        assert_eq!(parse_command("@rivet/quit", false), None);
+        assert_eq!(parse_command("/q harness skill", false), None);
         assert_eq!(parse_command("skip", false), None);
         assert_eq!(parse_command("skip", true), Some(QCommand::WalkSkip));
         assert_eq!(parse_command("next", true), Some(QCommand::WalkSkip));
-        assert_eq!(parse_command("/end", true), Some(QCommand::WalkEnd));
+        assert_eq!(parse_command("@rivet/end", true), Some(QCommand::WalkEnd));
+        assert_eq!(parse_command("/end", true), None);
         assert_eq!(parse_command("why does retry skip?", true), None);
     }
 
     #[test]
     fn pasted_text_after_q_starts_walk() {
         assert_eq!(
-            parse_command("/q\n- first\n- second", false),
+            parse_command("@rivet/q\n- first\n- second", false),
             Some(QCommand::Walk {
                 pasted: Some("- first\n- second".into())
             })
         );
         assert_eq!(
-            parse_command("/q 1. first\n2. second", false),
+            parse_command("@rivet/q 1. first\n2. second", false),
             Some(QCommand::Walk {
                 pasted: Some("1. first\n2. second".into())
             })

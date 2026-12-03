@@ -43,6 +43,7 @@ use crate::{
         PermissionOption, PermissionRequest, PromptBlock, QueueForceMode, SessionModels, SessionModes, SlashCommand,
         ToolCallData, ToolStatus,
     },
+    acp_sessions::SessionSummary,
     acpd::{AttachedSession, DaemonQueuedPrompt, DaemonStatus, ReplayItem},
     git,
     icons::{self, ToolIcon},
@@ -917,6 +918,8 @@ enum ParkedOverlay {
     List { items: Vec<ParkedItem> },
     ConfirmClear { count: usize },
     Notice(String),
+    /// `@rivet/resume` picker: the harness's other saved sessions in this directory.
+    Sessions { items: Vec<SessionSummary> },
 }
 
 #[derive(Debug, Clone)]
@@ -926,6 +929,8 @@ struct PendingReload {
     received_usage: bool,
     mcp_count: usize,
     previous_mode: Option<String>,
+    /// Loading a different saved session (`@rivet/resume` / `@rivet/continue`) rather than reloading this one.
+    resumed: bool,
 }
 
 #[derive(Clone)]
@@ -938,7 +943,7 @@ struct LiveAgent {
     harness: String,
     cwd: String,
     client: Rc<RefCell<Option<Arc<AcpClient>>>>,
-    /// Monotonic client generation bumped on `/reload` so stale event loops
+    /// Monotonic client generation bumped on `@rivet/reload` so stale event loops
     /// and batcher ticks from a replaced subprocess exit immediately.
     generation: Rc<Cell<u64>>,
     entries: Signal<Vec<ThreadEntry>>,
@@ -1009,15 +1014,15 @@ struct LiveAgent {
     active_todo_expanded: Signal<bool>,
     /// Keys of older incomplete TODO tool cards superseded by a newer update (kept hidden inline).
     superseded_todos: Signal<HashSet<u64>>,
-    /// Active sticky `/q` walk rendered as a borderless top extension of the composer.
+    /// Active sticky `@rivet/q` walk rendered as a borderless top extension of the composer.
     parked_walk: Signal<Option<WalkState>>,
-    /// Transient `/q` composer header (`list`, `clear` confirmation, or one-line notice).
+    /// Transient `@rivet/q` composer header (`list`, `clear` confirmation, session picker, or one-line notice).
     parked_overlay: Signal<Option<ParkedOverlay>>,
     /// Open item count in this branch's `~/.claude/queue` file.
     parked_count: Signal<usize>,
-    /// Queue file path to delete once a `/q plan` turn finishes without error or cancel.
+    /// Queue file path to delete once a `@rivet/q plan` turn finishes without error or cancel.
     pending_queue_clear: Rc<RefCell<Option<PathBuf>>>,
-    /// Active `/reload` transition waiting for the replacement subprocess to replay or reach `Ready`.
+    /// Active `@rivet/reload` (or resume) transition waiting for the replacement subprocess to replay or reach `Ready`.
     pending_reload: Rc<RefCell<Option<PendingReload>>>,
     /// Outage, retry, and unresponsive-model tracking signals for this ACP session.
     outage: OutageSignals,
@@ -3077,10 +3082,11 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
                 }
                 let n = pending.mcp_count;
                 let noun = if n == 1 { "MCP server" } else { "MCP servers" };
-                let notice = if reload_fresh_fallback {
-                    format!("Reloaded as fresh session ({n} {noun})")
-                } else {
-                    format!("Reloaded session ({n} {noun})")
+                let notice = match (pending.resumed, reload_fresh_fallback) {
+                    (true, false) => format!("Resumed session ({n} {noun})"),
+                    (true, true) => format!("Could not resume; started a fresh session ({n} {noun})"),
+                    (false, false) => format!("Reloaded session ({n} {noun})"),
+                    (false, true) => format!("Reloaded as fresh session ({n} {noun})"),
                 };
                 live.parked_overlay.set(Some(ParkedOverlay::Notice(notice)));
             }
@@ -3429,7 +3435,7 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             if live.pending_reload.borrow_mut().take().is_some()
                 && live
                     .parked_overlay
-                    .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(m)) if m == "Reloading session…"))
+                    .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(m)) if m == RELOADING_NOTICE || m == RESUMING_NOTICE))
             {
                 live.parked_overlay.set(None);
             }
@@ -3697,8 +3703,34 @@ fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, has_attach
     true
 }
 
-fn is_reload_command(text: &str) -> bool {
-    text.trim().eq_ignore_ascii_case("/reload")
+const RELOADING_NOTICE: &str = "Reloading session…";
+const RESUMING_NOTICE: &str = "Resuming session…";
+const LOADING_SESSIONS_NOTICE: &str = "Loading sessions…";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionCommand {
+    Reload,
+    Resume,
+    Continue,
+}
+
+/// The rest of `text` after a leading `@rivet/` (ASCII case-insensitive).
+fn strip_rivet_prefix(text: &str) -> Option<&str> {
+    let n = RIVET_COMMAND_PREFIX.len();
+    text.get(..n).filter(|p| p.eq_ignore_ascii_case(RIVET_COMMAND_PREFIX))?;
+    text.get(n..)
+}
+
+/// `@rivet/reload`, `@rivet/resume`, or `@rivet/continue` alone on the line.
+fn parse_session_command(text: &str) -> Option<SessionCommand> {
+    let name = strip_rivet_prefix(text.trim())?;
+    [
+        ("reload", SessionCommand::Reload),
+        ("resume", SessionCommand::Resume),
+        ("continue", SessionCommand::Continue),
+    ]
+    .into_iter()
+    .find_map(|(n, cmd)| name.eq_ignore_ascii_case(n).then_some(cmd))
 }
 
 fn clear_transcript_for_reload(live: &LiveAgent) {
@@ -3712,9 +3744,17 @@ fn clear_transcript_for_reload(live: &LiveAgent) {
 }
 
 /// Restarts the tab's ACP subprocess in place with freshly loaded `mcp.json`
-/// servers (and any updated agent config), resuming the current `session_id`
+/// servers (and any updated agent config), loading saved session `resume` when
+/// given (`@rivet/resume`, `@rivet/continue`), else the current `session_id`,
 /// when the harness supports `session/load`.
-fn reload_session(shell: Shell, id: u64, live: &LiveAgent) {
+fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Option<String>) {
+    let resumed = resume.is_some();
+    if let Some(sid) = resume {
+        shell.update_agent(id, |a| {
+            a.session_id = Some(sid);
+            a.prompt = None;
+        });
+    }
     let Some(tab) = shell.agent(id) else {
         live.error.set(Some("Agent session metadata unavailable".into()));
         return;
@@ -3751,14 +3791,21 @@ fn reload_session(shell: Shell, id: u64, live: &LiveAgent) {
         a.status = AgentStatus::Starting;
         a.daemon_session_id = None;
     });
-    live.parked_overlay
-        .set(Some(ParkedOverlay::Notice("Reloading session…".into())));
+    if resumed {
+        // The resumed session replays its own transcript; nothing of this one carries over.
+        clear_transcript_for_reload(live);
+        live.usage.set(None);
+    }
+    live.parked_overlay.set(Some(ParkedOverlay::Notice(
+        if resumed { RESUMING_NOTICE } else { RELOADING_NOTICE }.into(),
+    )));
     *live.pending_reload.borrow_mut() = Some(PendingReload {
         previous_session_id: resume_session.clone(),
-        cleared_entries: false,
+        cleared_entries: resumed,
         received_usage: false,
         mcp_count,
         previous_mode,
+        resumed,
     });
 
     match spawn_acp_client(&tab.cwd, &tab.program, &tab.args, &tab.command, mcp_servers, resume_session) {
@@ -3794,18 +3841,82 @@ fn reload_session(shell: Shell, id: u64, live: &LiveAgent) {
     }
 }
 
-fn try_handle_reload_command(shell: Shell, id: u64, live: &LiveAgent, has_attachments: bool) -> bool {
+/// Lists the harness's saved sessions for this tab's directory other than the
+/// current one, then shows them as a picker (`@rivet/resume`) or, with
+/// `latest`, resumes the newest (`@rivet/continue`).
+fn pick_session(shell: Shell, id: u64, live: &LiveAgent, latest: bool) {
+    let Some(tab) = shell.agent(id) else {
+        live.error.set(Some("Agent session metadata unavailable".into()));
+        return;
+    };
+    live.parked_overlay
+        .set(Some(ParkedOverlay::Notice(LOADING_SESSIONS_NOTICE.into())));
+    let task_live = live.clone();
+    live.owner.run(|| {
+        spawn(async move {
+            let (cwd, program, args) = (tab.cwd, tab.program, tab.args);
+            let listed = git::off_thread(move || crate::acp_sessions::list_sessions(&cwd, &program, &args)).await;
+            // Dismissing the loading notice cancels the pick.
+            let waiting = task_live
+                .parked_overlay
+                .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(m)) if m == LOADING_SESSIONS_NOTICE));
+            if !waiting {
+                return;
+            }
+            let current = shell.agent(id).and_then(|a| a.session_id);
+            let notice = |msg: String| task_live.parked_overlay.set(Some(ParkedOverlay::Notice(msg)));
+            match listed {
+                Err(e) => notice(e),
+                Ok(mut items) => {
+                    items.retain(|s| current.as_deref() != Some(s.session_id.as_str()));
+                    if items.is_empty() {
+                        notice("No other saved sessions in this directory.".into());
+                    } else if latest {
+                        reload_session(shell, id, &task_live, Some(items.swap_remove(0).session_id));
+                    } else {
+                        task_live.parked_overlay.set(Some(ParkedOverlay::Sessions { items }));
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn try_handle_session_command(shell: Shell, id: u64, live: &LiveAgent, has_attachments: bool) -> bool {
+    if has_attachments {
+        return false;
+    }
+    let Some(cmd) = composer_single_plain_text(live).and_then(|t| parse_session_command(&t)) else {
+        return false;
+    };
+    clear_composer(live, true);
+    match cmd {
+        SessionCommand::Reload => reload_session(shell, id, live, None),
+        SessionCommand::Resume => pick_session(shell, id, live, false),
+        SessionCommand::Continue => pick_session(shell, id, live, true),
+    }
+    true
+}
+
+/// Catches a mistyped `@rivet/…` command so it is not sent to the agent as a prompt.
+fn try_handle_unknown_rivet_command(live: &LiveAgent, has_attachments: bool) -> bool {
     if has_attachments {
         return false;
     }
     let Some(plain) = composer_single_plain_text(live) else {
         return false;
     };
-    if !is_reload_command(&plain) {
+    let Some(word) = plain.split_whitespace().next().filter(|w| strip_rivet_prefix(w).is_some()) else {
         return false;
-    }
-    clear_composer(live, true);
-    reload_session(shell, id, live);
+    };
+    let known = rivet_commands(live.parked_walk.with_untracked(Option::is_some))
+        .iter()
+        .map(|c| format!("{RIVET_COMMAND_PREFIX}{}", c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    live.parked_overlay.set(Some(ParkedOverlay::Notice(format!(
+        "Unknown Rivet command {word}. Try {known}."
+    ))));
     true
 }
 
@@ -3825,10 +3936,13 @@ fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
         }
     }
     let attachments = live.attachments.get_untracked();
-    if try_handle_reload_command(shell, id, live, !attachments.is_empty()) {
+    if try_handle_session_command(shell, id, live, !attachments.is_empty()) {
         return;
     }
     if try_handle_parked_command(shell, id, live, !attachments.is_empty()) {
+        return;
+    }
+    if try_handle_unknown_rivet_command(live, !attachments.is_empty()) {
         return;
     }
     if status == AgentStatus::Exited {
@@ -10750,7 +10864,7 @@ fn outage_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         if banner.can_reload {
             let reload_live = live.clone();
             actions = actions.child(outage_action_button("Reload", rgb(FG), move || {
-                reload_session(shell, id, &reload_live);
+                reload_session(shell, id, &reload_live, None);
             }));
         }
         if let Some(url) = banner.status_url.clone() {
@@ -11753,9 +11867,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                         let item = m.items[sel.get_untracked().min(m.items.len() - 1)].clone();
                         let v = text_sig.get_untracked();
                         let at = byte_of(&v, caret.get_untracked()).min(v.len());
-                        let typed = v[m.from.min(at)..at].trim();
-                        let exact = format!("/{}", item.name);
-                        if typed != exact {
+                        if !slash_menu_matches_exact(&v, at, &m, &item) {
                             accept_slash(&item);
                             return;
                         }
@@ -11834,7 +11946,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                             return "";
                         }
                         return match status.get() {
-                            AgentStatus::Exited => "Session exited — type /reload to restart",
+                            AgentStatus::Exited => "Session exited — type @rivet/reload to restart",
                             _ => "Continue typing or $tag…",
                         };
                     }
@@ -11850,7 +11962,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                         AgentStatus::Idle => "Message…",
                         AgentStatus::Running => "Queue a follow-up…",
                         AgentStatus::Permission => "Type option number + Enter, or queue a follow-up…",
-                        AgentStatus::Exited => "Session exited — type /reload to restart",
+                        AgentStatus::Exited => "Session exited — type @rivet/reload to restart",
                     }
                 })
                 .placeholder_color(rgba(0xffffff80))
@@ -12072,7 +12184,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
 }
 
 /// Active incomplete TODO checklist anchored at the top of the composer as a
-/// borderless top extension (matching `/q`'s `parked_queue_header`). Stays
+/// borderless top extension (matching `@rivet/q`'s `parked_queue_header`). Stays
 /// pinned across streaming output and collapses/expands on click, then unanchors
 /// automatically once all items are complete.
 fn active_todo_header(live: LiveAgent) -> impl IntoElement {
@@ -12483,6 +12595,69 @@ fn parked_queue_header(shell: Shell, id: u64, live: LiveAgent) -> impl IntoEleme
                     }
                     scroll().w_full().max_h(px(260.0)).child(list).into_element()
                 }
+                ParkedOverlay::Sessions { items } => {
+                    let now = nsh_core::time::unix_ms() as u64;
+                    let mut list = view().w_full().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).gap(px(2.0));
+                    list = list.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pb(px(4.0))
+                            .child(
+                                text("Resume a session")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(faint()),
+                            )
+                            .child(
+                                view()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_press(move || overlay_sig.set(None))
+                                    .child(text("×").text_size(px(13.0)).text_color(faint())),
+                            ),
+                    );
+                    for session in items {
+                        let live_pick = live.clone();
+                        let title = session
+                            .title
+                            .unwrap_or_else(|| format!("Untitled · {}", session.session_id.get(..8).unwrap_or(&session.session_id)));
+                        let age = session
+                            .updated_at_ms
+                            .map(|t| format!("{} ago", crate::sidebar::format_age(now.saturating_sub(t))))
+                            .unwrap_or_default();
+                        let sid = session.session_id;
+                        list = list.child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_baseline()
+                                .gap_2()
+                                .py(px(3.0))
+                                .cursor_pointer()
+                                .on_press(move || reload_session(shell, id, &live_pick, Some(sid.clone())))
+                                .child(
+                                    text(title)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(FG)),
+                                )
+                                .child(
+                                    text(age)
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(faint()),
+                                ),
+                        );
+                    }
+                    scroll().w_full().max_h(px(260.0)).child(list).into_element()
+                }
             };
             return Some(el);
         }
@@ -12612,37 +12787,31 @@ fn walk_answer_line(answer: &WalkAnswer) -> View {
     }
 }
 
-fn client_slash_commands(in_walk: bool) -> Vec<SlashCommand> {
+/// Prefix of Rivet's own composer commands (`@rivet/reload`), kept apart from
+/// the harness's `/` slash commands so neither shadows the other.
+pub(crate) const RIVET_COMMAND_PREFIX: &str = "@rivet/";
+
+/// Rivet's own composer commands, typed as `@rivet/<name>`.
+fn rivet_commands(in_walk: bool) -> Vec<SlashCommand> {
+    let cmd = |name: &str, description: &str, hint: Option<&str>| SlashCommand {
+        name: name.into(),
+        description: description.into(),
+        hint: hint.map(Into::into),
+    };
     let mut out = vec![
-        SlashCommand {
-            name: "q".into(),
-            description: "Park an item for later, or walk a list one item at a time".into(),
-            hint: Some("[description | list | plan | clear]".into()),
-        },
-        SlashCommand {
-            name: "reload".into(),
-            description: "Restart session to reload MCP servers and agent config".into(),
-            hint: None,
-        },
+        cmd(
+            "q",
+            "Park an item for later, or walk a list one item at a time",
+            Some("[description | list | plan | clear]"),
+        ),
+        cmd("reload", "Restart session to reload MCP servers and agent config", None),
+        cmd("resume", "Pick a saved session in this directory to resume", None),
+        cmd("continue", "Resume the most recent other session in this directory", None),
     ];
     if in_walk {
-        out.push(SlashCommand {
-            name: "end".into(),
-            description: "End the active /q walk".into(),
-            hint: None,
-        });
+        out.push(cmd("end", "End the active @rivet/q walk", None));
     }
     out
-}
-
-fn merged_slash_commands(server_cmds: &[SlashCommand], in_walk: bool) -> Vec<SlashCommand> {
-    let mut merged: Vec<SlashCommand> = server_cmds.to_vec();
-    for local in client_slash_commands(in_walk) {
-        if !merged.iter().any(|c| c.name.eq_ignore_ascii_case(&local.name)) {
-            merged.push(local);
-        }
-    }
-    merged
 }
 
 fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
@@ -12750,10 +12919,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         })?;
         let at = byte_of(&v, focused_selection.get().0).min(v.len());
         let in_walk = parked_walk.with(Option::is_some);
-        commands.with(|cmds| {
-            let merged = merged_slash_commands(cmds, in_walk);
-            slash_suggestions(&v, at, &merged)
-        })
+        commands.with(|cmds| slash_suggestions(&v, at, cmds, in_walk))
     });
     let open = computed(move || {
         let m = menu.get()?;
@@ -12976,7 +13142,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
             && segments.with(|segs| {
                 segs.len() == 1
                     && match &segs[0].kind {
-                        ComposerSegmentKind::Text { text } => text.with(|t| is_reload_command(t)),
+                        ComposerSegmentKind::Text { text } => text.with(|t| parse_session_command(t).is_some()),
                         ComposerSegmentKind::Block { .. } => false,
                     }
             })
@@ -13417,13 +13583,17 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                                 .on_mouse_enter(move |_: &_| sel.set(i.get_untracked()))
                                 .on_press_down(move || accept_row(&item.get_untracked()))
                                 .child(
-                                    text(move || format!("/{}", item.get().name))
+                                    text(move || item.get().insert.trim_end().to_owned())
                                         .font_family(terminals::font_family())
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .number_of_lines(1)
                                         .flex_shrink_0()
-                                        .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                        .text_color(move || {
+                                            let vars = theme::current().vars;
+                                            let rivet = item.with(|i| i.insert.starts_with(RIVET_COMMAND_PREFIX));
+                                            Hsla::from(rgb(if rivet { vars.info } else { vars.accent }))
+                                        }),
                                 )
                                 .child(dynamic(move || {
                                     let hint = item.get().hint?;
@@ -14175,6 +14345,19 @@ fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: Option<Rc<d
         ))
 }
 
+/// Byte range of a leading command token, the harness's `/command` or Rivet's
+/// own `@rivet/command`, and whether it is Rivet's.
+fn leading_command_span(body: &str) -> Option<(usize, usize, bool)> {
+    let lead = body.len() - body.trim_start_matches([' ', '\t']).len();
+    let token = &body[lead..];
+    let (prefix_len, rest, rivet) = match token.strip_prefix('/') {
+        Some(rest) => (1, rest, false),
+        None => (RIVET_COMMAND_PREFIX.len(), strip_rivet_prefix(token)?, true),
+    };
+    let cmd_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (cmd_len > 0).then_some((lead, lead + prefix_len + cmd_len, rivet))
+}
+
 /// Paints a user message with `[Image #N]` and `[Note: ...]` inline tags styled
 /// as subtle themed pills. Pass `line_height: None` in the composer backdrop so
 /// it matches multiline `input()`'s natural line metrics on macOS.
@@ -14191,26 +14374,21 @@ fn paint_tagged_text(body: &str, font_size: f32, line_height: Option<f32>, max_l
         out = out.number_of_lines(lines);
     }
     let mut pos = 0;
-    // Highlight a leading `/command` token in the composer and sent user bubbles.
-    let lead = body.len() - body.trim_start_matches([' ', '\t']).len();
-    if body[lead..].starts_with('/') {
-        let rest = &body[lead + 1..];
-        let cmd_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        if cmd_len > 0 {
-            if lead > 0 {
-                out = out.child(body[..lead].to_owned());
-            }
-            let end = lead + 1 + cmd_len;
-            let c = rgb(v.accent);
-            out = out.child(
-                text(body[lead..end].to_owned())
-                    .text_color(c)
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(Rgba { a: 0.20, ..c })
-                    .rounded(px(5.0)),
-            );
-            pos = end;
+    // Highlight a leading command token in the composer and sent user bubbles:
+    // the harness's `/command` in accent, Rivet's `@rivet/command` in info.
+    if let Some((lead, end, rivet)) = leading_command_span(body) {
+        if lead > 0 {
+            out = out.child(body[..lead].to_owned());
         }
+        let c = rgb(if rivet { v.info } else { v.accent });
+        out = out.child(
+            text(body[lead..end].to_owned())
+                .text_color(c)
+                .font_weight(FontWeight::MEDIUM)
+                .bg(Rgba { a: 0.20, ..c })
+                .rounded(px(5.0)),
+        );
+        pos = end;
     }
     while let Some(rel) = body[pos..].find('[') {
         let start = pos + rel;
@@ -14489,56 +14667,71 @@ fn utf16_of(s: &str, byte: usize) -> u32 {
     s[..byte.min(s.len())].encode_utf16().count() as u32
 }
 
-/// Matches ACP slash commands when the composer starts with `/<query>` and the
-/// caret is still within that command token.
-fn slash_suggestions(text: &str, caret_byte: usize, commands: &[SlashCommand]) -> Option<SlashMenu> {
-    if commands.is_empty() {
-        return None;
-    }
+/// Matches the composer's leading command token while the caret is still in
+/// it: `/<query>` against the harness's slash commands, and `@rivet/<query>`
+/// (or any prefix of `@rivet/`) against Rivet's own commands.
+fn slash_suggestions(text: &str, caret_byte: usize, server_cmds: &[SlashCommand], in_walk: bool) -> Option<SlashMenu> {
     let head = &text[..caret_byte.min(text.len())];
-    let trimmed_start = head.trim_start_matches([' ', '\t']);
-    let from = head.len() - trimmed_start.len();
-    let rest = trimmed_start.strip_prefix('/')?;
+    let token = head.trim_start_matches([' ', '\t']);
+    let from = head.len() - token.len();
     // Stop suggesting once the user moves past the command word into arguments.
-    if rest.chars().any(char::is_whitespace) {
+    if token.chars().any(char::is_whitespace) {
         return None;
     }
-    let query = rest.to_ascii_lowercase();
+    let rivet;
+    let (prefix, query, commands): (&str, String, &[SlashCommand]) = if let Some(rest) = token.strip_prefix('/') {
+        ("/", rest.to_ascii_lowercase(), server_cmds)
+    } else if token.starts_with('@') {
+        let lower = token.to_ascii_lowercase();
+        let query = match lower.strip_prefix(RIVET_COMMAND_PREFIX) {
+            Some(q) => q.to_owned(),
+            None if RIVET_COMMAND_PREFIX.starts_with(lower.as_str()) => String::new(),
+            None => return None,
+        };
+        rivet = rivet_commands(in_walk);
+        (RIVET_COMMAND_PREFIX, query, &rivet)
+    } else {
+        return None;
+    };
     let mut exact = Vec::new();
-    let mut prefix = Vec::new();
+    let mut prefix_matches = Vec::new();
     let mut contains = Vec::new();
     for cmd in commands {
         let name_lower = cmd.name.to_ascii_lowercase();
         let desc_lower = cmd.description.to_ascii_lowercase();
-        let insert = if cmd.hint.is_some() {
-            format!("/{} ", cmd.name)
-        } else {
-            format!("/{}", cmd.name)
-        };
+        let space = if cmd.hint.is_some() { " " } else { "" };
         let item = SlashSuggestion {
             name: cmd.name.clone(),
             description: cmd.description.clone(),
             hint: cmd.hint.clone(),
-            insert,
+            insert: format!("{prefix}{}{space}", cmd.name),
         };
         if query.is_empty() {
-            prefix.push(item);
+            prefix_matches.push(item);
         } else if name_lower == query {
             exact.push(item);
         } else if name_lower.starts_with(&query) {
-            prefix.push(item);
+            prefix_matches.push(item);
         } else if name_lower.contains(&query) || desc_lower.contains(&query) {
             contains.push(item);
         }
     }
-    prefix.sort_by(|a, b| a.name.cmp(&b.name));
+    prefix_matches.sort_by(|a, b| a.name.cmp(&b.name));
     contains.sort_by(|a, b| a.name.cmp(&b.name));
     let mut items = Vec::new();
     items.extend(exact);
-    items.extend(prefix);
+    items.extend(prefix_matches);
     items.extend(contains);
     items.truncate(12);
     (!items.is_empty()).then_some(SlashMenu { from, items })
+}
+
+/// Whether the token currently under the command popup already matches `item`'s
+/// exact command word, so pressing Enter submits instead of re-inserting it.
+fn slash_menu_matches_exact(text: &str, caret_byte: usize, menu: &SlashMenu, item: &SlashSuggestion) -> bool {
+    let at = caret_byte.min(text.len());
+    let typed = text.get(menu.from.min(at)..at).unwrap_or("").trim();
+    typed == item.insert.trim_end()
 }
 
 #[cfg(test)]
@@ -14617,18 +14810,18 @@ mod tests {
             SlashCommand { name: "modelpreset".into(), description: "Manage model presets".into(), hint: Some("[name]".into()) },
             SlashCommand { name: "switch".into(), description: "Switch model for session".into(), hint: Some("[model]".into()) },
         ];
-        let m = slash_suggestions("/mo", 3, &cmds).unwrap();
+        let m = slash_suggestions("/mo", 3, &cmds, false).unwrap();
         assert_eq!(m.from, 0);
         assert_eq!(m.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["model", "modelpreset", "switch"]);
         assert_eq!(m.items[0].insert, "/model");
         assert_eq!(m.items[1].insert, "/modelpreset ");
 
-        let exact = slash_suggestions("/model", 6, &cmds).unwrap();
+        let exact = slash_suggestions("/model", 6, &cmds, false).unwrap();
         assert_eq!(exact.items[0].name, "model");
 
         // Once a space follows the command name, autocomplete closes.
-        assert!(slash_suggestions("/model foo", 10, &cmds).is_none());
-        assert!(slash_suggestions("hello /model", 12, &cmds).is_none());
+        assert!(slash_suggestions("/model foo", 10, &cmds, false).is_none());
+        assert!(slash_suggestions("hello /model", 12, &cmds, false).is_none());
     }
 
     #[test]
@@ -18150,29 +18343,6 @@ Active phase 2/2 \"Verify & Push\" (0/2).
     }
 
     #[test]
-    fn merged_slash_commands_injects_q_and_end_without_duplicating_server_entries() {
-        let server = vec![
-            SlashCommand {
-                name: "q".into(),
-                description: "from server".into(),
-                hint: None,
-            },
-            SlashCommand {
-                name: "orient".into(),
-                description: "map architecture".into(),
-                hint: None,
-            },
-        ];
-        let idle_cmds = merged_slash_commands(&server, false);
-        assert_eq!(idle_cmds.iter().filter(|c| c.name == "q").count(), 1);
-        assert!(!idle_cmds.iter().any(|c| c.name == "end"));
-
-        let walk_cmds = merged_slash_commands(&[], true);
-        assert!(walk_cmds.iter().any(|c| c.name == "q"));
-        assert!(walk_cmds.iter().any(|c| c.name == "end"));
-    }
-
-    #[test]
     fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
         use nsh_core::{
             ApproxTextEngine, Core, Op,
@@ -18283,8 +18453,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     }
                 });
 
-                // 1. Bare `/q` splits the latest assistant list into a collapsed 1-at-a-time walk.
-                set_composer_plain_text(&live, "/q".into(), false);
+                // 1. Bare `@rivet/q` splits the latest assistant list into a collapsed 1-at-a-time walk.
+                set_composer_plain_text(&live, "@rivet/q".into(), false);
                 assert!(try_handle_parked_command(shell, 1, &live, false));
                 let walk = live.parked_walk.get_untracked().expect("walk started");
                 assert_eq!(walk.items.len(), 2);
@@ -18296,8 +18466,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                 assert!(!try_handle_parked_command(shell, 1, &live, false));
                 assert_eq!(live.parked_walk.get_untracked().unwrap().cursor, 0);
 
-                // 3. `/q <note>` queues the item, records the answer under item 0, and advances to item 1.
-                set_composer_plain_text(&live, "/q write timestamp on retry".into(), false);
+                // 3. `@rivet/q <note>` queues the item, records the answer under item 0, and advances to item 1.
+                set_composer_plain_text(&live, "@rivet/q write timestamp on retry".into(), false);
                 assert!(try_handle_parked_command(shell, 1, &live, false));
                 assert_eq!(live.parked_count.get_untracked(), 1);
                 let walk = live.parked_walk.get_untracked().expect("walk still active");
@@ -18316,14 +18486,14 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     Some(ParkedOverlay::Notice("Done — 1 queued.".into()))
                 );
 
-                // 5. `/q list` loads the persisted item and `/q clear` asks confirmation before truncating.
-                set_composer_plain_text(&live, "/q list".into(), false);
+                // 5. `@rivet/q list` loads the persisted item and `@rivet/q clear` asks confirmation before truncating.
+                set_composer_plain_text(&live, "@rivet/q list".into(), false);
                 assert!(try_handle_parked_command(shell, 1, &live, false));
                 assert!(matches!(
                     live.parked_overlay.get_untracked(),
                     Some(ParkedOverlay::List { ref items }) if items.len() == 1
                 ));
-                set_composer_plain_text(&live, "/q clear".into(), false);
+                set_composer_plain_text(&live, "@rivet/q clear".into(), false);
                 assert!(try_handle_parked_command(shell, 1, &live, false));
                 assert_eq!(
                     live.parked_overlay.get_untracked(),
@@ -18686,31 +18856,58 @@ Active phase 2/2 \"Verify & Push\" (0/2).
     }
 
     #[test]
-    fn reload_slash_command_parsing_and_autocomplete() {
-        assert!(is_reload_command("/reload"));
-        assert!(is_reload_command("  /RELOAD \n"));
-        assert!(!is_reload_command("/reload now"));
-        assert!(!is_reload_command("reload"));
-        assert!(!is_reload_command("please /reload"));
+    fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
+        assert_eq!(parse_session_command("@rivet/reload"), Some(SessionCommand::Reload));
+        assert_eq!(parse_session_command("  @RIVET/Resume \n"), Some(SessionCommand::Resume));
+        assert_eq!(parse_session_command("@rivet/continue"), Some(SessionCommand::Continue));
+        assert_eq!(parse_session_command("@rivet/reload now"), None);
+        assert_eq!(parse_session_command("/reload"), None);
+        assert_eq!(parse_session_command("please @rivet/reload"), None);
 
-        let merged = merged_slash_commands(&[], false);
-        let reload = merged.iter().find(|c| c.name == "reload").expect("/reload in client commands");
-        assert!(reload.hint.is_none());
+        let server = vec![SlashCommand {
+            name: "reload".into(),
+            description: "server reload".into(),
+            hint: None,
+        }];
+        // `/` lists only the harness's own commands.
+        let slash = slash_suggestions("/rel", 4, &server, false).expect("harness /reload");
+        assert_eq!(slash.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["/reload"]);
+        assert!(slash_suggestions("/q", 2, &server, false).is_none());
 
-        let m = slash_suggestions("/rel", 4, &merged).expect("autocomplete matches /reload");
-        assert_eq!(m.items[0].name, "reload");
-        assert_eq!(m.items[0].insert, "/reload");
+        // `@`, `@riv`, and `@rivet/` list Rivet's commands; `@rivet/res` narrows them.
+        for typed in ["@", "@riv", "@rivet/"] {
+            let m = slash_suggestions(typed, typed.len(), &server, false).expect(typed);
+            assert!(m.items.iter().all(|i| i.insert.starts_with("@rivet/")), "{typed}");
+            assert!(m.items.iter().any(|i| i.name == "resume"), "{typed}");
+            assert!(!m.items.iter().any(|i| i.name == "end"), "{typed}");
+        }
+        let m = slash_suggestions("@rivet/res", 10, &server, false).unwrap();
+        assert_eq!(m.items[0].insert, "@rivet/resume");
+        assert!(!slash_menu_matches_exact("@rivet/res", 10, &m, &m.items[0]));
+        let exact_resume = slash_suggestions("@rivet/resume", 13, &server, false).unwrap();
+        assert!(slash_menu_matches_exact("@rivet/resume", 13, &exact_resume, &exact_resume.items[0]));
+        let padded_resume = slash_suggestions("  @rivet/resume", 15, &server, false).unwrap();
+        assert!(slash_menu_matches_exact("  @rivet/resume", 15, &padded_resume, &padded_resume.items[0]));
+        let exact_q = slash_suggestions("@rivet/q", 8, &server, false).unwrap();
+        assert_eq!(exact_q.items[0].insert, "@rivet/q ");
+        assert!(slash_menu_matches_exact("@rivet/q", 8, &exact_q, &exact_q.items[0]));
+        assert!(!slash_menu_matches_exact("/rel", 4, &slash, &slash.items[0]));
+        let exact_slash = slash_suggestions("/reload", 7, &server, false).unwrap();
+        assert!(slash_menu_matches_exact("/reload", 7, &exact_slash, &exact_slash.items[0]));
+        let walk = slash_suggestions("@rivet/", 7, &server, true).unwrap();
+        assert!(walk.items.iter().any(|i| i.name == "end"));
+        assert!(slash_suggestions("@alice", 6, &server, false).is_none());
+    }
 
-        // Server advertising its own `reload` does not create a duplicate menu item.
-        let dup = merged_slash_commands(
-            &[SlashCommand {
-                name: "reload".into(),
-                description: "server reload".into(),
-                hint: None,
-            }],
-            false,
-        );
-        assert_eq!(dup.iter().filter(|c| c.name.eq_ignore_ascii_case("reload")).count(), 1);
+    #[test]
+    fn leading_command_span_marks_harness_and_rivet_commands() {
+        assert_eq!(leading_command_span("/model gpt"), Some((0, 6, false)));
+        assert_eq!(leading_command_span("  @rivet/q fix retry"), Some((2, 10, true)));
+        assert_eq!(leading_command_span("@RIVET/resume"), Some((0, 13, true)));
+        assert_eq!(leading_command_span("@rivet/"), None);
+        assert_eq!(leading_command_span("/"), None);
+        assert_eq!(leading_command_span("@alice hi"), None);
+        assert_eq!(leading_command_span("ask @rivet/reload"), None);
     }
 
     #[test]
@@ -18858,7 +19055,7 @@ done
         assert!(first_log.contains("\"method\":\"session/new\""), "got: {first_log}");
         assert!(!first_log.contains("context7"), "got: {first_log}");
 
-        // Add a new MCP server to mcp.json, seed an existing transcript entry, and run `/reload`.
+        // Add a new MCP server to mcp.json, seed an existing transcript entry, and run `@rivet/reload`.
         std::fs::write(
             &mcp_path,
             r#"{
@@ -18880,7 +19077,7 @@ done
                 append_user(&live, "old stale prompt".into());
                 append_assistant(&live, "old stale reply".into());
                 assert_eq!(live.entries.with_untracked(Vec::len), 2);
-                set_composer_plain_text(&live, "/reload".into(), false);
+                set_composer_plain_text(&live, "@rivet/reload".into(), false);
                 send_draft(shell_for_reload, tab_id, &live);
                 assert!(composer_strictly_empty(live.composer_segments));
                 assert_eq!(live.status.get_untracked(), AgentStatus::Starting);
@@ -18891,7 +19088,7 @@ done
                 Ok(Box::new(()) as Box<dyn ToJs>)
             })),
         }))
-        .expect("triggers /reload");
+        .expect("triggers @rivet/reload");
 
         wait_idle(&mut core, 600);
 
@@ -19046,6 +19243,7 @@ done
                     received_usage: false,
                     mcp_count: 1,
                     previous_mode: None,
+                    resumed: false,
                 });
                 apply_event(
                     shell,
@@ -19072,6 +19270,7 @@ done
                     received_usage: false,
                     mcp_count: 3,
                     previous_mode: None,
+                    resumed: false,
                 });
                 apply_event(
                     shell,
@@ -19100,6 +19299,7 @@ done
                     received_usage: false,
                     mcp_count: 1,
                     previous_mode: None,
+                    resumed: false,
                 });
                 apply_event(
                     shell,
