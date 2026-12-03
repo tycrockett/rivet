@@ -40,8 +40,8 @@ use nsh_core::{
 use crate::{
     acp::{
         AcpClient, AcpEvent, ContextUsage, ElicitationFieldKind, ElicitationRequest, PermissionDiff,
-        PermissionOption, PermissionRequest, PromptBlock, QueueForceMode, SessionModes, SlashCommand, ToolCallData,
-        ToolStatus,
+        PermissionOption, PermissionRequest, PromptBlock, QueueForceMode, SessionModels, SessionModes, SlashCommand,
+        ToolCallData, ToolStatus,
     },
     acpd::{AttachedSession, DaemonQueuedPrompt, DaemonStatus, ReplayItem},
     git,
@@ -914,6 +914,7 @@ enum ParkedOverlay {
 struct PendingReload {
     previous_session_id: Option<String>,
     cleared_entries: bool,
+    received_usage: bool,
     mcp_count: usize,
     previous_mode: Option<String>,
 }
@@ -981,6 +982,7 @@ struct LiveAgent {
     next_image_num: Rc<Cell<u32>>,
     status: Signal<AgentStatus>,
     model: Signal<Option<String>>,
+    models: Signal<Option<SessionModels>>,
     modes: Signal<Option<SessionModes>>,
     usage: Signal<Option<ContextUsage>>,
     applied_default_mode: Rc<Cell<bool>>,
@@ -1508,6 +1510,7 @@ pub fn start(
             pending_focus,
             status,
             model,
+            models,
             modes,
             usage,
             commands,
@@ -1525,6 +1528,7 @@ pub fn start(
                 signal((0_u64, false)),
                 signal(None),
                 signal(AgentStatus::Starting),
+                signal(None),
                 signal(None),
                 signal(None),
                 signal(None),
@@ -1591,6 +1595,7 @@ pub fn start(
                 next_image_num,
                 status,
                 model,
+                models,
                 modes,
                 usage,
                 applied_default_mode,
@@ -1654,6 +1659,7 @@ pub fn start(
                         next_image_num,
                         status,
                         model,
+                        models,
                         modes,
                         usage,
                         applied_default_mode,
@@ -1699,6 +1705,7 @@ pub fn attach(
             pending_focus,
             status,
             model,
+            models,
             modes,
             usage,
             commands,
@@ -1716,6 +1723,7 @@ pub fn attach(
                 signal((0_u64, false)),
                 signal(None),
                 signal(AgentStatus::Starting),
+                signal(None),
                 signal(None),
                 signal(None),
                 signal(None),
@@ -1759,6 +1767,7 @@ pub fn attach(
         pending_focus,
         status,
         model,
+        models,
         modes,
         usage,
         // Don't override whatever mode the live session is already running in.
@@ -1780,6 +1789,7 @@ pub fn attach(
     refresh_parked_count_async(live.clone());
 
     live.model.set(snapshot.model.clone());
+    live.models.set(snapshot.models.clone());
     live.modes.set(snapshot.modes.clone());
     live.commands.set(snapshot.commands.clone());
     let pending_permissions = snapshot.all_pending_permissions();
@@ -2696,19 +2706,31 @@ fn append_thought(live: &LiveAgent, chunk: String) {
     }
 }
 
+fn clear_live_usage_size(live: &LiveAgent) {
+    live.usage.update(|cur| {
+        if let Some(u) = cur.as_mut() {
+            u.size = None;
+        }
+    });
+}
+
 fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
     match event {
-        AcpEvent::Ready { session_id, agent_name, model, modes } => {
+        AcpEvent::Ready { session_id, agent_name, model, models, modes } => {
             let pending_reload = live.pending_reload.borrow_mut().take();
             let reload_fresh_fallback = pending_reload
                 .as_ref()
                 .and_then(|p| p.previous_session_id.as_deref())
                 .is_some_and(|prev| prev != session_id.as_str());
             if let Some(ref pending) = pending_reload {
-                if reload_fresh_fallback && !pending.cleared_entries {
-                    clear_transcript_for_reload(live);
-                    live.usage.set(None);
-                    shell.update_agent(id, |a| a.prompt = None);
+                if reload_fresh_fallback {
+                    if !pending.cleared_entries {
+                        clear_transcript_for_reload(live);
+                        shell.update_agent(id, |a| a.prompt = None);
+                    }
+                    if !pending.received_usage {
+                        live.usage.set(None);
+                    }
                 }
             }
             finish_assistant(live);
@@ -2723,7 +2745,22 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             if let Some(client) = live.client() {
                 live.supports_steering.set(client.refresh_supports_steering());
             }
+            let prev_model = live.model.get_untracked();
+            let prev_model_id = live.models.with_untracked(|cur| {
+                cur.as_ref().map(|m| m.current_id.clone()).filter(|s| !s.is_empty())
+            });
+            let model_changed = (prev_model.as_deref().is_some() && model.as_deref().is_some() && prev_model != model)
+                || (prev_model_id.as_deref().is_some()
+                    && models
+                        .as_ref()
+                        .map(|m| m.current_id.as_str())
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|next_id| prev_model_id.as_deref() != Some(next_id)));
+            if model_changed && !pending_reload.as_ref().is_some_and(|p| p.received_usage) {
+                clear_live_usage_size(live);
+            }
             live.model.set(model.clone());
+            live.models.set(models.clone());
             live.modes.set(modes.clone());
             live.agent_name.set(friendly_agent_name(agent_name.as_deref(), &live.harness));
             if let Some(ref pending) = pending_reload {
@@ -2789,8 +2826,48 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             shell.update_agent(id, |a| a.label = title);
         }
         AcpEvent::Model(m) => {
+            if live.model.with_untracked(|prev| prev.as_deref().is_some_and(|p| p != m)) {
+                clear_live_usage_size(live);
+            }
             live.model.set(Some(m.clone()));
             shell.update_agent(id, |a| a.model = Some(m));
+        }
+        AcpEvent::Models(m) => {
+            let prev_id = live.models.with_untracked(|cur| {
+                cur.as_ref().map(|sm| sm.current_id.clone()).filter(|s| !s.is_empty())
+            });
+            let display = m.current_name().map(str::to_owned);
+            let id_changed = prev_id.as_deref().is_some_and(|p| !m.current_id.is_empty() && p != m.current_id);
+            let name_changed = display
+                .as_deref()
+                .is_some_and(|next| live.model.with_untracked(|prev| prev.as_deref().is_some_and(|p| p != next)));
+            if id_changed || name_changed {
+                clear_live_usage_size(live);
+            }
+            live.models.set(Some(m));
+            if let Some(name) = display {
+                live.model.set(Some(name.clone()));
+                shell.update_agent(id, |a| a.model = Some(name));
+            }
+        }
+        AcpEvent::CurrentModel(model_id) => {
+            let mut display = model_id.clone();
+            let mut id_changed = false;
+            live.models.update(|cur| {
+                if let Some(m) = cur.as_mut() {
+                    id_changed = !m.current_id.is_empty() && m.current_id != model_id;
+                    m.current_id = model_id.clone();
+                    if let Some(name) = m.current_name() {
+                        display = name.to_owned();
+                    }
+                }
+            });
+            let name_changed = live.model.with_untracked(|prev| prev.as_deref().is_some_and(|p| p != display));
+            if id_changed || name_changed {
+                clear_live_usage_size(live);
+            }
+            live.model.set(Some(display.clone()));
+            shell.update_agent(id, |a| a.model = Some(display));
         }
         AcpEvent::Modes(m) => {
             live.modes.set(Some(m));
@@ -2806,6 +2883,9 @@ fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEvent) {
             live.commands.set(cmds);
         }
         AcpEvent::Usage(next) => {
+            if let Some(pending) = live.pending_reload.borrow_mut().as_mut() {
+                pending.received_usage = true;
+            }
             live.usage.update(|cur| {
                 let prev_size = cur.and_then(|u| u.size);
                 *cur = Some(ContextUsage {
@@ -3339,6 +3419,7 @@ fn reload_session(shell: Shell, id: u64, live: &LiveAgent) {
     *live.pending_reload.borrow_mut() = Some(PendingReload {
         previous_session_id: resume_session.clone(),
         cleared_entries: false,
+        received_usage: false,
         mcp_count,
         previous_mode,
     });
@@ -4065,6 +4146,16 @@ fn set_mode(live: &LiveAgent, mode_id: &str) {
     }
 }
 
+fn set_model(live: &LiveAgent, config_id: Option<&str>, model_id: &str) {
+    let Some(client) = live.client() else {
+        return;
+    };
+    match client.set_model(config_id, model_id) {
+        Ok(()) => live.error.set(None),
+        Err(e) => live.error.set(Some(e)),
+    }
+}
+
 fn mode_tone(mode_id: &str) -> Rgba {
     match mode_id {
         "auto" => success(),
@@ -4228,41 +4319,73 @@ fn prompt_preview(raw: &str) -> Option<String> {
     }
 }
 
-/// Fallback context window size inferred from a reported model name when an ACP
-/// harness emits token usage without an explicit `size` / `contextWindow`.
+fn has_model_token(m: &str, token: &str) -> bool {
+    m.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == token)
+}
+
+/// Fallback context window size inferred from a reported model name or ID when
+/// an ACP harness emits token usage without an explicit `size` / `contextWindow`.
 fn inferred_context_window(model: &str) -> Option<u64> {
     let m = model.trim().to_lowercase();
     if m.is_empty() {
         return None;
     }
-    if m.contains("1m") || m.contains("gemini") || m.contains("gpt-4.1") {
+    if has_model_token(&m, "1m") || has_model_token(&m, "1000k") {
+        return Some(1_000_000);
+    }
+    if has_model_token(&m, "200k") {
+        return Some(200_000);
+    }
+    if has_model_token(&m, "128k") {
+        return Some(128_000);
+    }
+    if m.contains("gemini") || m.contains("gpt-4.1") || m.contains("gpt-5.4") {
         return Some(1_000_000);
     }
     if m.contains("gpt-5") || m.contains("codex") {
         return Some(400_000);
     }
+    if m.contains("gpt-4o") {
+        return Some(128_000);
+    }
     if m.contains("claude")
         || m.contains("sonnet")
         || m.contains("opus")
         || m.contains("haiku")
-        || m.contains("gpt-4o")
-        || m.contains("o1")
-        || m.contains("o3")
-        || m.contains("o4")
+        || has_model_token(&m, "o1")
+        || has_model_token(&m, "o3")
+        || has_model_token(&m, "o4")
     {
         return Some(200_000);
     }
     None
 }
 
-fn resolve_context_usage(usage: Option<ContextUsage>, model: Option<&str>) -> (u64, Option<u64>, f64) {
+fn resolve_context_usage_with_model_id(
+    usage: Option<ContextUsage>,
+    model: Option<&str>,
+    model_id: Option<&str>,
+) -> (u64, Option<u64>, f64) {
     let used = usage.map_or(0, |u| u.used);
-    let size = usage.and_then(|u| u.size).or_else(|| model.and_then(inferred_context_window));
+    // Prefer an explicit agent-reported size. When inferring from the active
+    // model, check both the raw model ID (which may carry tags like `[1m]`)
+    // and the display name, preferring the larger window if one carries a
+    // specific tier qualifier (e.g. `claude-opus-4-6[1m]` vs `"Opus 4.6"`).
+    let inferred = match (model.and_then(inferred_context_window), model_id.and_then(inferred_context_window)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let size = usage.and_then(|u| u.size).or(inferred);
     let pct = match size {
         Some(cap) if cap > 0 => (used as f64 / cap as f64).clamp(0.0, 1.0),
         _ => 0.0,
     };
     (used, size, pct)
+}
+
+#[cfg(test)]
+fn resolve_context_usage(usage: Option<ContextUsage>, model: Option<&str>) -> (u64, Option<u64>, f64) {
+    resolve_context_usage_with_model_id(usage, model, None)
 }
 
 fn format_tokens(n: u64) -> String {
@@ -4320,12 +4443,17 @@ fn context_usage_tone(used: u64, size: Option<u64>, pct: f64) -> Rgba {
 
 /// Compact pill chip in the ACP composer displaying a mini context usage
 /// progress bar and percentage (with exact token counts on hover).
-fn context_usage_chip(usage: Signal<Option<ContextUsage>>, model: Signal<Option<String>>) -> impl IntoElement {
+fn context_usage_chip(
+    usage: Signal<Option<ContextUsage>>,
+    model: Signal<Option<String>>,
+    models: Signal<Option<SessionModels>>,
+) -> impl IntoElement {
     const TRACK_W: f32 = 36.0;
     let resolved = move || {
         let u = usage.get();
         let m = model.get();
-        resolve_context_usage(u, m.as_deref())
+        let mid = models.with(|ms| ms.as_ref().map(|s| s.current_id.clone()).filter(|s| !s.is_empty()));
+        resolve_context_usage_with_model_id(u, m.as_deref(), mid.as_deref())
     };
     let bar_tone = move || {
         let (used, size, pct) = resolved();
@@ -10922,6 +11050,7 @@ struct ComposerCtx {
     sel: Signal<usize>,
     dismissed: Signal<Option<usize>>,
     mode_menu_open: Signal<bool>,
+    model_menu_open: Signal<bool>,
     question_keys_active: Memo<bool>,
     send_submit: Rc<dyn Fn()>,
     accept_slash: Rc<dyn Fn(&SlashSuggestion)>,
@@ -11003,6 +11132,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
     let sel = ctx.sel;
     let dismissed = ctx.dismissed;
     let mode_menu_open = ctx.mode_menu_open;
+    let model_menu_open = ctx.model_menu_open;
     let question_keys_active = ctx.question_keys_active;
 
     view()
@@ -11042,6 +11172,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                     let caret_before = byte_of(&prev, selection.get_untracked().0);
                     dismissed.set(None);
                     mode_menu_open.set(false);
+                    model_menu_open.set(false);
                     sel.set(0);
                     if let Some(trigger) = detect_semantic_trigger(&prev, t, Some(caret_before)) {
                         transform_text_to_semantic_block(&live_change, seg_id, trigger);
@@ -11233,6 +11364,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
     let focused_selection = ctx.focused_selection;
     let focused_visual = ctx.focused_visual;
     let mode_menu_open = ctx.mode_menu_open;
+    let model_menu_open = ctx.model_menu_open;
     let placeholder = format!("Write {tag}…");
 
     view()
@@ -11298,6 +11430,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
                     }
                     content.set(t.to_owned());
                     mode_menu_open.set(false);
+                    model_menu_open.set(false);
                     prune_removed_tags(&live_change);
                 })
                 .on_submit(move |_: &str| {
@@ -11961,9 +12094,11 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
 
     let agent_name = live.agent_name;
     let model = live.model;
+    let models = live.models;
     let modes = live.modes;
     let usage = live.usage;
     let mode_menu_open = signal(false);
+    let model_menu_open = signal(false);
     let segments = live.composer_segments;
     let attachments = live.attachments;
     let queued = live.queued_prompts;
@@ -12063,7 +12198,11 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         (any_focused.get() && !m.items.is_empty() && dismissed.get() != Some(m.from)).then_some(m)
     });
     let question_keys_active = computed(move || {
-        if !question.with(Option::is_some) || open.get().is_some() || mode_menu_open.get() || queue_nav.get().is_some()
+        if !question.with(Option::is_some)
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || queue_nav.get().is_some()
         {
             return false;
         }
@@ -12079,7 +12218,12 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         shell.directory() == cwd_for_keys && shell.shown(&cwd_for_keys) == Some(id)
     });
     let queue_keys_active = computed(move || {
-        if queue_nav.get().is_none() || queued.with(Vec::is_empty) || open.get().is_some() || mode_menu_open.get() {
+        if queue_nav.get().is_none()
+            || queued.with(Vec::is_empty)
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+        {
             return false;
         }
         if shell.panes_overlay.get() {
@@ -12105,6 +12249,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         if !any_focused.get()
             || open.get().is_some()
             || mode_menu_open.get()
+            || model_menu_open.get()
             || question_keys_active.get()
             || queue_nav.get().is_some()
         {
@@ -12127,6 +12272,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         if !any_focused.get()
             || open.get().is_some()
             || mode_menu_open.get()
+            || model_menu_open.get()
             || question_keys_active.get()
             || queue_nav.get().is_some()
         {
@@ -12180,6 +12326,8 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                 esc_live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
             } else if mode_menu_open.get_untracked() {
                 mode_menu_open.set(false);
+            } else if model_menu_open.get_untracked() {
+                model_menu_open.set(false);
             } else if let Some(m) = open.get_untracked() {
                 dismissed.set(Some(m.from));
             } else if esc_live.parked_overlay.with_untracked(Option::is_some) {
@@ -12221,6 +12369,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let drop_live = live.clone();
     let remove_live = live.clone();
     let mode_pick_live = live.clone();
+    let model_pick_live = live.clone();
     let tab_live = live.clone();
     let shift_tab_live = live.clone();
     let nav_up_live = live.clone();
@@ -12242,6 +12391,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         sel,
         dismissed,
         mode_menu_open,
+        model_menu_open,
         question_keys_active,
         send_submit: send_submit.clone(),
         accept_slash,
@@ -12296,7 +12446,13 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
 
     // Tab / Shift+Tab cycle keyboard focus between composer segments when semantic blocks exist.
     effect(move || {
-        if !any_focused.get() || !has_blocks.get() || open.get().is_some() || mode_menu_open.get() || queue_nav.get().is_some() {
+        if !any_focused.get()
+            || !has_blocks.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || queue_nav.get().is_some()
+        {
             return;
         }
         let live_next = tab_live.clone();
@@ -12416,13 +12572,14 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
         });
     });
 
-    // Dismiss mode picker on Escape.
+    // Dismiss mode / model pickers on Escape.
     effect(move || {
-        if !mode_menu_open.get() {
+        if !mode_menu_open.get() && !model_menu_open.get() {
             return;
         }
         on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
             mode_menu_open.set(false);
+            model_menu_open.set(false);
         });
     });
 
@@ -12484,6 +12641,81 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                 .bind_opacity(&submit_glow)
                 .pointer_events(PointerEvents::None),
         )
+        .child(when(move || model_menu_open.get() && open.get().is_none(), move || {
+            let live_pick = model_pick_live.clone();
+            view()
+                .absolute()
+                .bottom(move || px(composer_h.get() + 6.0))
+                .left_0()
+                .right_0()
+                .max_w(px(440.0))
+                .rounded(px(RADIUS))
+                .overflow_hidden()
+                .bg(move || ui_theme().popover)
+                .border_1()
+                .border_color(move || ui_theme().border)
+                .child(
+                    scroll()
+                        .max_h(px(280.0))
+                        .child(dynamic(move || {
+                            let m = models.get()?;
+                            let cur = m.current_id.clone();
+                            let config_id = (!m.config_id.is_empty()).then_some(m.config_id.clone());
+                            let mut col = view().w_full();
+                            for opt in m.available {
+                                let active = !cur.is_empty() && opt.id == cur;
+                                let opt_id = opt.id.clone();
+                                let cid = config_id.clone();
+                                let live_opt = live_pick.clone();
+                                let mut body = view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(opt.name)
+                                            .text_xs()
+                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                            .text_color(if active { rgb(FG) } else { muted() }),
+                                    );
+                                if let Some(desc) = opt.description {
+                                    body = body.child(
+                                        text(desc)
+                                            .text_size(px(10.0))
+                                            .text_color(move || ui_theme().muted_foreground),
+                                    );
+                                }
+                                col = col.child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_3()
+                                        .py(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(move || {
+                                            if active { ui_theme().accent } else { ui_theme().popover.opacity(0.0) }
+                                        })
+                                        .hover(|s| s.bg(rgba(0xffffff14)))
+                                        .on_press_down(move || {
+                                            model_menu_open.set(false);
+                                            set_model(&live_opt, cid.as_deref(), &opt_id);
+                                        })
+                                        .child(
+                                            text(if active { "✓" } else { " " })
+                                                .w(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(move || rgb(theme::current().vars.accent)),
+                                        )
+                                        .child(body),
+                                );
+                            }
+                            Some(col)
+                        })),
+                )
+        }))
         .child(when(move || mode_menu_open.get() && open.get().is_none(), move || {
             let live_pick = mode_pick_live.clone();
             view()
@@ -12707,6 +12939,51 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                         .min_w(px(0.0))
                         .child(agent_chip(agent_name))
                         .child(dynamic(move || {
+                            let ms = models.get();
+                            let selectable = ms.as_ref().is_some_and(|m| {
+                                m.available.len() >= 2 || (!m.available.is_empty() && m.current_id.is_empty())
+                            });
+                            if selectable {
+                                let ms = ms?;
+                                let current_label = model
+                                    .get()
+                                    .or_else(|| ms.current_name().map(str::to_owned));
+                                let unselected = current_label.is_none();
+                                let label = format!("{} ▾", current_label.unwrap_or_else(|| "Select model".into()));
+                                let tone = if unselected { warning() } else { muted() };
+                                let enabled = !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited);
+                                return Some(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w(px(0.0))
+                                        .rounded_full()
+                                        .px_2()
+                                        .py(px(4.0))
+                                        .bg(move || {
+                                            if model_menu_open.get() { rgba(0xffffff38) } else { rgba(0xffffff24) }
+                                        })
+                                        .hover(|s| s.bg(rgba(0xffffff33)))
+                                        .cursor_pointer()
+                                        .opacity(if enabled { 1.0_f32 } else { 0.5_f32 })
+                                        .on_press(move || {
+                                            if enabled {
+                                                mode_menu_open.set(false);
+                                                model_menu_open.update(|v| *v = !*v);
+                                            }
+                                        })
+                                        .child(text("◈").flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
+                                        .child(
+                                            text(label)
+                                                .min_w(px(0.0))
+                                                .number_of_lines(1)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tone),
+                                        ),
+                                );
+                            }
                             let m = model.get()?;
                             Some(chip("◈", m, muted).py(px(4.0)))
                         }))
@@ -12733,6 +13010,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                                     .opacity(if enabled { 1.0_f32 } else { 0.5_f32 })
                                     .on_press(move || {
                                         if enabled {
+                                            model_menu_open.set(false);
                                             mode_menu_open.update(|v| *v = !*v);
                                         }
                                     })
@@ -12747,7 +13025,7 @@ fn composer(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
                                     ),
                             )
                         }))
-                        .child(context_usage_chip(usage, model))
+                        .child(context_usage_chip(usage, model, models))
                         .child(dynamic(move || {
                             let count = parked_count.get();
                             if count == 0 {
@@ -14408,6 +14686,21 @@ mod tests {
         assert_eq!(format_context_chip_label(used, size, pct), "12.4k");
         assert_eq!(format_context_tooltip(used, size, pct), "Context: 12.4k tokens used");
 
+        // Model window inference handles gpt-4o (128k), gpt-5.4 (1M), raw model_id `[1m]`,
+        // and avoids false positives like `pro1` / `nano4` matching `o1` / `o4`.
+        assert_eq!(inferred_context_window("gpt-4o"), Some(128_000));
+        assert_eq!(inferred_context_window("gpt-5.4"), Some(1_000_000));
+        assert_eq!(inferred_context_window("o3-mini"), Some(200_000));
+        assert_eq!(inferred_context_window("custom-pro1"), None);
+        assert_eq!(inferred_context_window("local-nano4"), None);
+        let (used, size, pct) = resolve_context_usage_with_model_id(
+            Some(ContextUsage { used: 100_000, size: None }),
+            Some("Opus 4.6"),
+            Some("claude-opus-4-6[1m]"),
+        );
+        assert_eq!((used, size), (100_000, Some(1_000_000)));
+        assert_eq!(format_context_chip_label(used, size, pct), "10%");
+
         // Empty initial state renders 0%.
         let (used, size, pct) = resolve_context_usage(None, None);
         assert_eq!(format_context_chip_label(used, size, pct), "0%");
@@ -14420,6 +14713,106 @@ mod tests {
         let preview = prompt_preview(&long).unwrap();
         assert_eq!(preview.chars().count(), 80);
         assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn context_usage_chip_updates_bar_label_and_tooltip_reactively() {
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, Op,
+            element::{Root, RustCall, RustOp, ToJs},
+        };
+
+        thread_local! {
+            static TEST_USAGE: Cell<Option<Signal<Option<ContextUsage>>>> = const { Cell::new(None) };
+            static TEST_MODEL: Cell<Option<Signal<Option<String>>>> = const { Cell::new(None) };
+            static TEST_MODELS: Cell<Option<Signal<Option<SessionModels>>>> = const { Cell::new(None) };
+        }
+
+        #[component]
+        fn ChipHost() -> impl IntoElement {
+            theme::provide();
+            let usage = signal(None::<ContextUsage>);
+            let model = signal(Some("claude-sonnet-4-5".to_owned()));
+            let models = signal(None::<SessionModels>);
+            TEST_USAGE.with(|c| c.set(Some(usage)));
+            TEST_MODEL.with(|c| c.set(Some(model)));
+            TEST_MODELS.with(|c| c.set(Some(models)));
+            view().child(context_usage_chip(usage, model, models))
+        }
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(400.0), px(120.0)));
+        core.mount_root(&Root::new::<ChipHost>(|| ()));
+        let batch1 = core.commit().expect("initial mount");
+        let texts1: Vec<String> = batch1
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Text { text, .. } => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts1.iter().any(|t| t == "0%"), "expected initial 0%, got {texts1:?}");
+
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                TEST_USAGE.with(|c| c.get().unwrap().set(Some(ContextUsage { used: 100_000, size: Some(200_000) })));
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("update usage");
+        let batch2 = core.commit().expect("after usage update");
+        let texts2: Vec<String> = batch2
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Text { text, .. } => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect();
+        let frames2: Vec<(f32, f32)> = batch2
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Frame { frame, .. } if (frame.size.height.0 - 4.0).abs() < 0.5 => {
+                    Some((frame.size.width.0, frame.size.height.0))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(texts2.iter().any(|t| t == "50%"), "expected 50% label, got {texts2:?}");
+        assert!(
+            frames2.iter().any(|(w, _)| (*w - 18.0).abs() < 0.5),
+            "expected 18px fill width (50% of 36px), got {frames2:?}"
+        );
+
+        // Switching to a 1M model (clearing stale explicit size) immediately recomputes the chip to 10%.
+        core.apply(Op::Rust(RustOp {
+            call: 2,
+            run: RustCall::Op(Box::new(|_| {
+                TEST_USAGE.with(|c| c.get().unwrap().set(Some(ContextUsage { used: 100_000, size: None })));
+                TEST_MODEL.with(|c| c.get().unwrap().set(Some("Opus 4.6".into())));
+                TEST_MODELS.with(|c| {
+                    c.get().unwrap().set(Some(SessionModels {
+                        config_id: String::new(),
+                        current_id: "claude-opus-4-6[1m]".into(),
+                        available: vec![],
+                    }))
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("switch model");
+        let batch3 = core.commit().expect("after model switch");
+        let texts3: Vec<String> = batch3
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Text { text, .. } => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts3.iter().any(|t| t == "10%"), "expected 10% label after 1M switch, got {texts3:?}");
     }
 
     #[test]
@@ -15295,6 +15688,7 @@ Which loader style do you want on the card?
             agent_name: Some("Oh My Pi".into()),
             title: Some("Fix persistence".into()),
             model: Some("claude-opus".into()),
+            models: None,
             modes: None,
             commands: Vec::new(),
             usage: Some(ContextUsage { used: 12_000, size: Some(200_000) }),
@@ -15723,6 +16117,7 @@ Which loader style do you want on the card?
                     next_image_num: Rc::new(Cell::new(1)),
                     status: owner.run(|| signal(AgentStatus::Idle)),
                     model: owner.run(|| signal(None)),
+                    models: owner.run(|| signal(None)),
                     modes: owner.run(|| signal(None)),
                     usage: owner.run(|| signal(None)),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -16173,6 +16568,7 @@ Which loader style do you want on the card?
                 next_image_num: Rc::new(Cell::new(1)),
                 status: owner.run(|| signal(AgentStatus::Idle)),
                 model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
                 modes: owner.run(|| signal(None)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
@@ -16372,6 +16768,7 @@ Which loader style do you want on the card?
                 next_image_num: Rc::new(Cell::new(1)),
                 status: owner.run(|| signal(AgentStatus::Starting)),
                 model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
                 modes: owner.run(|| signal(None)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
@@ -16601,6 +16998,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     next_image_num: Rc::new(Cell::new(1)),
                     status: owner.run(|| signal(AgentStatus::Running)),
                     model: owner.run(|| signal(None)),
+                    models: owner.run(|| signal(None)),
                     modes: owner.run(|| signal(None)),
                     usage: owner.run(|| signal(None)),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -16699,6 +17097,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     next_image_num: Rc::new(Cell::new(1)),
                     status: owner.run(|| signal(AgentStatus::Running)),
                     model: owner.run(|| signal(None)),
+                    models: owner.run(|| signal(None)),
                     modes: owner.run(|| signal(None)),
                     usage: owner.run(|| signal(None)),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -16859,6 +17258,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     next_image_num: Rc::new(Cell::new(1)),
                     status: owner.run(|| signal(AgentStatus::Running)),
                     model: owner.run(|| signal(None)),
+                    models: owner.run(|| signal(None)),
                     modes: owner.run(|| signal(None)),
                     usage: owner.run(|| signal(None)),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -17077,6 +17477,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         next_image_num: Rc::new(Cell::new(1)),
                         status: signal(AgentStatus::Running),
                         model: signal(None),
+                        models: signal(None),
                         modes: signal(None),
                         usage: signal(None),
                         applied_default_mode: Rc::new(Cell::new(false)),
@@ -17292,6 +17693,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                         next_image_num: Rc::new(Cell::new(1)),
                         status: signal(AgentStatus::Idle),
                         model: signal(None),
+                        models: signal(None),
                         modes: signal(None),
                         usage: signal(None),
                         applied_default_mode: Rc::new(Cell::new(false)),
@@ -17455,6 +17857,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Running),
                     model: signal(None),
+                    models: signal(None),
                     modes: signal(None),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -17626,6 +18029,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Running),
                     model: signal(None),
+                    models: signal(None),
                     modes: signal(None),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -18042,6 +18446,7 @@ done
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Starting),
                     model: signal(None),
+                    models: signal(None),
                     modes: signal(None),
                     usage: signal(Some(ContextUsage { used: 1200, size: Some(10000) })),
                     applied_default_mode: Rc::new(Cell::new(true)),
@@ -18064,6 +18469,7 @@ done
                 *live.pending_reload.borrow_mut() = Some(PendingReload {
                     previous_session_id: Some("sess_a".into()),
                     cleared_entries: false,
+                    received_usage: false,
                     mcp_count: 1,
                     previous_mode: None,
                 });
@@ -18075,6 +18481,7 @@ done
                         session_id: "sess_a".into(),
                         agent_name: None,
                         model: None,
+                        models: None,
                         modes: None,
                     },
                 );
@@ -18088,6 +18495,7 @@ done
                 *live.pending_reload.borrow_mut() = Some(PendingReload {
                     previous_session_id: Some("sess_a".into()),
                     cleared_entries: false,
+                    received_usage: false,
                     mcp_count: 3,
                     previous_mode: None,
                 });
@@ -18099,6 +18507,7 @@ done
                         session_id: "sess_b".into(),
                         agent_name: None,
                         model: None,
+                        models: None,
                         modes: None,
                     },
                 );
@@ -18108,6 +18517,45 @@ done
                     live.parked_overlay.get_untracked(),
                     Some(ParkedOverlay::Notice("Reloaded as fresh session (3 MCP servers)".into()))
                 );
+
+                // 3. Fresh-session fallback preserves fresh usage emitted just before Ready.
+                live.usage.set(Some(ContextUsage { used: 99_000, size: Some(200_000) }));
+                *live.pending_reload.borrow_mut() = Some(PendingReload {
+                    previous_session_id: Some("sess_b".into()),
+                    cleared_entries: false,
+                    received_usage: false,
+                    mcp_count: 1,
+                    previous_mode: None,
+                });
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::Usage(ContextUsage { used: 0, size: Some(1_000_000) }),
+                );
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::Ready {
+                        session_id: "sess_c".into(),
+                        agent_name: None,
+                        model: Some("gemini-2.5-pro".into()),
+                        models: None,
+                        modes: None,
+                    },
+                );
+                assert_eq!(live.usage.get_untracked(), Some(ContextUsage { used: 0, size: Some(1_000_000) }));
+
+                // 4. Switching to a different model clears stale explicit context window size while keeping used.
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::Usage(ContextUsage { used: 80_000, size: Some(1_000_000) }),
+                );
+                apply_event(shell, tab_id, &live, AcpEvent::Model("claude-sonnet-4-5".into()));
+                assert_eq!(live.usage.get_untracked(), Some(ContextUsage { used: 80_000, size: None }));
 
                 Ok(Box::new(()) as Box<dyn ToJs>)
             })),

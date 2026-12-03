@@ -39,7 +39,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::{
     acp::{
         AcpClient, AcpEvent, ContextUsage, ElicitationRequest, McpServerConfig, PermissionRequest,
-        PromptBlock, QueueForceMode, SessionModes, SlashCommand, ToolCallData, ToolCallPatch,
+        PromptBlock, QueueForceMode, SessionModels, SessionModes, SlashCommand, ToolCallData, ToolCallPatch,
     },
     ptyd::{encode, read_frame, unix_ms},
     settings::data_dir,
@@ -47,7 +47,7 @@ use crate::{
 
 /// Bumped when the wire changes: a client that finds another version replaces
 /// the daemon, which ends its sessions.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Idle shutdown: no live session and no client for this long.
 /// `RIVET_ACPD_IDLE_MS` shortens it, for tests.
@@ -330,6 +330,8 @@ pub struct AttachedSession {
     pub agent_name: Option<String>,
     pub title: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub models: Option<SessionModels>,
     pub modes: Option<SessionModes>,
     pub commands: Vec<SlashCommand>,
     pub usage: Option<ContextUsage>,
@@ -384,6 +386,7 @@ struct DaemonSession {
     agent_name: Option<String>,
     title: Option<String>,
     model: Option<String>,
+    models: Option<SessionModels>,
     modes: Option<SessionModes>,
     commands: Vec<SlashCommand>,
     usage: Option<ContextUsage>,
@@ -474,6 +477,7 @@ impl DaemonSession {
             agent_name: self.agent_name.clone(),
             title: self.title.clone(),
             model: self.model.clone(),
+            models: self.models.clone(),
             modes: self.modes.clone(),
             commands: self.commands.clone(),
             usage: self.usage,
@@ -730,6 +734,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         agent_name: None,
                         title: None,
                         model: None,
+                        models: None,
                         modes: None,
                         commands: Vec::new(),
                         usage: None,
@@ -1061,6 +1066,17 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             };
             lock(shared).reply(client, id, res);
         }
+        "set_model" => {
+            let daemon_id = text("daemon_id").unwrap_or_default();
+            let config_id = text("config_id");
+            let model_id = text("model_id").unwrap_or_default();
+            let acp_client = lock(shared).sessions.get(daemon_id).map(|s| s.client.clone());
+            let res = match acp_client {
+                Some(c) => c.set_model(config_id, model_id).map(|()| json!({})),
+                None => Err("Agent session is closed".into()),
+            };
+            lock(shared).reply(client, id, res);
+        }
         "respond_permission" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let request_id = msg.get("request_id").cloned().unwrap_or(Value::Null);
@@ -1135,18 +1151,37 @@ fn spawn_event_pump(shared: Shared, daemon_id: String, mut rx: UnboundedReceiver
     });
 }
 
+fn clear_usage_size_on_model_change(prev: Option<&str>, next: &str, usage: &mut Option<ContextUsage>) {
+    if prev.is_some_and(|p| p != next) {
+        if let Some(u) = usage.as_mut() {
+            u.size = None;
+        }
+    }
+}
+
 /// Applies `event` to the daemon's session state and replay log.
 /// Returns the follow-up dispatch action when a session becomes eligible to send
 /// the next queued prompt or fall back from a turn-end steer race.
 fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
     match event {
-        AcpEvent::Ready { session_id, agent_name, model, modes } => {
+        AcpEvent::Ready { session_id, agent_name, model, models, modes } => {
             s.acp_session_id = Some(session_id.clone());
             if agent_name.is_some() {
                 s.agent_name = agent_name.clone();
             }
-            if model.is_some() {
-                s.model = model.clone();
+            if let Some(next_model) = model.as_deref() {
+                clear_usage_size_on_model_change(s.model.as_deref(), next_model, &mut s.usage);
+                s.model = Some(next_model.to_owned());
+            }
+            if let Some(next_models) = models {
+                if let Some(prev_id) = s.models.as_ref().map(|m| m.current_id.as_str()).filter(|s| !s.is_empty()) {
+                    if !next_models.current_id.is_empty() && prev_id != next_models.current_id {
+                        if let Some(u) = s.usage.as_mut() {
+                            u.size = None;
+                        }
+                    }
+                }
+                s.models = Some(next_models.clone());
             }
             if modes.is_some() {
                 s.modes = modes.clone();
@@ -1166,7 +1201,40 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             PumpAction::None
         }
         AcpEvent::Model(m) => {
+            clear_usage_size_on_model_change(s.model.as_deref(), m, &mut s.usage);
             s.model = Some(m.clone());
+            PumpAction::None
+        }
+        AcpEvent::Models(m) => {
+            if let Some(prev_id) = s.models.as_ref().map(|cur| cur.current_id.as_str()).filter(|s| !s.is_empty()) {
+                if !m.current_id.is_empty() && prev_id != m.current_id {
+                    if let Some(u) = s.usage.as_mut() {
+                        u.size = None;
+                    }
+                }
+            }
+            if let Some(name) = m.current_name().map(str::to_owned) {
+                clear_usage_size_on_model_change(s.model.as_deref(), &name, &mut s.usage);
+                s.model = Some(name);
+            }
+            s.models = Some(m.clone());
+            PumpAction::None
+        }
+        AcpEvent::CurrentModel(model_id) => {
+            let prev_id = s.models.as_ref().map(|m| m.current_id.clone());
+            let display = if let Some(m) = s.models.as_mut() {
+                m.current_id = model_id.clone();
+                m.current_name().map(str::to_owned).unwrap_or_else(|| model_id.clone())
+            } else {
+                model_id.clone()
+            };
+            if prev_id.as_deref().is_some_and(|p| !p.is_empty() && p != model_id) {
+                if let Some(u) = s.usage.as_mut() {
+                    u.size = None;
+                }
+            }
+            clear_usage_size_on_model_change(s.model.as_deref(), &display, &mut s.usage);
+            s.model = Some(display);
             PumpAction::None
         }
         AcpEvent::Modes(m) => {
@@ -1738,6 +1806,20 @@ impl DaemonHandle {
                     "type": "set_mode",
                     "daemon_id": self.daemon_id,
                     "mode_id": mode_id,
+                }),
+                None,
+            )
+            .map(|_| ())
+    }
+
+    pub fn set_model(&self, config_id: Option<&str>, model_id: &str) -> Result<(), String> {
+        self.conn
+            .request(
+                json!({
+                    "type": "set_model",
+                    "daemon_id": self.daemon_id,
+                    "config_id": config_id,
+                    "model_id": model_id,
                 }),
                 None,
             )
@@ -2695,5 +2777,16 @@ mod tests {
                 env: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn model_switch_clears_stale_context_window_size_in_daemon() {
+        let mut usage = Some(ContextUsage { used: 60_000, size: Some(200_000) });
+        // Same model keeps explicit size.
+        clear_usage_size_on_model_change(Some("claude-sonnet-4-5"), "claude-sonnet-4-5", &mut usage);
+        assert_eq!(usage, Some(ContextUsage { used: 60_000, size: Some(200_000) }));
+        // Different model clears stale size while preserving used count.
+        clear_usage_size_on_model_change(Some("claude-sonnet-4-5"), "gemini-2.5-pro", &mut usage);
+        assert_eq!(usage, Some(ContextUsage { used: 60_000, size: None }));
     }
 }

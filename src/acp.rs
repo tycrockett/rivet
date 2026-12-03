@@ -1,9 +1,10 @@
 //! Minimal ACP (Agent Client Protocol) v1 stdio JSON-RPC 2.0 client, plus
-//! native support for `rho --mode rpc` (JSON-lines RPC daemon).
+//! native support for `rho --mode rpc` (JSON-lines RPC daemon) and Claude Code's
+//! bidirectional `stream-json` SDK protocol.
 //!
-//! Spawns any ACP-speaking binary (`omp acp`, `goose acp`, …) or `rho --mode rpc`
-//! in a workspace directory, completes the session handshake, and streams
-//! assistant/tool/permission events back over an unbounded channel.
+//! Spawns any ACP-speaking binary (`omp acp`, `goose acp`, …), `rho --mode rpc`,
+//! or `claude` in a workspace directory, completes the session handshake, and
+//! streams assistant/tool/permission events back over an unbounded channel.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -188,6 +189,39 @@ impl SessionModes {
     }
 }
 
+/// One model advertised by the ACP agent (`configOptions[category="model"]` or `models.availableModels`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModel {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// The session's active model option and the list of models it can switch between.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModels {
+    /// ACP `configOptions` id (e.g. `"model"`), or empty when advertised via `models.availableModels`.
+    #[serde(default)]
+    pub config_id: String,
+    pub current_id: String,
+    pub available: Vec<SessionModel>,
+}
+
+impl SessionModels {
+    pub fn current_name(&self) -> Option<&str> {
+        if self.current_id.is_empty() {
+            return None;
+        }
+        Some(
+            self.available
+                .iter()
+                .find(|m| m.id == self.current_id)
+                .map(|m| m.name.as_str())
+                .unwrap_or(&self.current_id),
+        )
+    }
+}
+
 /// Context window usage reported by an ACP agent (`usage_update` notifications
 /// or `usage` blocks on `session/new`, `session/load`, `session/prompt`, and
 /// `session/update`).
@@ -206,10 +240,14 @@ pub enum AcpEvent {
         session_id: String,
         agent_name: Option<String>,
         model: Option<String>,
+        #[serde(default)]
+        models: Option<SessionModels>,
         modes: Option<SessionModes>,
     },
     Title(String),
     Model(String),
+    Models(SessionModels),
+    CurrentModel(String),
     Modes(SessionModes),
     CurrentMode(String),
     AvailableCommands(Vec<SlashCommand>),
@@ -257,7 +295,8 @@ enum PendingMethod {
     SessionPrompt,
     SessionSteering,
     SessionSetMode(String),
-    SessionSetConfigOption(String),
+    SessionSetModel { model_id: String, allow_fallback: bool },
+    SessionSetConfigOption { config_id: String, value: String, allow_fallback: bool },
 }
 
 /// Parsed command for `/rivet` (or `/r`) `[agent [args...]]`.
@@ -457,6 +496,23 @@ pub fn split_shell_words(input: &str) -> Vec<String> {
 enum Protocol {
     Acp,
     RhoRpc,
+    ClaudeStreamJson,
+}
+
+const CLAUDE_STREAM_JSON_ARGS: &[&str] = &[
+    "--print",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool",
+    "stdio",
+];
+
+fn claude_stream_json_default_args() -> Vec<String> {
+    CLAUDE_STREAM_JSON_ARGS.iter().map(|s| (*s).to_owned()).collect()
 }
 
 fn has_mode_flag(args: &[String]) -> bool {
@@ -474,6 +530,38 @@ fn is_rpc_mode_invocation(args: &[String]) -> bool {
         }
     }
     false
+}
+
+fn has_flag_value(args: &[String], flag: &str, value: &str) -> bool {
+    let prefix = format!("{flag}=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(v) = arg.strip_prefix(&prefix) {
+            if v == value {
+                return true;
+            }
+        } else if arg == flag && iter.next().map(String::as_str) == Some(value) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_claude_format_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--input-format"
+            || a.starts_with("--input-format=")
+            || a == "--output-format"
+            || a.starts_with("--output-format=")
+    })
+}
+
+fn is_claude_stream_json_invocation(args: &[String]) -> bool {
+    has_flag_value(args, "--input-format", "stream-json") && has_flag_value(args, "--output-format", "stream-json")
+}
+
+fn help_has_claude_stream_json(help: &str) -> bool {
+    help.contains("--input-format") && help.contains("--output-format") && help.contains("stream-json")
 }
 
 fn has_word_ci(haystack: &str, needle: &str) -> bool {
@@ -516,16 +604,25 @@ fn help_has_rpc_mode(help: &str) -> bool {
 }
 
 /// Infers default agent launch args from `<bin> --help`: prefers `acp` when the
-/// binary advertises an `acp` subcommand or `--mode acp`, otherwise uses
-/// `--mode rpc` if `--mode` lists `rpc`, falling back to `acp`.
-fn detect_default_args_from_help(help: &str) -> Vec<String> {
+/// binary advertises an `acp` subcommand or `--mode acp`, then Claude Code's
+/// bidirectional `stream-json` SDK protocol (`--input-format` + `--output-format`
+/// `stream-json`), then `--mode rpc` if `--mode` lists `rpc`, returning `None`
+/// when `--help` does not advertise any (callers fall back to `["acp"]` for bare `<bin>`).
+fn detect_default_args_from_help_opt(help: &str) -> Option<Vec<String>> {
     if help_has_acp_support(help) {
-        vec!["acp".to_owned()]
+        Some(vec!["acp".to_owned()])
+    } else if help_has_claude_stream_json(help) {
+        Some(claude_stream_json_default_args())
     } else if help_has_rpc_mode(help) {
-        vec!["--mode".to_owned(), "rpc".to_owned()]
+        Some(vec!["--mode".to_owned(), "rpc".to_owned()])
     } else {
-        vec!["acp".to_owned()]
+        None
     }
+}
+
+#[cfg(test)]
+fn detect_default_args_from_help(help: &str) -> Vec<String> {
+    detect_default_args_from_help_opt(help).unwrap_or_else(|| vec!["acp".to_owned()])
 }
 
 fn probe_help_output(bin: &Path) -> Option<String> {
@@ -578,26 +675,37 @@ fn probe_help_output(bin: &Path) -> Option<String> {
     Some(text)
 }
 
-fn probe_binary_default_args(bin: &Path) -> Vec<String> {
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<SystemTime>), Vec<String>>>> = OnceLock::new();
+fn probe_binary_default_args_opt(bin: &Path) -> Option<Vec<String>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<SystemTime>), Option<Vec<String>>>>> = OnceLock::new();
     let mtime = std::fs::metadata(bin).and_then(|m| m.modified()).ok();
     let key = (bin.to_path_buf(), mtime);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return cached.clone();
     }
-    let detected = probe_help_output(bin)
-        .map(|help| detect_default_args_from_help(&help))
-        .unwrap_or_else(|| vec!["acp".to_owned()]);
+    let detected = probe_help_output(bin).and_then(|help| detect_default_args_from_help_opt(&help));
     cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, detected.clone());
     detected
 }
 
-fn detect_default_args_for_program(program: &str) -> Vec<String> {
-    match find_binary(program, None) {
-        Some(bin) => probe_binary_default_args(&bin),
-        None => vec!["acp".to_owned()],
+fn probe_binary_default_args(bin: &Path) -> Vec<String> {
+    if let Some(detected) = probe_binary_default_args_opt(bin) {
+        return detected;
     }
+    if harness_key(&bin.to_string_lossy()) == "claude" {
+        return claude_stream_json_default_args();
+    }
+    vec!["acp".to_owned()]
+}
+
+fn detect_default_args_for_program(program: &str) -> Option<Vec<String>> {
+    if let Some(detected) = find_binary(program, None).and_then(|bin| probe_binary_default_args_opt(&bin)) {
+        return Some(detected);
+    }
+    if harness_key(program) == "claude" {
+        return Some(claude_stream_json_default_args());
+    }
+    None
 }
 
 /// Resolves `/rivet` / `/r` arguments using both `settings.acpCommand` and
@@ -612,8 +720,9 @@ pub fn parse_command_with_settings(args: &[String], settings: &Settings) -> Comm
 /// Resolves `/rivet` / `/r` arguments into an agent invocation:
 /// - empty → `default_cmd` (or `omp acp` when unset)
 /// - single word `<bin>` → configured `acpArgs` or auto-detected (`acp` / `--mode rpc`)
-/// - `<bin> --flags...` when default args use `--mode` → `<default_args...> --flags...`
+/// - `<bin> --flags...` when `bin` has configured `acpArgs` or known `--help` mode → `<default_args...> --flags...`
 /// - multiple words `<bin> <args...>` → verbatim
+#[cfg(test)]
 pub fn parse_command_with_default(args: &[String], default_cmd: Option<&str>) -> CommandSpec {
     parse_command_inner(args, default_cmd, &BTreeMap::new(), detect_default_args_for_program)
 }
@@ -622,7 +731,7 @@ fn parse_command_inner(
     args: &[String],
     default_cmd: Option<&str>,
     harness_args: &BTreeMap<String, String>,
-    probe: impl Fn(&str) -> Vec<String>,
+    probe: impl Fn(&str) -> Option<Vec<String>>,
 ) -> CommandSpec {
     let fallback_words: Vec<String>;
     let effective: &[String] = if args.is_empty() {
@@ -631,23 +740,25 @@ fn parse_command_inner(
     } else {
         args
     };
-    let resolve_default_args = |bin: &str| -> Vec<String> {
+    let resolve_known_default_args = |bin: &str| -> Option<Vec<String>> {
         let key = harness_key(bin);
         if let Some(configured) = harness_args.get(&key) {
             let words = split_shell_words(configured);
             if !words.is_empty() {
-                return words;
+                return Some(words);
             }
         }
         probe(bin)
     };
     let (program, cmd_args) = match effective {
         [] => ("omp".to_owned(), vec!["acp".to_owned()]),
-        [bin] => (bin.clone(), resolve_default_args(bin)),
-        [bin, rest @ ..] if rest.first().is_some_and(|a| a.starts_with('-')) && !has_mode_flag(rest) => {
-            let defaults = resolve_default_args(bin);
-            if is_rpc_mode_invocation(&defaults) {
-                let mut full = defaults;
+        [bin] => (bin.clone(), resolve_known_default_args(bin).unwrap_or_else(|| vec!["acp".to_owned()])),
+        [bin, rest @ ..]
+            if rest.first().is_some_and(|a| a.starts_with('-'))
+                && !has_mode_flag(rest)
+                && !has_claude_format_flag(rest) =>
+        {
+            if let Some(mut full) = resolve_known_default_args(bin) {
                 full.extend_from_slice(rest);
                 (bin.clone(), full)
             } else {
@@ -663,6 +774,18 @@ fn parse_command_inner(
         .unwrap_or_else(|| program.clone());
     let display = if cmd_args.is_empty() {
         label.clone()
+    } else if cmd_args.len() >= CLAUDE_STREAM_JSON_ARGS.len()
+        && cmd_args[..CLAUDE_STREAM_JSON_ARGS.len()]
+            .iter()
+            .map(String::as_str)
+            .eq(CLAUDE_STREAM_JSON_ARGS.iter().copied())
+    {
+        let extra = &cmd_args[CLAUDE_STREAM_JSON_ARGS.len()..];
+        if extra.is_empty() {
+            format!("{label} stream-json")
+        } else {
+            format!("{label} stream-json {}", extra.join(" "))
+        }
     } else {
         format!("{label} {}", cmd_args.join(" "))
     };
@@ -799,10 +922,33 @@ enum ClientInner {
     Daemon(crate::acpd::DaemonHandle),
 }
 
+#[derive(Debug, Clone)]
+enum ClaudeControlKind {
+    Initialize,
+    SetPermissionMode(String),
+    SetModel(String),
+    Interrupt,
+}
+
+#[derive(Debug, Clone)]
+enum PendingClaudeToolApproval {
+    Permission {
+        input: Value,
+        permission_suggestions: Option<Value>,
+    },
+    AskUserQuestion {
+        input: Value,
+        question_keys: Vec<(String, String)>,
+    },
+}
+
 struct LocalClient {
     writer: Mutex<Option<std_mpsc::Sender<String>>>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, PendingMethod>>>,
+    claude_controls: Arc<Mutex<HashMap<String, ClaudeControlKind>>>,
+    claude_approvals: Arc<Mutex<HashMap<String, PendingClaudeToolApproval>>>,
+    claude_turn_active: AtomicBool,
     session_id: Arc<Mutex<Option<String>>>,
     supports_images: AtomicBool,
     supports_steering: AtomicBool,
@@ -969,6 +1115,15 @@ impl AcpClient {
         }
     }
 
+    /// Switches the active ACP session model (`session/set_config_option` for
+    /// `configOptions`-backed models, or `session/set_model` / `rho` `set_model`).
+    pub fn set_model(&self, config_id: Option<&str>, model_id: &str) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.set_model(config_id, model_id),
+            ClientInner::Daemon(d) => d.set_model(config_id, model_id),
+        }
+    }
+
     /// Responds to an inbound `session/request_permission` (or `rho` approval) request from the agent.
     pub fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
         match &self.inner {
@@ -1002,6 +1157,63 @@ impl Drop for AcpClient {
     }
 }
 
+fn protocol_of(args: &[String]) -> Protocol {
+    if is_claude_stream_json_invocation(args) {
+        Protocol::ClaudeStreamJson
+    } else if is_rpc_mode_invocation(args) {
+        Protocol::RhoRpc
+    } else {
+        Protocol::Acp
+    }
+}
+
+/// `resolved.bin` + `args` in `cwd` with piped stdio, the user's login-shell
+/// environment, and its own process group.
+fn harness_command(resolved: &ResolvedInvocation, args: &[String], cwd: &str, protocol: Protocol) -> Command {
+    let shell_env = login_shell_env();
+    let extra_path = resolved.shell_path.as_deref().or_else(|| shell_env.get("PATH").map(String::as_str));
+    let mut cmd = Command::new(&resolved.bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in shell_env {
+        if k == "PATH" || std::env::var_os(k).is_some() {
+            continue;
+        }
+        if protocol == Protocol::ClaudeStreamJson && matches!(k.as_str(), "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT") {
+            continue;
+        }
+        cmd.env(k, v);
+    }
+    cmd.env("PATH", path_for(&resolved.bin, extra_path));
+    if protocol == Protocol::ClaudeStreamJson {
+        // Avoid Claude Code refusing to start when Rivet itself was launched inside a Claude Code terminal.
+        cmd.env_remove("CLAUDECODE");
+        cmd.env_remove("CLAUDE_CODE_ENTRYPOINT");
+    }
+    for (k, v) in &resolved.env {
+        cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the child in its own process group so explicit tab close can
+        // terminate it along with any tool subshells it spawned.
+        // SAFETY: `setpgid` is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
 impl LocalClient {
     fn spawn(
         cwd: &str,
@@ -1012,36 +1224,13 @@ impl LocalClient {
     ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
         let resolved = resolve_invocation(program, args);
         let resolved_harness = harness_key(&resolved.bin.to_string_lossy());
-        let protocol = if is_rpc_mode_invocation(&resolved.args) {
-            Protocol::RhoRpc
+        let protocol = protocol_of(&resolved.args);
+        let (spawn_args, claude_initial_sid, claude_requested_model) = if protocol == Protocol::ClaudeStreamJson {
+            prepare_claude_spawn_args(&resolved.bin, &resolved.args, cwd, &mcp_servers, resume_session.as_deref())
         } else {
-            Protocol::Acp
+            (resolved.args.clone(), None, None)
         };
-        let mut cmd = Command::new(&resolved.bin);
-        cmd.args(&resolved.args)
-            .current_dir(cwd)
-            .env("PATH", path_for(&resolved.bin, resolved.shell_path.as_deref()))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (k, v) in &resolved.env {
-            cmd.env(k, v);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Put the child in its own process group so explicit tab close can
-            // terminate it along with any tool subshells it spawned.
-            // SAFETY: `setpgid` is async-signal-safe and touches no memory.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
+        let mut cmd = harness_command(&resolved, &spawn_args, cwd, protocol);
         let mut child = cmd.spawn().map_err(|e| format!("Could not start `{program}`: {e}"))?;
 
         let stdin = child.stdin.take().ok_or_else(|| "ACP child stdin unavailable".to_owned())?;
@@ -1055,8 +1244,11 @@ impl LocalClient {
             writer: Mutex::new(Some(write_tx)),
             next_id: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            claude_controls: Arc::new(Mutex::new(HashMap::new())),
+            claude_approvals: Arc::new(Mutex::new(HashMap::new())),
+            claude_turn_active: AtomicBool::new(false),
             session_id: Arc::new(Mutex::new(None)),
-            supports_images: AtomicBool::new(false),
+            supports_images: AtomicBool::new(protocol == Protocol::ClaudeStreamJson),
             supports_steering: AtomicBool::new(protocol == Protocol::RhoRpc),
             resolved_harness,
             protocol,
@@ -1093,14 +1285,47 @@ impl LocalClient {
         let reader_client = client.clone();
         let reader_cwd = cwd.to_owned();
         thread::spawn(move || {
-            read_loop(reader_client, reader_cwd, mcp_servers, resume_session, stdout, event_tx, stderr_tail);
+            read_loop(
+                reader_client,
+                reader_cwd,
+                mcp_servers,
+                resume_session,
+                claude_initial_sid,
+                claude_requested_model,
+                stdout,
+                event_tx,
+                stderr_tail,
+            );
         });
-        // Kick off ACP handshake immediately (`rho --mode rpc` sends `session_start` on its own).
-        if protocol == Protocol::Acp {
-            client.send_initialize()?;
+        // Kick off protocol handshake immediately (`rho --mode rpc` sends `session_start` on its own).
+        match protocol {
+            Protocol::Acp => client.send_initialize()?,
+            Protocol::ClaudeStreamJson => client.send_claude_initialize()?,
+            Protocol::RhoRpc => {}
         }
 
         Ok((client, event_rx))
+    }
+
+    fn send_claude_control_request(&self, kind: ClaudeControlKind, request: Value) -> Result<(), String> {
+        let req_id = format!("ctrl-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.claude_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id.clone(), kind);
+        let res = self.send_json(&json!({
+            "type": "control_request",
+            "request_id": req_id,
+            "request": request,
+        }));
+        if res.is_err() {
+            self.claude_controls.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+        }
+        res
+    }
+
+    fn send_claude_initialize(&self) -> Result<(), String> {
+        self.send_claude_control_request(ClaudeControlKind::Initialize, json!({ "subtype": "initialize" }))
     }
 
     fn send_initialize(&self) -> Result<(), String> {
@@ -1155,6 +1380,38 @@ impl LocalClient {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| "Session is not ready yet".to_owned())?;
+        if self.protocol == Protocol::ClaudeStreamJson {
+            let content: Vec<Value> = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    PromptBlock::Text(t) => (!t.is_empty()).then(|| json!({ "type": "text", "text": t })),
+                    PromptBlock::Image { mime_type, data } => Some(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime_type,
+                            "data": data,
+                        }
+                    })),
+                })
+                .collect();
+            if content.is_empty() {
+                return Err("Prompt has no sendable content".into());
+            }
+            self.cancel_requested.store(false, Ordering::Relaxed);
+            self.claude_turn_active.store(true, Ordering::Relaxed);
+            let res = self.send_json(&json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": content,
+                }
+            }));
+            if res.is_err() {
+                self.claude_turn_active.store(false, Ordering::Relaxed);
+            }
+            return res;
+        }
         if self.protocol == Protocol::RhoRpc {
             let text = blocks
                 .iter()
@@ -1269,9 +1526,13 @@ impl LocalClient {
         )
     }
 
-    /// Sends a `session/cancel` notification (or `abort` for `rho --mode rpc`) to interrupt an active turn.
+    /// Sends a `session/cancel` notification (or `abort` / `interrupt`) to interrupt an active turn.
     pub fn cancel(&self) {
         self.cancel_requested.store(true, Ordering::Relaxed);
+        if self.protocol == Protocol::ClaudeStreamJson {
+            let _ = self.send_claude_control_request(ClaudeControlKind::Interrupt, json!({ "subtype": "interrupt" }));
+            return;
+        }
         if self.protocol == Protocol::RhoRpc {
             let _ = self.send_json(&json!({ "type": "abort" }));
             return;
@@ -1292,6 +1553,18 @@ impl LocalClient {
         if self.protocol == Protocol::RhoRpc {
             return Err("Session modes are not supported in rho RPC mode".into());
         }
+        if self.protocol == Protocol::ClaudeStreamJson {
+            if self.session_id.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                return Err("Session is not ready yet".to_owned());
+            }
+            return self.send_claude_control_request(
+                ClaudeControlKind::SetPermissionMode(mode_id.to_owned()),
+                json!({
+                    "subtype": "set_permission_mode",
+                    "mode": mode_id,
+                }),
+            );
+        }
         let session_id = self
             .session_id
             .lock()
@@ -1308,7 +1581,37 @@ impl LocalClient {
         )
     }
 
-    fn send_set_config_option(&self, config_id: &str, value: &str) -> Result<(), String> {
+    /// Switches the active ACP session model (`session/set_config_option` when a
+    /// config option id is present, else `session/set_model`, with `-32601` fallback).
+    pub fn set_model(&self, config_id: Option<&str>, model_id: &str) -> Result<(), String> {
+        if self.session_id.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return Err("Session is not ready yet".to_owned());
+        }
+        if self.protocol == Protocol::ClaudeStreamJson {
+            return self.send_claude_control_request(
+                ClaudeControlKind::SetModel(model_id.to_owned()),
+                json!({
+                    "subtype": "set_model",
+                    "model": model_id,
+                }),
+            );
+        }
+        if self.protocol == Protocol::RhoRpc {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            return self.send_json(&json!({
+                "id": id.to_string(),
+                "type": "set_model",
+                "model": model_id,
+            }));
+        }
+        if let Some(cid) = config_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.send_set_config_option(cid, model_id, true)
+        } else {
+            self.send_set_model(model_id, true)
+        }
+    }
+
+    fn send_set_model(&self, model_id: &str, allow_fallback: bool) -> Result<(), String> {
         let session_id = self
             .session_id
             .lock()
@@ -1316,7 +1619,31 @@ impl LocalClient {
             .clone()
             .ok_or_else(|| "Session is not ready yet".to_owned())?;
         self.send_request(
-            PendingMethod::SessionSetConfigOption(value.to_owned()),
+            PendingMethod::SessionSetModel {
+                model_id: model_id.to_owned(),
+                allow_fallback,
+            },
+            "session/set_model",
+            json!({
+                "sessionId": session_id,
+                "modelId": model_id,
+            }),
+        )
+    }
+
+    fn send_set_config_option(&self, config_id: &str, value: &str, allow_fallback: bool) -> Result<(), String> {
+        let session_id = self
+            .session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "Session is not ready yet".to_owned())?;
+        self.send_request(
+            PendingMethod::SessionSetConfigOption {
+                config_id: config_id.to_owned(),
+                value: value.to_owned(),
+                allow_fallback,
+            },
             "session/set_config_option",
             json!({
                 "sessionId": session_id,
@@ -1326,8 +1653,48 @@ impl LocalClient {
         )
     }
 
-    /// Responds to an inbound `session/request_permission` (or `rho` approval) request from the agent.
+    /// Responds to an inbound `session/request_permission` (or `rho` / Claude approval) request from the agent.
     pub fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
+        if self.protocol == Protocol::ClaudeStreamJson {
+            if let Some(req_id) = request_id.as_str() {
+                let stored = self.claude_approvals.lock().unwrap_or_else(|e| e.into_inner()).remove(req_id);
+                let (input, suggestions) = match stored {
+                    Some(PendingClaudeToolApproval::Permission { input, permission_suggestions }) => {
+                        (input, permission_suggestions)
+                    }
+                    Some(PendingClaudeToolApproval::AskUserQuestion { input, .. }) => (input, None),
+                    None => (json!({}), None),
+                };
+                let body = match option_id {
+                    Some("allow") => json!({
+                        "behavior": "allow",
+                        "updatedInput": input,
+                    }),
+                    Some("always") => {
+                        let mut map = serde_json::Map::new();
+                        map.insert("behavior".into(), json!("allow"));
+                        map.insert("updatedInput".into(), input);
+                        if let Some(perms) = suggestions {
+                            map.insert("updatedPermissions".into(), perms);
+                        }
+                        Value::Object(map)
+                    }
+                    _ => json!({
+                        "behavior": "deny",
+                        "message": "Permission denied by user",
+                    }),
+                };
+                let _ = self.send_json(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req_id,
+                        "response": body,
+                    }
+                }));
+            }
+            return;
+        }
         if self.protocol == Protocol::RhoRpc {
             if let Some(approval_id) = request_id.as_str() {
                 let decision = option_id.unwrap_or("deny");
@@ -1350,8 +1717,61 @@ impl LocalClient {
         }));
     }
 
-    /// Responds to an inbound `elicitation/create` request from the agent.
+    /// Responds to an inbound `elicitation/create` (or Claude `AskUserQuestion`) request from the agent.
     pub fn respond_elicitation(&self, request_id: Value, action: &str, content: Option<Value>) {
+        if self.protocol == Protocol::ClaudeStreamJson {
+            if let Some(req_id) = request_id.as_str() {
+                let stored = self.claude_approvals.lock().unwrap_or_else(|e| e.into_inner()).remove(req_id);
+                let body = if action == "accept" {
+                    let (mut input, question_keys) = match stored {
+                        Some(PendingClaudeToolApproval::AskUserQuestion { input, question_keys }) => {
+                            (input, question_keys)
+                        }
+                        Some(PendingClaudeToolApproval::Permission { input, .. }) => (input, Vec::new()),
+                        None => (json!({}), Vec::new()),
+                    };
+                    let mut answers = serde_json::Map::new();
+                    if let Some(obj) = content.as_ref().and_then(Value::as_object) {
+                        for (field_key, question_text) in &question_keys {
+                            if let Some(val) = obj.get(field_key) {
+                                let formatted = match val {
+                                    Value::String(s) => s.clone(),
+                                    Value::Array(arr) => arr
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    Value::Bool(b) => if *b { "Yes".into() } else { "No".into() },
+                                    other => other.to_string(),
+                                };
+                                answers.insert(question_text.clone(), Value::String(formatted));
+                            }
+                        }
+                    }
+                    if let Some(map) = input.as_object_mut() {
+                        map.insert("answers".into(), Value::Object(answers));
+                    }
+                    json!({
+                        "behavior": "allow",
+                        "updatedInput": input,
+                    })
+                } else {
+                    json!({
+                        "behavior": "deny",
+                        "message": "User dismissed question",
+                    })
+                };
+                let _ = self.send_json(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req_id,
+                        "response": body,
+                    }
+                }));
+            }
+            return;
+        }
         let mut result = serde_json::Map::new();
         result.insert("action".into(), json!(action));
         if let Some(c) = content {
@@ -1442,13 +1862,139 @@ impl LocalClient {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageKind {
+    /// Authoritative context-window occupancy (ACP `usage_update`, explicit
+    /// `used` / `contextUsed` / `contextTokens`, or `context_percent` + window).
+    Context,
+    /// Per-turn or per-call token metrics (`PromptResponse.usage` `totalTokens`
+    /// or `input + output + cache + thought`). Used only as a fallback when no
+    /// authoritative context-window update has been reported for the session.
+    TurnFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedUsage {
+    used: Option<u64>,
+    size: Option<u64>,
+    kind: UsageKind,
+}
+
 struct ReadState {
     agent_name: Option<String>,
     supports_http_mcp: bool,
     supports_sse_mcp: bool,
+    current_model: Option<String>,
+    has_authoritative_usage: bool,
+    last_usage: Option<ContextUsage>,
 }
 
 impl ReadState {
+    fn new() -> Self {
+        Self {
+            agent_name: None,
+            supports_http_mcp: false,
+            supports_sse_mcp: false,
+            current_model: None,
+            has_authoritative_usage: false,
+            last_usage: None,
+        }
+    }
+
+    fn reset_session_usage(&mut self) {
+        self.current_model = None;
+        self.has_authoritative_usage = false;
+        self.last_usage = None;
+    }
+
+    fn note_model(&mut self, next: Option<&str>) {
+        let Some(next) = next.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.current_model.as_deref().is_some_and(|prev| prev != next) {
+            if let Some(u) = self.last_usage.as_mut() {
+                u.size = None;
+            }
+        }
+        self.current_model = Some(next.to_owned());
+    }
+
+    fn apply_parsed_usage(
+        &mut self,
+        parsed: ParsedUsage,
+        allow_size_only_zero: bool,
+        allow_fallback_zero: bool,
+    ) -> Option<ContextUsage> {
+        let prev_used = self.last_usage.map(|u| u.used);
+        let prev_size = self.last_usage.and_then(|u| u.size);
+        let effective_size = parsed.size.or(prev_size);
+
+        match parsed.kind {
+            UsageKind::Context => {
+                if let Some(used) = parsed.used {
+                    self.has_authoritative_usage = true;
+                    let next = ContextUsage { used, size: effective_size };
+                    self.last_usage = Some(next);
+                    Some(next)
+                } else if let Some(size) = parsed.size {
+                    if let Some(used) = prev_used {
+                        let next = ContextUsage { used, size: Some(size) };
+                        self.last_usage = Some(next);
+                        Some(next)
+                    } else if allow_size_only_zero {
+                        let next = ContextUsage { used: 0, size: Some(size) };
+                        self.last_usage = Some(next);
+                        Some(next)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            UsageKind::TurnFallback => {
+                if self.has_authoritative_usage {
+                    // Never let cumulative per-turn or per-call billable tokens clobber
+                    // an authoritative context-window reading. Only adopt a newly learned
+                    // window size while preserving the real `used` count.
+                    if let (Some(used), None, Some(size)) = (prev_used, prev_size, parsed.size) {
+                        let next = ContextUsage { used, size: Some(size) };
+                        self.last_usage = Some(next);
+                        return Some(next);
+                    }
+                    return None;
+                }
+                if let Some(used) = parsed.used {
+                    if used == 0 && !allow_fallback_zero && prev_used.is_some_and(|u| u > 0) {
+                        if let (Some(prev_u), None, Some(size)) = (prev_used, prev_size, parsed.size) {
+                            let next = ContextUsage { used: prev_u, size: Some(size) };
+                            self.last_usage = Some(next);
+                            return Some(next);
+                        }
+                        return None;
+                    }
+                    let next = ContextUsage { used, size: effective_size };
+                    self.last_usage = Some(next);
+                    Some(next)
+                } else if let Some(size) = parsed.size {
+                    if let Some(used) = prev_used {
+                        let next = ContextUsage { used, size: Some(size) };
+                        self.last_usage = Some(next);
+                        Some(next)
+                    } else if allow_size_only_zero {
+                        let next = ContextUsage { used: 0, size: Some(size) };
+                        self.last_usage = Some(next);
+                        Some(next)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     fn filter_mcp_servers<'a>(&self, servers: &'a [McpServerConfig]) -> Vec<&'a McpServerConfig> {
         servers
             .iter()
@@ -1471,6 +2017,8 @@ struct RhoReadState {
     in_flight_tools: HashMap<String, VecDeque<String>>,
     in_flight_ids: HashSet<String>,
     synthetic_tool_seq: u64,
+    context_window: Option<u64>,
+    last_used: Option<u64>,
 }
 
 impl RhoReadState {
@@ -1506,17 +2054,199 @@ impl RhoReadState {
     }
 }
 
+#[derive(Default)]
+struct ClaudeReadState {
+    ready_sent: bool,
+    session_id: Option<String>,
+    requested_model: Option<String>,
+    current_model: Option<String>,
+    context_window: Option<u64>,
+    last_used: Option<u64>,
+    saw_stream_events_this_turn: bool,
+    seen_tool_ids: HashSet<String>,
+}
+
+fn generate_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut bytes).is_ok() {
+                filled = true;
+            }
+        }
+    }
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        if let Ok(d) = SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h1.write_u128(d.as_nanos());
+        }
+        let a = h1.finish().to_le_bytes();
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(std::process::id() as u64);
+        h2.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        let b = h2.finish().to_le_bytes();
+        bytes[..8].copy_from_slice(&a);
+        bytes[8..].copy_from_slice(&b);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    )
+}
+
+fn claude_transcript_path(session_id: &str, cwd: &str) -> PathBuf {
+    let dir: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".claude")
+        .join("projects")
+        .join(dir)
+        .join(format!("{session_id}.jsonl"))
+}
+
+fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(v) = arg.strip_prefix(&prefix) {
+            return Some(v);
+        }
+        if arg == flag {
+            return iter.next().map(String::as_str);
+        }
+    }
+    None
+}
+
+fn has_any_flag(args: &[String], flags: &[&str]) -> bool {
+    args.iter().any(|a| {
+        flags.iter().any(|f| {
+            a == f || (f.starts_with("--") && a.starts_with(&format!("{f}=")))
+        })
+    })
+}
+
+fn claude_mcp_config_json(servers: &[McpServerConfig]) -> String {
+    let mut map = serde_json::Map::new();
+    for srv in servers {
+        match srv {
+            McpServerConfig::Stdio { name, command, args, env } => {
+                let mut entry = serde_json::Map::new();
+                entry.insert("command".into(), json!(command));
+                if !args.is_empty() {
+                    entry.insert("args".into(), json!(args));
+                }
+                if !env.is_empty() {
+                    let env_obj: serde_json::Map<String, Value> =
+                        env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                    entry.insert("env".into(), Value::Object(env_obj));
+                }
+                map.insert(name.clone(), Value::Object(entry));
+            }
+            McpServerConfig::Http { name, url, headers } => {
+                let mut entry = serde_json::Map::new();
+                entry.insert("type".into(), json!("http"));
+                entry.insert("url".into(), json!(url));
+                if !headers.is_empty() {
+                    let hdr_obj: serde_json::Map<String, Value> =
+                        headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                    entry.insert("headers".into(), Value::Object(hdr_obj));
+                }
+                map.insert(name.clone(), Value::Object(entry));
+            }
+            McpServerConfig::Sse { name, url, headers } => {
+                let mut entry = serde_json::Map::new();
+                entry.insert("type".into(), json!("sse"));
+                entry.insert("url".into(), json!(url));
+                if !headers.is_empty() {
+                    let hdr_obj: serde_json::Map<String, Value> =
+                        headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                    entry.insert("headers".into(), Value::Object(hdr_obj));
+                }
+                map.insert(name.clone(), Value::Object(entry));
+            }
+        }
+    }
+    json!({ "mcpServers": Value::Object(map) }).to_string()
+}
+
+fn prepare_claude_spawn_args(
+    bin: &Path,
+    args: &[String],
+    cwd: &str,
+    mcp_servers: &[McpServerConfig],
+    resume_session: Option<&str>,
+) -> (Vec<String>, Option<String>, Option<String>) {
+    let mut out = args.to_vec();
+    if !has_any_flag(&out, &["--print", "-p"]) {
+        out.push("--print".to_owned());
+    }
+    if !has_any_flag(&out, &["--verbose"]) {
+        out.push("--verbose".to_owned());
+    }
+    let mut initial_session_id = find_flag_value(&out, "--session-id")
+        .or_else(|| find_flag_value(&out, "--resume"))
+        .or_else(|| find_flag_value(&out, "-r"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if !has_any_flag(&out, &["--resume", "-r", "--continue", "-c", "--session-id"]) {
+        let resume_candidate = resume_session.map(str::trim).filter(|s| !s.is_empty());
+        let can_resume = resume_candidate.is_some_and(|sid| {
+            harness_key(&bin.to_string_lossy()) != "claude" || claude_transcript_path(sid, cwd).is_file()
+        });
+        if let (true, Some(sid)) = (can_resume, resume_candidate) {
+            out.push("--resume".to_owned());
+            out.push(sid.to_owned());
+            initial_session_id = Some(sid.to_owned());
+        } else {
+            let sid = generate_uuid_v4();
+            out.push("--session-id".to_owned());
+            out.push(sid.clone());
+            initial_session_id = Some(sid);
+        }
+    }
+    if !mcp_servers.is_empty() && !has_any_flag(&out, &["--mcp-config"]) {
+        out.push("--mcp-config".to_owned());
+        out.push(claude_mcp_config_json(mcp_servers));
+    }
+    let requested_model = find_flag_value(&out, "--model")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (out, initial_session_id, requested_model)
+}
+
 fn read_loop(
     client: Arc<LocalClient>,
     cwd: String,
     mcp_servers: Vec<McpServerConfig>,
     mut resume_session: Option<String>,
+    claude_initial_sid: Option<String>,
+    claude_requested_model: Option<String>,
     stdout: std::process::ChildStdout,
     tx: UnboundedSender<AcpEvent>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 ) {
-    let mut state = ReadState { agent_name: None, supports_http_mcp: false, supports_sse_mcp: false };
+    let mut state = ReadState::new();
     let mut rho_state = RhoReadState::default();
+    let mut claude_state = ClaudeReadState {
+        session_id: claude_initial_sid,
+        requested_model: claude_requested_model,
+        ..Default::default()
+    };
     let reader = BufReader::new(stdout);
     for line in reader.lines() {
         let Ok(line) = line else {
@@ -1535,6 +2265,9 @@ fn read_loop(
             }
             Protocol::RhoRpc => {
                 handle_rho_rpc_message(&client, &mut resume_session, &msg, &mut rho_state, &tx);
+            }
+            Protocol::ClaudeStreamJson => {
+                handle_claude_stream_message(&client, &msg, &mut claude_state, &tx);
             }
         }
     }
@@ -1557,19 +2290,922 @@ fn read_loop(
     let _ = tx.send(AcpEvent::Exited { code, stderr });
 }
 
-fn extract_rho_usage(value: &Value) -> Option<ContextUsage> {
-    let obj = value.as_object()?;
-    let size = json_u64(obj, &["context_window", "contextWindow", "size"]).filter(|&s| s > 0);
-    if let (Some(size), Some(pct)) = (
-        size,
-        obj.get("context_percent").or_else(|| obj.get("contextPercent")).and_then(Value::as_f64),
-    ) {
-        if pct.is_finite() && pct >= 0.0 {
-            let used = ((pct / 100.0) * size as f64).round() as u64;
-            return Some(ContextUsage { used, size: Some(size) });
+fn normalize_claude_mode(mode: &str) -> &str {
+    match mode.trim() {
+        "" | "manual" => "default",
+        other => other,
+    }
+}
+
+fn claude_session_modes(current_id: &str) -> SessionModes {
+    let normalized = normalize_claude_mode(current_id);
+    let mut available = vec![
+        SessionMode {
+            id: "default".into(),
+            name: "Ask".into(),
+            description: Some("Ask before edits and shell commands".into()),
+        },
+        SessionMode {
+            id: "acceptEdits".into(),
+            name: "Accept edits".into(),
+            description: Some("Auto-approve file edits, ask for shell commands".into()),
+        },
+        SessionMode {
+            id: "auto".into(),
+            name: "Auto".into(),
+            description: Some("Auto-approve safe actions".into()),
+        },
+        SessionMode {
+            id: "plan".into(),
+            name: "Plan".into(),
+            description: Some("Read-only planning mode".into()),
+        },
+        SessionMode {
+            id: "dontAsk".into(),
+            name: "Don't ask".into(),
+            description: Some("Deny actions not pre-approved".into()),
+        },
+        SessionMode {
+            id: "bypassPermissions".into(),
+            name: "Bypass".into(),
+            description: Some("Bypass all permission prompts".into()),
+        },
+    ];
+    if !available.iter().any(|m| m.id == normalized) {
+        available.push(SessionMode {
+            id: normalized.to_owned(),
+            name: normalized.to_owned(),
+            description: None,
+        });
+    }
+    SessionModes { current_id: normalized.to_owned(), available }
+}
+
+fn parse_claude_commands(arr: &[Value]) -> Vec<SlashCommand> {
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(name) = item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let hint = item
+            .get("argumentHint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(SlashCommand { name: name.to_owned(), description, hint });
+    }
+    out
+}
+
+fn parse_claude_models(arr: &[Value], requested_model: Option<&str>) -> (Option<String>, Option<SessionModels>) {
+    let mut available = Vec::new();
+    let mut resolved_by_id: Vec<(String, Option<String>)> = Vec::new();
+    for item in arr {
+        let Some(value) = item.get("value").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let resolved = item
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let name = item
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| resolved.clone())
+            .unwrap_or_else(|| value.to_owned());
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        resolved_by_id.push((value.to_owned(), resolved));
+        available.push(SessionModel { id: value.to_owned(), name, description });
+    }
+    if available.is_empty() {
+        return (requested_model.map(str::to_owned), None);
+    }
+    let matched_idx = requested_model
+        .and_then(|req| {
+            resolved_by_id.iter().position(|(id, res)| {
+                id.eq_ignore_ascii_case(req) || res.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(req))
+            })
+        })
+        .or_else(|| available.iter().position(|m| m.id == "default"))
+        .unwrap_or(0);
+    let current_id = available[matched_idx].id.clone();
+    let display_model = resolved_by_id[matched_idx]
+        .1
+        .clone()
+        .or_else(|| requested_model.map(str::to_owned))
+        .or_else(|| Some(available[matched_idx].name.clone()));
+    (
+        display_model,
+        Some(SessionModels { config_id: String::new(), current_id, available }),
+    )
+}
+
+fn claude_tool_kind(name: &str) -> Option<String> {
+    let kind = match name {
+        "Read" => "read",
+        "Edit" | "Write" | "NotebookEdit" => "edit",
+        "Glob" | "Grep" => "search",
+        "Bash" => "execute",
+        "WebFetch" | "WebSearch" => "fetch",
+        "Agent" | "Task" => "task",
+        "TodoWrite" | "TodoRead" => "todo",
+        "EnterPlanMode" | "ExitPlanMode" => "switch_mode",
+        _ => return None,
+    };
+    Some(kind.to_owned())
+}
+
+fn claude_tool_title(name: &str, input: Option<&Value>) -> String {
+    let obj = input.and_then(Value::as_object);
+    let str_field = |k: &str| {
+        obj.and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match name {
+        "Read" | "Edit" | "Write" => {
+            if let Some(path) = str_field("file_path").or_else(|| str_field("path")) {
+                return format!("{name} {path}");
+            }
+        }
+        "NotebookEdit" => {
+            if let Some(path) = str_field("notebook_path").or_else(|| str_field("file_path")) {
+                return format!("Edit {path}");
+            }
+        }
+        "Bash" => {
+            if let Some(desc) = str_field("description") {
+                return desc.to_owned();
+            }
+            if let Some(cmd) = str_field("command") {
+                let first_line = cmd.lines().next().unwrap_or(cmd).trim();
+                if !first_line.is_empty() {
+                    return first_line.to_owned();
+                }
+            }
+        }
+        "Grep" | "Glob" => {
+            if let Some(pat) = str_field("pattern") {
+                return format!("{name} {pat}");
+            }
+        }
+        "WebFetch" => {
+            if let Some(url) = str_field("url") {
+                return format!("Fetch {url}");
+            }
+        }
+        "WebSearch" => {
+            if let Some(q) = str_field("query") {
+                return format!("Search {q}");
+            }
+        }
+        "Agent" | "Task" => {
+            if let Some(desc) = str_field("description") {
+                return desc.to_owned();
+            }
+        }
+        _ => {}
+    }
+    name.to_owned()
+}
+
+fn extract_claude_message_usage(usage: &Value) -> Option<u64> {
+    let obj = usage.as_object()?;
+    let input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_create = obj.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = obj.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let total = input.saturating_add(cache_create).saturating_add(cache_read);
+    (total > 0).then_some(total)
+}
+
+fn extract_claude_context_window(msg: &Value) -> Option<u64> {
+    let model_usage = msg.get("modelUsage").and_then(Value::as_object)?;
+    model_usage
+        .values()
+        .filter_map(|v| v.get("contextWindow").and_then(Value::as_u64))
+        .filter(|&w| w > 0)
+        .max()
+}
+
+fn extract_claude_tool_result_text(block: &Value, tool_use_result: Option<&Value>) -> String {
+    if let Some(content) = block.get("content") {
+        if let Some(s) = content.as_str() {
+            if !s.is_empty() {
+                return s.to_owned();
+            }
+        } else if let Some(arr) = content.as_array() {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(|item| {
+                    if item.get("type").and_then(Value::as_str) == Some("text") {
+                        item.get("text").and_then(Value::as_str)
+                    } else {
+                        item.as_str()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return parts.join("\n");
+            }
         }
     }
-    extract_context_usage_from_obj(obj)
+    if let Some(res) = tool_use_result {
+        if let Some(s) = res.as_str() {
+            return s.to_owned();
+        }
+        if let Some(obj) = res.as_object() {
+            let stdout = obj.get("stdout").and_then(Value::as_str).unwrap_or("");
+            let stderr = obj.get("stderr").and_then(Value::as_str).unwrap_or("");
+            match (stdout.is_empty(), stderr.is_empty()) {
+                (false, true) => return stdout.to_owned(),
+                (true, false) => return stderr.to_owned(),
+                (false, false) => return format!("{stdout}\n{stderr}"),
+                (true, true) => {}
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_claude_ask_user_question(
+    request_id: &str,
+    input: &Value,
+) -> Option<(ElicitationRequest, Vec<(String, String)>)> {
+    let questions = input.get("questions").and_then(Value::as_array)?;
+    if questions.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut question_keys = Vec::new();
+    for (idx, q) in questions.iter().enumerate() {
+        let Some(q_text) = q.get("question").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(raw_opts) = q.get("options").and_then(Value::as_array) else {
+            continue;
+        };
+        let options: Vec<ElicitationOption> = raw_opts
+            .iter()
+            .filter_map(|o| {
+                let label = o.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+                let description = o
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Some(ElicitationOption {
+                    value: label.to_owned(),
+                    label: label.to_owned(),
+                    description,
+                })
+            })
+            .collect();
+        if options.is_empty() {
+            continue;
+        }
+        let multi = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+        let key = format!("q{idx}");
+        let header = q.get("header").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let (label, description) = if let Some(h) = header {
+            if h == q_text {
+                (q_text.to_owned(), None)
+            } else {
+                (q_text.to_owned(), Some(h.to_owned()))
+            }
+        } else {
+            (q_text.to_owned(), None)
+        };
+        question_keys.push((key.clone(), q_text.to_owned()));
+        fields.push(ElicitationField {
+            key,
+            label,
+            description,
+            required: true,
+            kind: if multi {
+                ElicitationFieldKind::MultiSelect(options)
+            } else {
+                ElicitationFieldKind::SingleSelect(options)
+            },
+        });
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    Some((
+        ElicitationRequest {
+            request_id: Value::String(request_id.to_owned()),
+            message: String::new(),
+            fields,
+        },
+        question_keys,
+    ))
+}
+
+fn build_claude_permission_request(request_id: &str, req: &Value) -> (PermissionRequest, PendingClaudeToolApproval) {
+    let tool_name = req
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool")
+        .to_owned();
+    let display_name = req
+        .get("display_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tool_name);
+    let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+    let tool_use_id = req
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let detail = req
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let permission_suggestions = req
+        .get("permission_suggestions")
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        .cloned();
+
+    let mut locations = Vec::new();
+    let mut diffs = Vec::new();
+    if let Some(obj) = input.as_object() {
+        if let Some(path) = obj
+            .get("file_path")
+            .or_else(|| obj.get("notebook_path"))
+            .or_else(|| obj.get("path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            locations.push(path.to_owned());
+        }
+        if tool_name == "Edit" {
+            if let Some(new_str) = obj.get("new_string").and_then(Value::as_str) {
+                diffs.push(PermissionDiff {
+                    path: locations.first().cloned(),
+                    old_text: obj.get("old_string").and_then(Value::as_str).map(str::to_owned),
+                    new_text: new_str.to_owned(),
+                });
+            }
+        } else if tool_name == "Write" {
+            if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                diffs.push(PermissionDiff {
+                    path: locations.first().cloned(),
+                    old_text: None,
+                    new_text: content.to_owned(),
+                });
+            }
+        }
+    }
+
+    let mut options = vec![PermissionOption {
+        option_id: "allow".into(),
+        name: "Allow once".into(),
+        kind: "allow_once".into(),
+    }];
+    if permission_suggestions.is_some() {
+        options.push(PermissionOption {
+            option_id: "always".into(),
+            name: "Always allow".into(),
+            kind: "allow_always".into(),
+        });
+    }
+    options.push(PermissionOption {
+        option_id: "deny".into(),
+        name: "Deny".into(),
+        kind: "reject_once".into(),
+    });
+
+    let title = claude_tool_title(display_name, Some(&input));
+    let perm = PermissionRequest {
+        request_id: Value::String(request_id.to_owned()),
+        tool_call_id: tool_use_id,
+        title,
+        name: Some(tool_name.clone()),
+        kind: claude_tool_kind(&tool_name),
+        locations,
+        diffs,
+        raw_input: Some(input.clone()),
+        detail,
+        options,
+    };
+    let stored = PendingClaudeToolApproval::Permission { input, permission_suggestions };
+    (perm, stored)
+}
+
+fn handle_claude_stream_message(
+    client: &LocalClient,
+    msg: &Value,
+    state: &mut ClaudeReadState,
+    tx: &UnboundedSender<AcpEvent>,
+) {
+    if let Some(sid) = msg.get("session_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if state.session_id.as_deref() != Some(sid) {
+            state.session_id = Some(sid.to_owned());
+            if state.ready_sent {
+                *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.to_owned());
+            }
+        }
+    }
+    let Some(kind) = msg.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "control_response" => {
+            let Some(resp) = msg.get("response") else {
+                return;
+            };
+            let Some(req_id) = resp.get("request_id").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(ctrl) = client.claude_controls.lock().unwrap_or_else(|e| e.into_inner()).remove(req_id) else {
+                return;
+            };
+            let is_success = resp.get("subtype").and_then(Value::as_str) != Some("error");
+            let inner = resp.get("response");
+            match ctrl {
+                ClaudeControlKind::Initialize => {
+                    if !is_success {
+                        let err = resp
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Claude Code initialization failed")
+                            .to_owned();
+                        let _ = tx.send(AcpEvent::Error(err));
+                        return;
+                    }
+                    let commands = inner
+                        .and_then(|r| r.get("commands"))
+                        .and_then(Value::as_array)
+                        .map(|a| parse_claude_commands(a))
+                        .unwrap_or_default();
+                    let (model, models) = inner
+                        .and_then(|r| r.get("models"))
+                        .and_then(Value::as_array)
+                        .map(|a| parse_claude_models(a, state.requested_model.as_deref()))
+                        .unwrap_or_else(|| (state.requested_model.clone(), None));
+                    let mode_id = inner
+                        .and_then(|r| r.get("current_permission_mode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    let modes = Some(claude_session_modes(mode_id));
+                    let sid = state.session_id.clone().unwrap_or_else(|| "claude".to_owned());
+                    state.session_id = Some(sid.clone());
+                    state.current_model = model.clone();
+                    state.ready_sent = true;
+                    *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
+                    if !commands.is_empty() {
+                        let _ = tx.send(AcpEvent::AvailableCommands(commands));
+                    }
+                    let _ = tx.send(AcpEvent::Ready {
+                        session_id: sid,
+                        agent_name: Some("Claude Code".into()),
+                        model,
+                        models,
+                        modes,
+                    });
+                }
+                ClaudeControlKind::SetPermissionMode(requested) => {
+                    if is_success {
+                        let mode = inner
+                            .and_then(|r| r.get("mode"))
+                            .and_then(Value::as_str)
+                            .map(normalize_claude_mode)
+                            .unwrap_or_else(|| normalize_claude_mode(&requested));
+                        let _ = tx.send(AcpEvent::CurrentMode(mode.to_owned()));
+                    } else if let Some(err) = resp.get("error").and_then(Value::as_str) {
+                        let _ = tx.send(AcpEvent::Error(err.to_owned()));
+                    }
+                }
+                ClaudeControlKind::SetModel(requested) => {
+                    if is_success {
+                        state.context_window = None;
+                        if let Some(resolved) = inner
+                            .and_then(|r| r.get("model"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            state.current_model = Some(resolved.to_owned());
+                        }
+                        let _ = tx.send(AcpEvent::CurrentModel(requested));
+                    } else if let Some(err) = resp.get("error").and_then(Value::as_str) {
+                        let _ = tx.send(AcpEvent::Error(err.to_owned()));
+                    }
+                }
+                ClaudeControlKind::Interrupt => {}
+            }
+        }
+        "control_request" => {
+            let Some(req_id) = msg.get("request_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                return;
+            };
+            let Some(req) = msg.get("request") else {
+                return;
+            };
+            let subtype = req.get("subtype").and_then(Value::as_str).unwrap_or("");
+            if subtype == "can_use_tool" {
+                let tool_name = req.get("tool_name").and_then(Value::as_str).unwrap_or("");
+                let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+                if tool_name == "AskUserQuestion" {
+                    if let Some((elic, question_keys)) = parse_claude_ask_user_question(req_id, &input) {
+                        client.claude_approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            req_id.to_owned(),
+                            PendingClaudeToolApproval::AskUserQuestion { input, question_keys },
+                        );
+                        let _ = tx.send(AcpEvent::ElicitationRequest(elic));
+                        return;
+                    }
+                }
+                let (perm, stored) = build_claude_permission_request(req_id, req);
+                client
+                    .claude_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(req_id.to_owned(), stored);
+                let _ = tx.send(AcpEvent::PermissionRequest(perm));
+            } else {
+                let _ = client.send_json(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error",
+                        "request_id": req_id,
+                        "error": format!("Unsupported control request: {subtype}"),
+                    }
+                }));
+            }
+        }
+        "system" => {
+            let subtype = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
+            match subtype {
+                "init" => {
+                    let model = msg
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let mode = msg
+                        .get("permissionMode")
+                        .and_then(Value::as_str)
+                        .map(normalize_claude_mode);
+                    if !state.ready_sent {
+                        let sid = state.session_id.clone().unwrap_or_else(|| "claude".to_owned());
+                        state.session_id = Some(sid.clone());
+                        state.current_model = model.clone();
+                        state.ready_sent = true;
+                        *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
+                        let _ = tx.send(AcpEvent::Ready {
+                            session_id: sid,
+                            agent_name: Some("Claude Code".into()),
+                            model,
+                            models: None,
+                            modes: mode.map(claude_session_modes),
+                        });
+                    } else {
+                        if let Some(m) = model {
+                            if state.current_model.as_deref() != Some(m.as_str()) {
+                                state.current_model = Some(m.clone());
+                                let _ = tx.send(AcpEvent::Model(m));
+                            }
+                        }
+                        if let Some(pm) = mode {
+                            let _ = tx.send(AcpEvent::CurrentMode(pm.to_owned()));
+                        }
+                    }
+                }
+                "status" => {
+                    if let Some(pm) = msg.get("permissionMode").and_then(Value::as_str) {
+                        let _ = tx.send(AcpEvent::CurrentMode(normalize_claude_mode(pm).to_owned()));
+                    }
+                }
+                "commands_changed" => {
+                    if let Some(cmds) = msg.get("commands").and_then(Value::as_array) {
+                        let parsed = parse_claude_commands(cmds);
+                        if !parsed.is_empty() {
+                            let _ = tx.send(AcpEvent::AvailableCommands(parsed));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "stream_event" => {
+            // Skip nested subagent streaming events so they do not interleave into the parent reply.
+            if msg.get("parent_tool_use_id").and_then(Value::as_str).is_some() {
+                return;
+            }
+            let Some(ev) = msg.get("event") else {
+                return;
+            };
+            state.saw_stream_events_this_turn = true;
+            client.claude_turn_active.store(true, Ordering::Relaxed);
+            match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                "message_start" => {
+                    if let Some(message) = ev.get("message") {
+                        if let Some(m) = message
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if state.current_model.as_deref() != Some(m) {
+                                state.current_model = Some(m.to_owned());
+                                let _ = tx.send(AcpEvent::Model(m.to_owned()));
+                            }
+                        }
+                        if let Some(used) = message.get("usage").and_then(extract_claude_message_usage) {
+                            state.last_used = Some(used);
+                            let _ = tx.send(AcpEvent::Usage(ContextUsage { used, size: state.context_window }));
+                        }
+                    }
+                }
+                "content_block_start" => {
+                    if let Some(cb) = ev.get("content_block") {
+                        if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let id = cb.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+                            let name = cb
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("tool")
+                                .to_owned();
+                            if !id.is_empty() && state.seen_tool_ids.insert(id.clone()) {
+                                let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
+                                    id,
+                                    title: name.clone(),
+                                    name: Some(name.clone()),
+                                    kind: claude_tool_kind(&name),
+                                    status: ToolStatus::InProgress,
+                                    output: String::new(),
+                                    raw_input: None,
+                                }));
+                            }
+                        }
+                    }
+                }
+                "content_block_delta" => {
+                    if let Some(delta) = ev.get("delta") {
+                        match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "text_delta" => {
+                                if let Some(text) = delta.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                    let _ = tx.send(AcpEvent::TextChunk(text.to_owned()));
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(thinking) =
+                                    delta.get("thinking").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                {
+                                    let _ = tx.send(AcpEvent::ThoughtChunk(thinking.to_owned()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "message_delta" => {
+                    if let Some(used) = ev.get("usage").and_then(extract_claude_message_usage) {
+                        state.last_used = Some(used);
+                        let _ = tx.send(AcpEvent::Usage(ContextUsage { used, size: state.context_window }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        "assistant" => {
+            if msg.get("parent_tool_use_id").and_then(Value::as_str).is_some() {
+                return;
+            }
+            let Some(message) = msg.get("message") else {
+                return;
+            };
+            if let Some(m) = message
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if state.current_model.as_deref() != Some(m) {
+                    state.current_model = Some(m.to_owned());
+                    let _ = tx.send(AcpEvent::Model(m.to_owned()));
+                }
+            }
+            if let Some(used) = message.get("usage").and_then(extract_claude_message_usage) {
+                state.last_used = Some(used);
+                let _ = tx.send(AcpEvent::Usage(ContextUsage { used, size: state.context_window }));
+            }
+            let Some(content) = message.get("content").and_then(Value::as_array) else {
+                return;
+            };
+            for block in content {
+                match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "tool_use" => {
+                        let id = block.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("tool")
+                            .to_owned();
+                        let input = block.get("input").filter(|v| !v.is_null()).cloned();
+                        let title = claude_tool_title(&name, input.as_ref());
+                        let kind = claude_tool_kind(&name);
+                        if state.seen_tool_ids.insert(id.clone()) {
+                            let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
+                                id,
+                                title,
+                                name: Some(name),
+                                kind,
+                                status: ToolStatus::InProgress,
+                                output: String::new(),
+                                raw_input: input,
+                            }));
+                        } else {
+                            let _ = tx.send(AcpEvent::ToolCallUpdate(ToolCallPatch {
+                                id,
+                                title: Some(title),
+                                name: Some(name),
+                                kind,
+                                status: None,
+                                output: None,
+                                raw_input: input,
+                            }));
+                        }
+                    }
+                    "text" if !state.saw_stream_events_this_turn => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            let _ = tx.send(AcpEvent::TextChunk(text.to_owned()));
+                        }
+                    }
+                    "thinking" if !state.saw_stream_events_this_turn => {
+                        if let Some(thinking) = block.get("thinking").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            let _ = tx.send(AcpEvent::ThoughtChunk(thinking.to_owned()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "user" => {
+            if msg.get("parent_tool_use_id").and_then(Value::as_str).is_some() {
+                return;
+            }
+            let tool_use_result = msg.get("tool_use_result");
+            let Some(content) = msg.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) else {
+                return;
+            };
+            for block in content {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(id) = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                let output = extract_claude_tool_result_text(block, tool_use_result);
+                let _ = tx.send(AcpEvent::ToolCallUpdate(ToolCallPatch {
+                    id: id.to_owned(),
+                    title: None,
+                    name: None,
+                    kind: None,
+                    status: Some(if is_error { ToolStatus::Failed } else { ToolStatus::Completed }),
+                    output: Some(output),
+                    raw_input: None,
+                }));
+            }
+        }
+        "result" => {
+            let new_win = extract_claude_context_window(msg);
+            if let Some(win) = new_win {
+                state.context_window = Some(win);
+            }
+            let last_iter_used = msg
+                .get("usage")
+                .and_then(|u| u.get("iterations"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(extract_claude_message_usage);
+            if last_iter_used.is_some() || new_win.is_some() {
+                if let Some(used) = last_iter_used.or(state.last_used) {
+                    state.last_used = Some(used);
+                    let _ = tx.send(AcpEvent::Usage(ContextUsage { used, size: state.context_window }));
+                }
+            }
+            let is_error = msg.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let stop_reason = msg
+                .get("stop_reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let cancelled = client.cancel_requested.swap(false, Ordering::Relaxed);
+            let was_active = client.claude_turn_active.swap(false, Ordering::Relaxed);
+            state.saw_stream_events_this_turn = false;
+            if is_error {
+                let err_msg = msg
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        msg.get("result")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| {
+                        msg.get("subtype")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Claude Code error")
+                            .to_owned()
+                    });
+                if was_active {
+                    let effective_stop = if cancelled { Some("cancelled".into()) } else { stop_reason };
+                    let _ = tx.send(AcpEvent::TurnDone {
+                        stop_reason: effective_stop,
+                        error: Some(err_msg),
+                    });
+                } else {
+                    let _ = tx.send(AcpEvent::Error(err_msg));
+                }
+            } else if was_active {
+                let effective_stop = if cancelled {
+                    Some("cancelled".into())
+                } else {
+                    stop_reason.or_else(|| Some("end_turn".into()))
+                };
+                let _ = tx.send(AcpEvent::TurnDone { stop_reason: effective_stop, error: None });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_rho_usage(value: &Value, state: &mut RhoReadState, allow_size_only_zero: bool) -> Option<ContextUsage> {
+    let parsed = extract_usage_from_value(value, None, state.context_window, true, true)?;
+    if let Some(size) = parsed.size {
+        state.context_window = Some(size);
+    }
+    let effective_size = parsed.size.or(state.context_window);
+    if let Some(used) = parsed.used {
+        state.last_used = Some(used);
+        return Some(ContextUsage { used, size: effective_size });
+    }
+    if let Some(size) = parsed.size {
+        if let Some(used) = state.last_used {
+            return Some(ContextUsage { used, size: Some(size) });
+        }
+        if allow_size_only_zero {
+            state.last_used = Some(0);
+            return Some(ContextUsage { used: 0, size: Some(size) });
+        }
+    }
+    None
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -1630,14 +3266,23 @@ fn handle_rho_rpc_message(
                     }
                 }
                 state.ready_sent = true;
+                if let Some(usage) = extract_rho_usage(msg, state, true) {
+                    let _ = tx.send(AcpEvent::Usage(usage));
+                }
                 let _ = tx.send(AcpEvent::Ready {
                     session_id: effective_sid,
                     agent_name: None,
                     model,
+                    models: None,
                     modes: None,
                 });
-            } else if let Some(m) = model {
-                let _ = tx.send(AcpEvent::Model(m));
+            } else {
+                if let Some(m) = model {
+                    let _ = tx.send(AcpEvent::Model(m));
+                }
+                if let Some(usage) = extract_rho_usage(msg, state, false) {
+                    let _ = tx.send(AcpEvent::Usage(usage));
+                }
             }
         }
         "response" => {
@@ -1697,13 +3342,16 @@ fn handle_rho_rpc_message(
                         .map(str::to_owned)
                         .or(fallback_model);
                     *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
-                    if let Some(usage) = data.and_then(extract_rho_usage) {
+                    state.context_window = None;
+                    state.last_used = None;
+                    if let Some(usage) = data.and_then(|d| extract_rho_usage(d, state, true)) {
                         let _ = tx.send(AcpEvent::Usage(usage));
                     }
                     let _ = tx.send(AcpEvent::Ready {
                         session_id: sid,
                         agent_name: None,
                         model,
+                        models: None,
                         modes: None,
                     });
                 } else {
@@ -1711,6 +3359,7 @@ fn handle_rho_rpc_message(
                         session_id: fallback_sid,
                         agent_name: None,
                         model: fallback_model,
+                        models: None,
                         modes: None,
                     });
                 }
@@ -1733,6 +3382,22 @@ fn handle_rho_rpc_message(
                         prompt_required: false,
                         error: Some(message),
                     });
+                }
+                return;
+            }
+            if command == "set_model" && success {
+                state.context_window = None;
+                if let Some(m) = msg
+                    .get("data")
+                    .and_then(|d| d.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = tx.send(AcpEvent::Model(m.to_owned()));
+                }
+                if let Some(usage) = msg.get("data").and_then(|d| extract_rho_usage(d, state, false)) {
+                    let _ = tx.send(AcpEvent::Usage(usage));
                 }
                 return;
             }
@@ -1852,6 +3517,9 @@ fn handle_rho_rpc_message(
         }
         "turn_end" => {
             state.pending_stop_reason = msg.get("stop_reason").and_then(Value::as_str).map(str::to_owned);
+            if let Some(usage) = extract_rho_usage(msg, state, false) {
+                let _ = tx.send(AcpEvent::Usage(usage));
+            }
         }
         "status_changed" => match msg.get("status").and_then(Value::as_str).unwrap_or("") {
             "busy" => {
@@ -1871,8 +3539,8 @@ fn handle_rho_rpc_message(
             }
             _ => {}
         },
-        "usage_update" => {
-            if let Some(usage) = extract_rho_usage(msg) {
+        "usage_update" | "compaction" | "context_compacted" | "auto_compaction_end" => {
+            if let Some(usage) = extract_rho_usage(msg, state, false) {
                 let _ = tx.send(AcpEvent::Usage(usage));
             }
         }
@@ -1927,7 +3595,7 @@ fn handle_message(
     // 2. Inbound notification from agent (method, no id).
     if let Some(method) = has_method {
         if method == "session/update" {
-            for event in parse_session_updates(msg.get("params")) {
+            for event in parse_session_updates_with_state(msg.get("params"), state) {
                 let _ = tx.send(event);
             }
         }
@@ -1959,20 +3627,34 @@ fn handle_message(
             }
             PendingMethod::SessionLoad(_) => {
                 // Stored session may no longer exist on disk; fall back to a fresh session.
+                state.reset_session_usage();
                 let servers = state.filter_mcp_servers(mcp_servers);
                 if let Err(e) = client.send_session_new(cwd, &servers) {
                     let _ = tx.send(AcpEvent::Error(e));
                 }
             }
             PendingMethod::SessionSetMode(mode_id) if code == Some(-32601) => {
-                if let Err(e) = client.send_set_config_option("mode", &mode_id) {
+                if let Err(e) = client.send_set_config_option("mode", &mode_id, false) {
+                    let _ = tx.send(AcpEvent::Error(e));
+                }
+            }
+            PendingMethod::SessionSetModel { model_id, allow_fallback: true } if code == Some(-32601) => {
+                if let Err(e) = client.send_set_config_option("model", &model_id, false) {
+                    let _ = tx.send(AcpEvent::Error(e));
+                }
+            }
+            PendingMethod::SessionSetConfigOption { config_id, value, allow_fallback: true }
+                if code == Some(-32601) && config_id.eq_ignore_ascii_case("model") =>
+            {
+                if let Err(e) = client.send_set_model(&value, false) {
                     let _ = tx.send(AcpEvent::Error(e));
                 }
             }
             PendingMethod::Initialize
             | PendingMethod::SessionNew
             | PendingMethod::SessionSetMode(_)
-            | PendingMethod::SessionSetConfigOption(_) => {
+            | PendingMethod::SessionSetModel { .. }
+            | PendingMethod::SessionSetConfigOption { .. } => {
                 let _ = tx.send(AcpEvent::Error(message));
             }
         }
@@ -2030,15 +3712,21 @@ fn handle_message(
         PendingMethod::SessionNew => {
             if let Some(sid) = result.get("sessionId").and_then(Value::as_str).map(str::to_owned) {
                 *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
-                let model = extract_model_from_config_options(result.get("configOptions"));
+                let models = extract_models(result);
+                let model = extract_model_from_config_options(result.get("configOptions"))
+                    .or_else(|| models.as_ref().and_then(|m| m.current_name().map(str::to_owned)));
                 let modes = extract_modes(result);
-                if let Some(usage) = extract_context_usage(result) {
-                    let _ = tx.send(AcpEvent::Usage(usage));
+                state.note_model(model.as_deref());
+                if let Some(parsed) = extract_usage_from_value(result, None, state.last_usage.and_then(|u| u.size), false, false) {
+                    if let Some(usage) = state.apply_parsed_usage(parsed, true, true) {
+                        let _ = tx.send(AcpEvent::Usage(usage));
+                    }
                 }
                 let _ = tx.send(AcpEvent::Ready {
                     session_id: sid,
                     agent_name: state.agent_name.clone(),
                     model,
+                    models,
                     modes,
                 });
             } else {
@@ -2047,21 +3735,29 @@ fn handle_message(
         }
         PendingMethod::SessionLoad(sid) => {
             *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
-            let model = extract_model_from_config_options(result.get("configOptions"));
+            let models = extract_models(result);
+            let model = extract_model_from_config_options(result.get("configOptions"))
+                .or_else(|| models.as_ref().and_then(|m| m.current_name().map(str::to_owned)));
             let modes = extract_modes(result);
-            if let Some(usage) = extract_context_usage(result) {
-                let _ = tx.send(AcpEvent::Usage(usage));
+            state.note_model(model.as_deref());
+            if let Some(parsed) = extract_usage_from_value(result, None, state.last_usage.and_then(|u| u.size), false, false) {
+                if let Some(usage) = state.apply_parsed_usage(parsed, true, false) {
+                    let _ = tx.send(AcpEvent::Usage(usage));
+                }
             }
             let _ = tx.send(AcpEvent::Ready {
                 session_id: sid,
                 agent_name: state.agent_name.clone(),
                 model,
+                models,
                 modes,
             });
         }
         PendingMethod::SessionPrompt => {
-            if let Some(usage) = extract_context_usage(result) {
-                let _ = tx.send(AcpEvent::Usage(usage));
+            if let Some(parsed) = extract_usage_from_value(result, None, state.last_usage.and_then(|u| u.size), false, false) {
+                if let Some(usage) = state.apply_parsed_usage(parsed, false, false) {
+                    let _ = tx.send(AcpEvent::Usage(usage));
+                }
             }
             let cancelled = client.cancel_requested.swap(false, Ordering::Relaxed);
             let stop_reason = if cancelled {
@@ -2104,42 +3800,163 @@ fn handle_message(
         PendingMethod::SessionSetMode(mode_id) => {
             let _ = tx.send(AcpEvent::CurrentMode(mode_id));
         }
-        PendingMethod::SessionSetConfigOption(mode_id) => {
+        PendingMethod::SessionSetModel { model_id, .. } => {
+            if let Some(models) = extract_models(result) {
+                if let Some(name) = models.current_name().map(str::to_owned) {
+                    state.note_model(Some(&name));
+                    let _ = tx.send(AcpEvent::Model(name));
+                } else {
+                    state.note_model(Some(&models.current_id));
+                }
+                let _ = tx.send(AcpEvent::Models(models));
+            } else {
+                state.note_model(Some(&model_id));
+                let _ = tx.send(AcpEvent::CurrentModel(model_id));
+            }
+            if let Some(parsed) = extract_usage_from_value(result, None, state.last_usage.and_then(|u| u.size), false, false) {
+                if let Some(usage) = state.apply_parsed_usage(parsed, false, false) {
+                    let _ = tx.send(AcpEvent::Usage(usage));
+                }
+            }
+        }
+        PendingMethod::SessionSetConfigOption { config_id, value, .. } => {
+            let mut emitted_specific = false;
             if let Some(modes) = extract_modes_from_config_options(result.get("configOptions")) {
                 let _ = tx.send(AcpEvent::Modes(modes));
-            } else {
-                let _ = tx.send(AcpEvent::CurrentMode(mode_id));
+                emitted_specific = true;
             }
-            if let Some(model) = extract_model_from_config_options(result.get("configOptions")) {
+            if let Some(models) = extract_models_from_config_options(result.get("configOptions")) {
+                if let Some(name) = models.current_name().map(str::to_owned) {
+                    state.note_model(Some(&name));
+                    let _ = tx.send(AcpEvent::Model(name));
+                } else {
+                    state.note_model(Some(&models.current_id));
+                }
+                let _ = tx.send(AcpEvent::Models(models));
+                emitted_specific = true;
+            } else if let Some(model) = extract_model_from_config_options(result.get("configOptions")) {
+                state.note_model(Some(&model));
                 let _ = tx.send(AcpEvent::Model(model));
+                emitted_specific = true;
+            }
+            if !emitted_specific {
+                if config_id.eq_ignore_ascii_case("mode") {
+                    let _ = tx.send(AcpEvent::CurrentMode(value));
+                } else {
+                    state.note_model(Some(&value));
+                    let _ = tx.send(AcpEvent::CurrentModel(value));
+                }
+            }
+            if let Some(parsed) = extract_usage_from_value(result, None, state.last_usage.and_then(|u| u.size), false, false) {
+                if let Some(usage) = state.apply_parsed_usage(parsed, false, false) {
+                    let _ = tx.send(AcpEvent::Usage(usage));
+                }
             }
         }
     }
 }
 
-fn parse_session_updates(params: Option<&Value>) -> Vec<AcpEvent> {
+fn parse_session_updates_with_state(params: Option<&Value>, state: &mut ReadState) -> Vec<AcpEvent> {
     let Some(update) = params.and_then(|p| p.get("update")) else {
         return Vec::new();
     };
-    if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
+    let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+    let params_meta = params.and_then(|p| p.get("_meta"));
+    if kind == "config_option_update" {
         let mut out = Vec::new();
         let opts = update.get("configOptions");
         if let Some(model) = extract_model_from_config_options(opts) {
+            state.note_model(Some(&model));
             out.push(AcpEvent::Model(model));
+        }
+        if let Some(models) = extract_models_from_config_options(opts) {
+            if let Some(name) = models.current_name() {
+                state.note_model(Some(name));
+            }
+            out.push(AcpEvent::Models(models));
         }
         if let Some(modes) = extract_modes_from_config_options(opts) {
             out.push(AcpEvent::Modes(modes));
         }
+        if let Some(parsed) = extract_nested_usage(update, params_meta, state.last_usage.and_then(|u| u.size)) {
+            if let Some(usage) = state.apply_parsed_usage(parsed, false, false) {
+                out.push(AcpEvent::Usage(usage));
+            }
+        }
         return out;
     }
+    if matches!(kind, "usage_update" | "context_usage_update" | "session_usage_update") {
+        let fallback_size = state.last_usage.and_then(|u| u.size);
+        let Some(mut parsed) = extract_usage_from_value(update, params_meta, fallback_size, true, true) else {
+            return Vec::new();
+        };
+        parsed.kind = UsageKind::Context;
+        return state
+            .apply_parsed_usage(parsed, true, true)
+            .map(AcpEvent::Usage)
+            .into_iter()
+            .collect();
+    }
     let mut out: Vec<AcpEvent> = parse_session_update(params).into_iter().collect();
-    if !matches!(out.first(), Some(AcpEvent::Usage(_))) {
-        if let Some(usage) = extract_nested_context_usage(update) {
-            out.push(AcpEvent::Usage(usage));
+    // Never extract parent session context usage from tool_call / tool_call_update
+    // notifications — those may carry subagent or tool-local token counts.
+    if !matches!(kind, "tool_call" | "tool_call_update") && !matches!(out.first(), Some(AcpEvent::Usage(_))) {
+        let fallback_size = state.last_usage.and_then(|u| u.size);
+        if let Some(parsed) = extract_nested_usage(update, params_meta, fallback_size) {
+            if let Some(usage) = state.apply_parsed_usage(parsed, false, false) {
+                out.push(AcpEvent::Usage(usage));
+            }
         }
     }
     out
 }
+
+#[cfg(test)]
+fn parse_session_updates(params: Option<&Value>) -> Vec<AcpEvent> {
+    let mut state = ReadState::new();
+    parse_session_updates_with_state(params, &mut state)
+}
+
+const CONTEXT_SIZE_KEYS: &[&str] = &[
+    "size",
+    "contextWindow",
+    "context_window",
+    "contextSize",
+    "context_size",
+    "contextWindowSize",
+    "context_window_size",
+    "maxContextTokens",
+    "max_context_tokens",
+    "contextLimit",
+    "context_limit",
+    "windowSize",
+    "window_size",
+];
+
+const EXPLICIT_CONTEXT_SIZE_KEYS: &[&str] = &[
+    "contextWindow",
+    "context_window",
+    "contextSize",
+    "context_size",
+    "contextWindowSize",
+    "context_window_size",
+    "maxContextTokens",
+    "max_context_tokens",
+    "contextLimit",
+    "context_limit",
+    "windowSize",
+    "window_size",
+];
+
+const CONTEXT_USED_KEYS: &[&str] = &[
+    "used",
+    "usedTokens",
+    "used_tokens",
+    "contextUsed",
+    "context_used",
+    "contextTokens",
+    "context_tokens",
+];
 
 fn json_u64(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> {
     for &key in keys {
@@ -2157,58 +3974,159 @@ fn json_u64(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> 
     None
 }
 
-fn extract_context_usage_from_obj(obj: &serde_json::Map<String, Value>) -> Option<ContextUsage> {
-    let size = json_u64(
-        obj,
-        &["size", "contextWindow", "context_window", "contextSize", "context_size", "maxTokens", "max_tokens", "limit"],
-    )
-    .filter(|&s| s > 0);
-    let direct_used = json_u64(
-        obj,
-        &["used", "usedTokens", "used_tokens", "contextUsed", "context_used", "totalTokens", "total_tokens"],
-    );
-    let used = direct_used.or_else(|| {
-        let input = json_u64(obj, &["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]);
-        let output = json_u64(obj, &["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
-        let cached_read = json_u64(obj, &["cachedReadTokens", "cached_read_tokens", "cacheReadTokens", "cache_read_tokens"]);
-        let cached_write =
-            json_u64(obj, &["cachedWriteTokens", "cached_write_tokens", "cacheWriteTokens", "cache_write_tokens"]);
-        if input.is_some() || output.is_some() || cached_read.is_some() || cached_write.is_some() {
-            Some(
-                input
-                    .unwrap_or(0)
-                    .saturating_add(output.unwrap_or(0))
-                    .saturating_add(cached_read.unwrap_or(0))
-                    .saturating_add(cached_write.unwrap_or(0)),
-            )
-        } else {
-            None
-        }
-    });
-    match (used, size) {
-        (Some(u), s) => Some(ContextUsage { used: u, size: s }),
-        (None, Some(s)) => Some(ContextUsage { used: 0, size: Some(s) }),
-        (None, None) => None,
-    }
-}
-
-fn extract_nested_context_usage(value: &Value) -> Option<ContextUsage> {
-    let obj = value.as_object()?;
-    if let Some(nested) = obj.get("usage").and_then(Value::as_object) {
-        if let Some(u) = extract_context_usage_from_obj(nested) {
-            return Some(u);
-        }
-    }
-    if let Some(meta_usage) = obj.get("_meta").and_then(|m| m.get("usage")).and_then(Value::as_object) {
-        if let Some(u) = extract_context_usage_from_obj(meta_usage) {
-            return Some(u);
+fn json_f64(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    for &key in keys {
+        if let Some(f) = obj.get(key).and_then(Value::as_f64) {
+            if f.is_finite() && f >= 0.0 {
+                return Some(f);
+            }
         }
     }
     None
 }
 
+fn extract_parsed_usage_from_obj(
+    obj: &serde_json::Map<String, Value>,
+    fallback_size: Option<u64>,
+    allow_bare_size: bool,
+) -> Option<ParsedUsage> {
+    let size_keys = if allow_bare_size { CONTEXT_SIZE_KEYS } else { EXPLICIT_CONTEXT_SIZE_KEYS };
+    let size = json_u64(obj, size_keys).filter(|&s| s > 0);
+    if let Some(used) = json_u64(obj, CONTEXT_USED_KEYS) {
+        return Some(ParsedUsage { used: Some(used), size, kind: UsageKind::Context });
+    }
+    if let Some(pct) = json_f64(obj, &["contextPercent", "context_percent"]) {
+        if let Some(cap) = size.or(fallback_size) {
+            let used = ((pct / 100.0) * cap as f64).round() as u64;
+            return Some(ParsedUsage { used: Some(used), size: Some(cap), kind: UsageKind::Context });
+        }
+    }
+    let total = json_u64(obj, &["totalTokens", "total_tokens"]);
+    let fallback_used = total.or_else(|| {
+        let input = json_u64(obj, &["inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "input"]);
+        let output = json_u64(obj, &["outputTokens", "output_tokens", "completionTokens", "completion_tokens", "output"]);
+        let cached_read = json_u64(
+            obj,
+            &[
+                "cachedReadTokens",
+                "cached_read_tokens",
+                "cacheReadTokens",
+                "cache_read_tokens",
+                "cacheReadInputTokens",
+                "cache_read_input_tokens",
+                "cacheRead",
+                "cache_read",
+            ],
+        );
+        let cached_write = json_u64(
+            obj,
+            &[
+                "cachedWriteTokens",
+                "cached_write_tokens",
+                "cacheWriteTokens",
+                "cache_write_tokens",
+                "cacheCreationInputTokens",
+                "cache_creation_input_tokens",
+                "cacheWrite",
+                "cache_write",
+            ],
+        );
+        let thought = json_u64(obj, &["thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"]);
+        if input.is_some() || output.is_some() || cached_read.is_some() || cached_write.is_some() || thought.is_some() {
+            Some(
+                input
+                    .unwrap_or(0)
+                    .saturating_add(output.unwrap_or(0))
+                    .saturating_add(cached_read.unwrap_or(0))
+                    .saturating_add(cached_write.unwrap_or(0))
+                    .saturating_add(thought.unwrap_or(0)),
+            )
+        } else {
+            None
+        }
+    });
+    if let Some(used) = fallback_used {
+        return Some(ParsedUsage { used: Some(used), size, kind: UsageKind::TurnFallback });
+    }
+    size.map(|s| ParsedUsage { used: None, size: Some(s), kind: UsageKind::Context })
+}
+
+fn merge_parsed_usage(primary: Option<ParsedUsage>, secondary: Option<ParsedUsage>) -> Option<ParsedUsage> {
+    match (primary, secondary) {
+        (Some(p), Some(s)) => {
+            // Prefer authoritative context occupancy over turn-level fallback.
+            if p.kind == UsageKind::TurnFallback && s.kind == UsageKind::Context && s.used.is_some() {
+                return Some(ParsedUsage {
+                    used: s.used,
+                    size: s.size.or(p.size),
+                    kind: UsageKind::Context,
+                });
+            }
+            if p.used.is_some() {
+                Some(ParsedUsage {
+                    used: p.used,
+                    size: p.size.or(s.size),
+                    kind: p.kind,
+                })
+            } else {
+                Some(ParsedUsage {
+                    used: s.used,
+                    size: p.size.or(s.size),
+                    kind: s.kind,
+                })
+            }
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+fn extract_nested_usage(
+    value: &Value,
+    extra_meta: Option<&Value>,
+    fallback_size: Option<u64>,
+) -> Option<ParsedUsage> {
+    let mut out = None;
+    if let Some(obj) = value.as_object() {
+        if let Some(nested) = obj.get("usage").and_then(Value::as_object) {
+            out = merge_parsed_usage(out, extract_parsed_usage_from_obj(nested, fallback_size, true));
+        }
+        if let Some(meta_usage) = obj.get("_meta").and_then(|m| m.get("usage")).and_then(Value::as_object) {
+            out = merge_parsed_usage(out, extract_parsed_usage_from_obj(meta_usage, fallback_size, true));
+        }
+    }
+    if let Some(meta_usage) = extra_meta.and_then(|m| m.get("usage")).and_then(Value::as_object) {
+        out = merge_parsed_usage(out, extract_parsed_usage_from_obj(meta_usage, fallback_size, true));
+    }
+    out
+}
+
+fn extract_usage_from_value(
+    value: &Value,
+    extra_meta: Option<&Value>,
+    fallback_size: Option<u64>,
+    prefer_top_level: bool,
+    allow_bare_size_at_root: bool,
+) -> Option<ParsedUsage> {
+    let top = value
+        .as_object()
+        .and_then(|obj| extract_parsed_usage_from_obj(obj, fallback_size, allow_bare_size_at_root));
+    let nested = extract_nested_usage(value, extra_meta, fallback_size);
+    if prefer_top_level {
+        merge_parsed_usage(top, nested)
+    } else {
+        merge_parsed_usage(nested, top)
+    }
+}
+
 fn extract_context_usage(value: &Value) -> Option<ContextUsage> {
-    extract_nested_context_usage(value).or_else(|| extract_context_usage_from_obj(value.as_object()?))
+    let parsed = extract_usage_from_value(value, None, None, true, true)?;
+    match (parsed.used, parsed.size) {
+        (Some(u), s) => Some(ContextUsage { used: u, size: s }),
+        (None, Some(s)) => Some(ContextUsage { used: 0, size: Some(s) }),
+        (None, None) => None,
+    }
 }
 
 fn parse_session_update(params: Option<&Value>) -> Option<AcpEvent> {
@@ -2278,7 +4196,9 @@ fn parse_session_update(params: Option<&Value>) -> Option<AcpEvent> {
                 .unwrap_or_default();
             Some(AcpEvent::AvailableCommands(cmds))
         }
-        "usage_update" => extract_context_usage(update).map(AcpEvent::Usage),
+        "usage_update" | "context_usage_update" | "session_usage_update" => {
+            extract_context_usage(update).map(AcpEvent::Usage)
+        }
         _ => None,
     }
 }
@@ -2543,14 +4463,132 @@ fn extract_model_from_config_options(options: Option<&Value>) -> Option<String> 
     let opt = arr
         .iter()
         .find(|o| o.get("category").and_then(Value::as_str) == Some("model") || o.get("id").and_then(Value::as_str) == Some("model"))?;
-    let current = opt.get("currentValue").and_then(Value::as_str)?;
-    // Prefer the human-readable option name if present, else the raw id.
-    let name = opt
-        .get("options")
-        .and_then(Value::as_array)
-        .and_then(|opts| opts.iter().find(|o| o.get("value").and_then(Value::as_str) == Some(current)))
-        .and_then(|o| o.get("name").and_then(Value::as_str));
+    let current = opt.get("currentValue").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    // Prefer the human-readable option name if present (searching grouped options too), else the raw id.
+    fn find_name<'a>(items: &'a [Value], current: &str) -> Option<&'a str> {
+        for item in items {
+            if let Some(sub) = item.get("options").and_then(Value::as_array) {
+                for s in sub {
+                    if s.get("value").and_then(Value::as_str) == Some(current) {
+                        if let Some(n) = s.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+                            return Some(n);
+                        }
+                    }
+                }
+            } else if item.get("value").and_then(Value::as_str) == Some(current) {
+                if let Some(n) = item.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+    let name = opt.get("options").and_then(Value::as_array).and_then(|opts| find_name(opts, current));
     Some(name.unwrap_or(current).to_owned())
+}
+
+fn extract_models(result: &Value) -> Option<SessionModels> {
+    if let Some(models) = extract_models_from_config_options(result.get("configOptions")) {
+        return Some(models);
+    }
+    let models = result.get("models")?;
+    let current_id = models
+        .get("currentModelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let available: Vec<SessionModel> = models
+        .get("availableModels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let id = m
+                        .get("modelId")
+                        .or_else(|| m.get("id"))
+                        .and_then(Value::as_str)?
+                        .trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let name = m
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id)
+                        .to_owned();
+                    let description = m
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    Some(SessionModel { id: id.to_owned(), name, description })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if available.is_empty() {
+        return None;
+    }
+    Some(SessionModels { config_id: String::new(), current_id, available })
+}
+
+fn extract_models_from_config_options(options: Option<&Value>) -> Option<SessionModels> {
+    let arr = options?.as_array()?;
+    let opt = arr
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("model") || o.get("id").and_then(Value::as_str) == Some("model"))?;
+    let config_id = opt
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("model")
+        .to_owned();
+    let current_id = opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let mut available = Vec::new();
+    let mut push_item = |item: &Value| {
+        let Some(id) = item.get("value").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_owned();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        available.push(SessionModel { id: id.to_owned(), name, description });
+    };
+    if let Some(opts) = opt.get("options").and_then(Value::as_array) {
+        for item in opts {
+            if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
+                for sub in group_opts {
+                    push_item(sub);
+                }
+            } else {
+                push_item(item);
+            }
+        }
+    }
+    if available.is_empty() {
+        return None;
+    }
+    Some(SessionModels { config_id, current_id, available })
 }
 
 fn extract_modes(result: &Value) -> Option<SessionModes> {
@@ -2660,6 +4698,7 @@ fn resolve_invocation(program: &str, args: &[String]) -> ResolvedInvocation {
             let default_args = if args.first().map(String::as_str) == Some("acp")
                 && !expanded_args.iter().any(|a| a == "acp")
                 && !has_mode_flag(&expanded_args)
+                && !has_claude_format_flag(&expanded_args)
             {
                 probe_binary_default_args(&bin)
             } else {
@@ -2717,11 +4756,17 @@ fn merge_alias_args(expanded: &[String], original: &[String]) -> Vec<String> {
 }
 
 /// Like [`merge_alias_args`], but translates the synthesized `acp` arg into
-/// `default_args` (e.g. `["--mode", "rpc"]`) when the resolved binary defaults
-/// to RPC mode and the alias does not already select a mode or `acp`.
+/// `default_args` (e.g. `["--mode", "rpc"]` or Claude `stream-json` flags) when
+/// the resolved binary uses a non-ACP protocol and the alias does not already
+/// select a mode, format, or `acp`.
 fn merge_alias_args_with_default(default_args: &[String], expanded: &[String], original: &[String]) -> Vec<String> {
-    if is_rpc_mode_invocation(default_args) && original.first().map(String::as_str) == Some("acp") {
-        if expanded.iter().any(|a| a == "acp") || has_mode_flag(expanded) {
+    if (is_rpc_mode_invocation(default_args) || is_claude_stream_json_invocation(default_args))
+        && original.first().map(String::as_str) == Some("acp")
+    {
+        if expanded.iter().any(|a| a == "acp")
+            || has_mode_flag(expanded)
+            || has_claude_format_flag(expanded)
+        {
             let mut out = expanded.to_vec();
             out.extend_from_slice(&original[1..]);
             return out;
@@ -2785,6 +4830,100 @@ fn parse_shell_lookup(stdout: &str) -> ShellLookup {
     out
 }
 
+const SHELL_ENV_SENTINEL: &[u8] = b"__RIVET_ENV_BEGIN__\0";
+const SHELL_ENV_TIMEOUT: Duration = Duration::from_secs(2);
+const SHELL_ENV_IGNORED: &[&str] = &[
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "TERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "TERM_SESSION_ID",
+    "SHELL_SESSIONS_DISABLE",
+];
+
+/// Cached environment from the user's interactive login shell, so ACP agents
+/// spawned from a Finder/Dock-launched Rivet still see API keys, `RHO_MODEL`,
+/// and custom `PATH` entries exported in `~/.zshrc` / `~/.bash_profile`.
+fn login_shell_env() -> &'static HashMap<String, String> {
+    static CACHE: OnceLock<HashMap<String, String>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        if cfg!(test) {
+            HashMap::new()
+        } else {
+            probe_login_shell_env().unwrap_or_default()
+        }
+    })
+}
+
+fn probe_login_shell_env() -> Option<HashMap<String, String>> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
+    let shell_name = Path::new(&shell).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let (flag, script) = match shell_name {
+        "zsh" | "bash" => ("-ilc", "printf '__RIVET_ENV_BEGIN__\\0'; env -0"),
+        "fish" => ("-lc", "printf '__RIVET_ENV_BEGIN__\\0'; env -0"),
+        _ => return None,
+    };
+    let mut child = Command::new(&shell)
+        .args([flag, script])
+        .env("SHELL_SESSIONS_DISABLE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take();
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + SHELL_ENV_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let bytes = out_thread.join().ok()?;
+    Some(parse_shell_env_output(&bytes))
+}
+
+fn parse_shell_env_output(bytes: &[u8]) -> HashMap<String, String> {
+    let Some(pos) = bytes.windows(SHELL_ENV_SENTINEL.len()).position(|w| w == SHELL_ENV_SENTINEL) else {
+        return HashMap::new();
+    };
+    let payload = &bytes[pos + SHELL_ENV_SENTINEL.len()..];
+    let mut out = HashMap::new();
+    for entry in payload.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((k, v)) = text.split_once('=') else {
+            continue;
+        };
+        if k.is_empty() || SHELL_ENV_IGNORED.contains(&k) {
+            continue;
+        }
+        out.insert(k.to_owned(), v.to_owned());
+    }
+    out
+}
+
 /// Resolves a binary name against `PATH`, optional interactive-shell `PATH`,
 /// and common user install prefixes when launched from Finder with launchd's
 /// minimal `PATH`. Returns `None` if a bare name was not found on disk.
@@ -2801,7 +4940,8 @@ fn find_binary(program: &str, extra_path: Option<&str>) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(path) = extra_path {
+    let fallback_path = extra_path.or_else(|| login_shell_env().get("PATH").map(String::as_str));
+    if let Some(path) = fallback_path {
         for dir in std::env::split_paths(path) {
             let candidate = dir.join(program);
             if candidate.is_file() {
@@ -2828,20 +4968,35 @@ fn find_binary(program: &str, extra_path: Option<&str>) -> Option<PathBuf> {
 
 fn path_for(bin: &Path, extra_path: Option<&str>) -> OsString {
     let home = dirs::home_dir().unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = bin.parent().filter(|d| !d.as_os_str().is_empty()).map(PathBuf::from).into_iter().collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(parent) = bin.parent() {
+        push(parent.to_path_buf());
+    }
     if let Some(path) = extra_path {
-        dirs.extend(std::env::split_paths(path));
+        for dir in std::env::split_paths(path) {
+            push(dir);
+        }
     }
     if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path));
+        for dir in std::env::split_paths(&path) {
+            push(dir);
+        }
     }
-    dirs.extend([
+    for dir in [
         home.join(".bun/bin"),
         home.join(".cargo/bin"),
         home.join(".local/bin"),
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
-    ]);
+    ] {
+        push(dir);
+    }
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
@@ -3272,7 +5427,7 @@ mod tests {
 
     #[test]
     fn parses_rivet_command_variants() {
-        let acp_only = |_: &str| vec!["acp".to_owned()];
+        let acp_only = |_: &str| Some(vec!["acp".to_owned()]);
         let def = parse_command_inner(&[], None, &BTreeMap::new(), acp_only);
         assert_eq!(def.program, "omp");
         assert_eq!(def.args, vec!["acp"]);
@@ -3291,12 +5446,10 @@ mod tests {
         assert_eq!(goose.label, "goose");
         assert_eq!(goose.display, "goose acp");
 
-        let rpc_probe = |bin: &str| {
-            if harness_key(bin) == "custom-rpc" {
-                vec!["--mode".to_owned(), "rpc".to_owned()]
-            } else {
-                vec!["acp".to_owned()]
-            }
+        let rpc_probe = |bin: &str| match harness_key(bin).as_str() {
+            "custom-rpc" => Some(vec!["--mode".to_owned(), "rpc".to_owned()]),
+            "rho" | "agy" => Some(vec!["acp".to_owned()]),
+            _ => None,
         };
         let single = parse_command_inner(&["custom-rpc".into()], None, &BTreeMap::new(), rpc_probe);
         assert_eq!(single.program, "custom-rpc");
@@ -3308,6 +5461,18 @@ mod tests {
         assert_eq!(rpc_flags.program, "custom-rpc");
         assert_eq!(rpc_flags.args, vec!["--mode", "rpc", "--no-permission"]);
         assert_eq!(rpc_flags.display, "custom-rpc --mode rpc --no-permission");
+
+        // Known ACP harness with flags prepends `acp` automatically.
+        let acp_flags = parse_command_inner(&["rho".into(), "--model".into(), "gemini/pro".into()], None, &BTreeMap::new(), rpc_probe);
+        assert_eq!(acp_flags.program, "rho");
+        assert_eq!(acp_flags.args, vec!["acp", "--model", "gemini/pro"]);
+        assert_eq!(acp_flags.display, "rho acp --model gemini/pro");
+
+        // Unknown / stdio-only binary with flags passes flags verbatim without injecting `acp`.
+        let stdio_flags = parse_command_inner(&["claude-code-acp".into(), "--stdio".into()], None, &BTreeMap::new(), rpc_probe);
+        assert_eq!(stdio_flags.program, "claude-code-acp");
+        assert_eq!(stdio_flags.args, vec!["--stdio"]);
+        assert_eq!(stdio_flags.display, "claude-code-acp --stdio");
 
         let explicit = parse_command_inner(&["/usr/local/bin/rho".into(), "acp".into(), "--t3code".into()], None, &BTreeMap::new(), rpc_probe);
         assert_eq!(explicit.program, "/usr/local/bin/rho");
@@ -3532,6 +5697,15 @@ done
                 session_id: "sess_1".into(),
                 agent_name: Some("Mock ACP".into()),
                 model: Some("Mock Model".into()),
+                models: Some(SessionModels {
+                    config_id: "model".into(),
+                    current_id: "m1".into(),
+                    available: vec![SessionModel {
+                        id: "m1".into(),
+                        name: "Mock Model".into(),
+                        description: None,
+                    }],
+                }),
                 modes: None,
             }
         );
@@ -3607,6 +5781,15 @@ done
                 session_id: "sess_saved".into(),
                 agent_name: Some("Mock".into()),
                 model: Some("Restored Model".into()),
+                models: Some(SessionModels {
+                    config_id: "model".into(),
+                    current_id: "m2".into(),
+                    available: vec![SessionModel {
+                        id: "m2".into(),
+                        name: "Restored Model".into(),
+                        description: None,
+                    }],
+                }),
                 modes: None,
             }
         );
@@ -3642,6 +5825,7 @@ done
                 session_id: "sess_fresh".into(),
                 agent_name: Some("mock".into()),
                 model: None,
+                models: None,
                 modes: None,
             }
         );
@@ -3719,9 +5903,10 @@ done
                 ]
             }
         })));
-        assert_eq!(updates.len(), 2);
+        assert_eq!(updates.len(), 3);
         assert_eq!(updates[0], AcpEvent::Model("Model 1".into()));
-        assert!(matches!(&updates[1], AcpEvent::Modes(m) if m.current_id == "auto" && m.available.len() == 2));
+        assert!(matches!(&updates[1], AcpEvent::Models(m) if m.current_id == "m1" && m.available.len() == 1));
+        assert!(matches!(&updates[2], AcpEvent::Modes(m) if m.current_id == "auto" && m.available.len() == 2));
     }
 
     #[test]
@@ -3903,6 +6088,171 @@ done
             }
         })));
         assert_eq!(unrelated, vec![AcpEvent::Title("Fix layout".into())]);
+
+        // Top-level `used` & `size` on `usage_update` take precedence over auxiliary `_meta.usage`.
+        let top_wins = parse_session_updates(Some(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 53000,
+                "size": 200000,
+                "_meta": {
+                    "usage": {
+                        "inputTokens": 1200,
+                        "outputTokens": 300
+                    }
+                }
+            }
+        })));
+        assert_eq!(top_wins, vec![AcpEvent::Usage(ContextUsage { used: 53_000, size: Some(200_000) })]);
+
+        // `maxTokens` / `max_tokens` / `limit` (max output tokens / rate limits) must never be read as context window size.
+        let max_output = extract_context_usage(&json!({
+            "usage": {
+                "inputTokens": 4000,
+                "outputTokens": 1000,
+                "maxTokens": 8192,
+                "limit": 16384
+            }
+        }));
+        assert_eq!(max_output, Some(ContextUsage { used: 5_000, size: None }));
+
+        // Anthropic / Pi / OMP cache token aliases and thoughtTokens are counted in fallback mode.
+        let anthropic_raw = extract_context_usage(&json!({
+            "usage": {
+                "input_tokens": 120,
+                "cache_read_input_tokens": 85000,
+                "cache_creation_input_tokens": 5000,
+                "output_tokens": 600,
+                "thought_tokens": 280
+            }
+        }));
+        assert_eq!(anthropic_raw, Some(ContextUsage { used: 91_000, size: None }));
+
+        // Tool call updates carrying subagent/tool usage must never overwrite parent session context usage.
+        let tool_update = parse_session_updates(Some(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_subagent",
+                "status": "completed",
+                "_meta": {
+                    "usage": {
+                        "totalTokens": 3200
+                    }
+                }
+            }
+        })));
+        assert_eq!(tool_update.len(), 1);
+        assert!(matches!(tool_update[0], AcpEvent::ToolCallUpdate(_)));
+    }
+
+    #[test]
+    fn prompt_response_turn_usage_does_not_clobber_authoritative_usage_update() {
+        let dir = std::env::temp_dir().join(format!("rivet-acp-usage-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("mock-usage-acp.sh");
+        let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-usage"}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_u1"}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"multi-tool"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_u1","update":{"sessionUpdate":"usage_update","used":48000,"size":200000}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_u1","update":{"sessionUpdate":"tool_call","toolCallId":"tc_1","title":"Subagent","status":"completed","_meta":{"usage":{"totalTokens":3000}}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_u1","update":{"sessionUpdate":"usage_update","used":62000,"size":200000}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_u1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."},"_meta":{"usage":{"outputTokens":15}}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"totalTokens":380000,"inputTokens":360000,"outputTokens":20000,"cachedReadTokens":320000}}}'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let (client, mut rx) = AcpClient::spawn(
+            dir.to_str().unwrap(),
+            script.to_str().unwrap(),
+            &[],
+            Vec::new(),
+            None,
+        )
+        .expect("spawn mock usage ACP");
+
+        let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+            let start = std::time::Instant::now();
+            loop {
+                if let Ok(ev) = rx.try_recv() {
+                    return ev;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(3), "timed out waiting for ACP event");
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        assert!(matches!(next(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_u1"));
+        client.send_prompt_blocks(&[PromptBlock::Text("multi-tool".into())]).unwrap();
+
+        assert_eq!(next(&mut rx), AcpEvent::Usage(ContextUsage { used: 48_000, size: Some(200_000) }));
+        assert!(matches!(next(&mut rx), AcpEvent::ToolCall(tc) if tc.id == "tc_1"));
+        assert_eq!(next(&mut rx), AcpEvent::Usage(ContextUsage { used: 62_000, size: Some(200_000) }));
+        assert_eq!(next(&mut rx), AcpEvent::TextChunk("Done.".into()));
+        // PromptResponse's 380k cumulative turn total MUST NOT emit a bogus AcpEvent::Usage before TurnDone.
+        assert_eq!(next(&mut rx), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
+
+        client.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_only_and_zero_fallback_updates_do_not_wipe_used_and_rho_uses_cached_window() {
+        let mut acp_state = ReadState::new();
+        // Initial fallback turn usage (agent without usage_update).
+        let u1 = acp_state.apply_parsed_usage(
+            ParsedUsage { used: Some(24_000), size: Some(200_000), kind: UsageKind::TurnFallback },
+            false,
+            false,
+        );
+        assert_eq!(u1, Some(ContextUsage { used: 24_000, size: Some(200_000) }));
+        // A cancelled/empty turn reporting 0 fallback tokens must not wipe the 24k reading.
+        let u2 = acp_state.apply_parsed_usage(
+            ParsedUsage { used: Some(0), size: None, kind: UsageKind::TurnFallback },
+            false,
+            false,
+        );
+        assert_eq!(u2, None);
+        // A size-only update must preserve `used` instead of resetting it to 0.
+        let u3 = acp_state.apply_parsed_usage(
+            ParsedUsage { used: None, size: Some(1_000_000), kind: UsageKind::Context },
+            false,
+            false,
+        );
+        assert_eq!(u3, Some(ContextUsage { used: 24_000, size: Some(1_000_000) }));
+
+        // Rho RPC: caches context_window from session_start, uses it for percent-only usage_update,
+        // and prefers exact token counts over rounded context_percent when both are present.
+        let mut rho_state = RhoReadState::default();
+        let start_usage = extract_rho_usage(&json!({"type": "session_start", "context_window": 200000}), &mut rho_state, true);
+        assert_eq!(start_usage, Some(ContextUsage { used: 0, size: Some(200_000) }));
+        let pct_only = extract_rho_usage(&json!({"type": "usage_update", "context_percent": 31.5}), &mut rho_state, false);
+        assert_eq!(pct_only, Some(ContextUsage { used: 63_000, size: Some(200_000) }));
+        let exact_beats_pct = extract_rho_usage(
+            &json!({"type": "usage_update", "used": 64_123, "context_percent": 32.0}),
+            &mut rho_state,
+            false,
+        );
+        assert_eq!(exact_beats_pct, Some(ContextUsage { used: 64_123, size: Some(200_000) }));
     }
 
     #[test]
@@ -4150,6 +6500,7 @@ done
                 session_id: "rho_s1".into(),
                 agent_name: None,
                 model: Some("claude-sonnet-4".into()),
+                models: None,
                 modes: None,
             }
         );
@@ -4224,6 +6575,7 @@ done
                 session_id: "rho_saved".into(),
                 agent_name: None,
                 model: Some("claude-opus-4".into()),
+                models: None,
                 modes: None,
             }
         );
@@ -4608,5 +6960,350 @@ done
             AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], servers, None).unwrap();
         assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_mcp_ok"));
         client.close();
+    }
+
+    #[test]
+    fn parses_login_shell_env_output_and_filters_transient_vars() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"Last login: noisy zsh startup banner\n");
+        raw.extend_from_slice(SHELL_ENV_SENTINEL);
+        raw.extend_from_slice(b"GEMINI_API_KEY=gk_123\0");
+        raw.extend_from_slice(b"RHO_MODEL=gemini/gemini-2.5-pro\0");
+        raw.extend_from_slice(b"MULTILINE=line1\nline2=val\0");
+        raw.extend_from_slice(b"PATH=/opt/homebrew/bin:/usr/bin\0");
+        raw.extend_from_slice(b"PWD=/tmp\0");
+        raw.extend_from_slice(b"SHLVL=2\0");
+        raw.extend_from_slice(b"TERM_SESSION_ID=abc\0");
+        raw.extend_from_slice(b"NO_EQUALS\0");
+        raw.extend_from_slice(b"=EMPTY_KEY\0");
+
+        let parsed = parse_shell_env_output(&raw);
+        assert_eq!(parsed.get("GEMINI_API_KEY").map(String::as_str), Some("gk_123"));
+        assert_eq!(parsed.get("RHO_MODEL").map(String::as_str), Some("gemini/gemini-2.5-pro"));
+        assert_eq!(parsed.get("MULTILINE").map(String::as_str), Some("line1\nline2=val"));
+        assert_eq!(parsed.get("PATH").map(String::as_str), Some("/opt/homebrew/bin:/usr/bin"));
+        assert!(!parsed.contains_key("PWD"));
+        assert!(!parsed.contains_key("SHLVL"));
+        assert!(!parsed.contains_key("TERM_SESSION_ID"));
+
+        assert!(parse_shell_env_output(b"no sentinel here").is_empty());
+    }
+
+    #[test]
+    fn extracts_models_and_switches_via_config_option_and_set_model_fallback() {
+        // Grouped configOptions with empty currentValue (e.g. unconfigured rho acp).
+        let grouped = json!({
+            "configOptions": [{
+                "id": "default_model",
+                "category": "model",
+                "currentValue": "",
+                "options": [
+                    {
+                        "group": "Gemini",
+                        "options": [
+                            { "value": "gemini/pro", "name": "Gemini Pro", "description": "Reasoning" },
+                            { "value": "gemini/flash", "name": "Gemini Flash" }
+                        ]
+                    }
+                ]
+            }]
+        });
+        let extracted = extract_models(&grouped).expect("extract grouped models");
+        assert_eq!(extracted.config_id, "default_model");
+        assert_eq!(extracted.current_id, "");
+        assert_eq!(extracted.current_name(), None);
+        assert_eq!(extracted.available.len(), 2);
+        assert_eq!(extracted.available[0].description.as_deref(), Some("Reasoning"));
+
+        // models.availableModels shape (non-configOptions ACP extension).
+        let models_block = json!({
+            "models": {
+                "currentModelId": "claude-sonnet-4",
+                "availableModels": [
+                    { "modelId": "claude-sonnet-4", "name": "Claude Sonnet 4" },
+                    { "modelId": "claude-opus-4", "name": "Claude Opus 4" }
+                ]
+            }
+        });
+        let extracted_legacy = extract_models(&models_block).expect("extract models block");
+        assert_eq!(extracted_legacy.config_id, "");
+        assert_eq!(extracted_legacy.current_name(), Some("Claude Sonnet 4"));
+        assert_eq!(extracted_legacy.available.len(), 2);
+
+        // End-to-end stdio switching: session/set_config_option updates Models + Model,
+        // and -32601 on session/set_config_option falls back to session/set_model.
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"rho"}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_m","configOptions":[{"id":"model","category":"model","currentValue":"m1","options":[{"value":"m1","name":"Model One"},{"value":"m2","name":"Model Two"}]}]}}'
+      ;;
+    *'"method":"session/set_config_option"'*'"configId":"model"'*'"value":"m2"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"m2","options":[{"value":"m1","name":"Model One"},{"value":"m2","name":"Model Two"}]}]}}'
+      ;;
+    *'"method":"session/set_config_option"'*'"configId":"model"'*'"value":"m1"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"not supported"}}'
+      ;;
+    *'"method":"session/set_model"'*'"modelId":"m1"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{}}'
+      ;;
+  esac
+done
+"#;
+        let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], Vec::new(), None).unwrap();
+        let AcpEvent::Ready { models: Some(models), model: Some(model), .. } = next_steer_event(&mut rx) else {
+            panic!("expected Ready with models");
+        };
+        assert_eq!(model, "Model One");
+        assert_eq!(models.config_id, "model");
+        assert_eq!(models.available.len(), 2);
+
+        client.set_model(Some("model"), "m2").unwrap();
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::Model("Model Two".into()));
+        let AcpEvent::Models(updated) = next_steer_event(&mut rx) else {
+            panic!("expected Models update");
+        };
+        assert_eq!(updated.current_id, "m2");
+
+        // Fallback when set_config_option returns -32601 -> session/set_model.
+        client.set_model(Some("model"), "m1").unwrap();
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::CurrentModel("m1".into()));
+
+        client.close();
+    }
+
+    #[test]
+    fn detects_claude_stream_json_command_flags_help_and_aliases() {
+        let claude_help = "Options:\n  --input-format <format>  \"text\" or \"stream-json\"\n  --output-format <format> \"text\", \"json\", or \"stream-json\"\n";
+        assert_eq!(detect_default_args_from_help(claude_help), claude_stream_json_default_args());
+        assert!(is_claude_stream_json_invocation(&claude_stream_json_default_args()));
+
+        let claude_probe = |bin: &str| match harness_key(bin).as_str() {
+            "claude" => Some(claude_stream_json_default_args()),
+            _ => None,
+        };
+        let bare = parse_command_inner(&["claude".into()], None, &BTreeMap::new(), claude_probe);
+        assert_eq!(bare.program, "claude");
+        assert_eq!(bare.args, claude_stream_json_default_args());
+        assert_eq!(bare.label, "claude");
+        assert_eq!(bare.display, "claude stream-json");
+
+        let with_flags = parse_command_inner(
+            &["claude".into(), "--model".into(), "opus".into()],
+            None,
+            &BTreeMap::new(),
+            claude_probe,
+        );
+        let mut expected_args = claude_stream_json_default_args();
+        expected_args.extend(["--model".into(), "opus".into()]);
+        assert_eq!(with_flags.args, expected_args);
+        assert_eq!(with_flags.display, "claude stream-json --model opus");
+
+        // Explicit --input-format/--output-format flags are preserved verbatim.
+        let explicit = parse_command_inner(
+            &[
+                "claude".into(),
+                "--print".into(),
+                "--input-format=stream-json".into(),
+                "--output-format=stream-json".into(),
+            ],
+            None,
+            &BTreeMap::new(),
+            claude_probe,
+        );
+        assert!(is_claude_stream_json_invocation(&explicit.args));
+        assert_eq!(explicit.args.len(), 3);
+
+        // Shell alias like `alias c="claude --dangerously-skip-permissions"` merges cleanly.
+        let merged = merge_alias_args_with_default(
+            &claude_stream_json_default_args(),
+            &["--dangerously-skip-permissions".into()],
+            &["acp".into()],
+        );
+        let mut expected_alias = claude_stream_json_default_args();
+        expected_alias.push("--dangerously-skip-permissions".into());
+        assert_eq!(merged, expected_alias);
+
+        // ACP wrappers named claude-code-acp are NOT treated as Claude CLI stream-json.
+        let wrapper = parse_command_inner(
+            &["claude-code-acp".into(), "--stdio".into()],
+            None,
+            &BTreeMap::new(),
+            claude_probe,
+        );
+        assert!(!is_claude_stream_json_invocation(&wrapper.args));
+        assert_eq!(wrapper.args, vec!["--stdio"]);
+    }
+
+    #[test]
+    fn roundtrips_claude_stream_json_init_tools_permissions_elicitation_and_resume() {
+        let dir = std::env::temp_dir().join(format!("rivet-claude-stream-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-claude");
+        let body = r#"#!/bin/sh
+args_joined="$*"
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[{"name":"compact","description":"Compact history","argumentHint":"[instructions]"}],"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Opus 5.5"},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet 5.5"}],"current_permission_mode":"plan"}}}\n' "$req_id"
+      ;;
+    *'"subtype":"set_permission_mode"'*'"mode":"auto"'*)
+      req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mode":"auto"}}}\n' "$req_id"
+      ;;
+    *'"subtype":"set_model"'*'"model":"sonnet"'*)
+      req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"model":"claude-sonnet-5-5"}}}\n' "$req_id"
+      ;;
+    *'"type":"user"'*'"text":"edit and ask"'*)
+      printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-claude-1","model":"claude-sonnet-5-5","permissionMode":"auto"}'
+      printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":400}}}}'
+      printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"plan..."}}}'
+      printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_edit1","name":"Edit","input":{}}}}'
+      printf '%s\n' '{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-sonnet-5-5","content":[{"type":"thinking","thinking":"plan..."},{"type":"tool_use","id":"toolu_edit1","name":"Edit","input":{"file_path":"src/main.rs","old_string":"a","new_string":"b"}}]}}'
+      printf '%s\n' '{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Edit","display_name":"Edit","tool_use_id":"toolu_edit1","input":{"file_path":"src/main.rs","old_string":"a","new_string":"b"},"description":"Update main.rs","permission_suggestions":[{"type":"addRules","behavior":"allow"}]}}'
+      ;;
+    *'"request_id":"perm-1"'*'"behavior":"allow"'*'"updatedPermissions"'*)
+      printf '%s\n' '{"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_edit1","content":"Edited src/main.rs","is_error":false}]}}'
+      printf '%s\n' '{"type":"control_request","request_id":"ask-1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which target?","header":"Target","multiSelect":false,"options":[{"label":"Debug","description":"Fast"},{"label":"Release","description":"Optimized"}]}]}}}'
+      ;;
+    *'"request_id":"ask-1"'*'"behavior":"allow"'*'"Which target?":"Release"'*)
+      printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"All "}}}'
+      printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"done"}}}'
+      printf '%s\n' '{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-sonnet-5-5","content":[{"type":"text","text":"All done"}]}}'
+      printf '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"sess-claude-1","usage":{"iterations":[{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":600}]},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":200000}}}\n'
+      ;;
+    *'"type":"user"'*'"text":"cancel me"'*)
+      printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"working..."}}}'
+      ;;
+    *'"subtype":"interrupt"'*)
+      req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$req_id"
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"sess-claude-1"}'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let servers = vec![McpServerConfig::Stdio {
+            name: "rivet".into(),
+            command: "rivet-mcp".into(),
+            args: vec!["--stdio".into()],
+            env: Vec::new(),
+        }];
+        let (client, mut rx) = AcpClient::spawn(
+            dir.to_str().unwrap(),
+            script.to_str().unwrap(),
+            &claude_stream_json_default_args(),
+            servers,
+            Some("sess-claude-1".into()),
+        )
+        .expect("spawn mock claude");
+
+        let AcpEvent::AvailableCommands(cmds) = next_steer_event(&mut rx) else {
+            panic!("expected AvailableCommands before Ready");
+        };
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].name, "compact");
+
+        let AcpEvent::Ready { session_id, agent_name, model, models, modes } = next_steer_event(&mut rx) else {
+            panic!("expected Ready");
+        };
+        assert_eq!(session_id, "sess-claude-1");
+        assert_eq!(agent_name.as_deref(), Some("Claude Code"));
+        assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
+        let models = models.expect("models");
+        assert_eq!(models.current_id, "default");
+        assert_eq!(models.available.len(), 2);
+        let modes = modes.expect("modes");
+        assert_eq!(modes.current_id, "plan");
+        assert!(modes.available.iter().any(|m| m.id == "auto"));
+
+        client.set_mode("auto").expect("set_mode");
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::CurrentMode("auto".into()));
+
+        client.set_model(None, "sonnet").expect("set_model");
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::CurrentModel("sonnet".into()));
+
+        client
+            .send_prompt_blocks(&[
+                PromptBlock::Text("edit and ask".into()),
+                PromptBlock::Image { mime_type: "image/png".into(), data: "AAAA".into() },
+            ])
+            .expect("send prompt");
+
+        let mut text = String::new();
+        let mut thoughts = String::new();
+        let mut saw_perm = false;
+        let mut saw_elic = false;
+        let mut saw_tool_done = false;
+        let mut final_usage = None;
+        loop {
+            match next_steer_event(&mut rx) {
+                AcpEvent::TextChunk(c) => text.push_str(&c),
+                AcpEvent::ThoughtChunk(c) => thoughts.push_str(&c),
+                AcpEvent::PermissionRequest(req) => {
+                    assert_eq!(req.name.as_deref(), Some("Edit"));
+                    assert_eq!(req.locations, vec!["src/main.rs"]);
+                    assert_eq!(req.diffs.len(), 1);
+                    assert_eq!(req.diffs[0].old_text.as_deref(), Some("a"));
+                    assert_eq!(req.diffs[0].new_text, "b");
+                    assert!(req.options.iter().any(|o| o.option_id == "always"));
+                    saw_perm = true;
+                    client.respond_permission(req.request_id, Some("always"));
+                }
+                AcpEvent::ElicitationRequest(req) => {
+                    assert_eq!(req.fields.len(), 1);
+                    assert_eq!(req.fields[0].label, "Which target?");
+                    saw_elic = true;
+                    client.respond_elicitation(
+                        req.request_id,
+                        "accept",
+                        Some(json!({ req.fields[0].key.clone(): "Release" })),
+                    );
+                }
+                AcpEvent::ToolCallUpdate(patch) if patch.status == Some(ToolStatus::Completed) => {
+                    assert_eq!(patch.id, "toolu_edit1");
+                    assert_eq!(patch.output.as_deref(), Some("Edited src/main.rs"));
+                    saw_tool_done = true;
+                }
+                AcpEvent::Usage(u) => final_usage = Some(u),
+                AcpEvent::TurnDone { stop_reason, error } => {
+                    assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+                    assert_eq!(error, None);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_perm);
+        assert!(saw_elic);
+        assert!(saw_tool_done);
+        assert_eq!(thoughts, "plan...");
+        assert_eq!(text, "All done");
+        assert_eq!(final_usage, Some(ContextUsage { used: 620, size: Some(200_000) }));
+
+        // Cancel interrupts active turn and marks stop_reason as cancelled.
+        client.send_prompt_blocks(&[PromptBlock::Text("cancel me".into())]).unwrap();
+        assert_eq!(next_steer_event(&mut rx), AcpEvent::TextChunk("working...".into()));
+        client.cancel();
+        assert_eq!(
+            next_steer_event(&mut rx),
+            AcpEvent::TurnDone { stop_reason: Some("cancelled".into()), error: None }
+        );
+
+        client.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

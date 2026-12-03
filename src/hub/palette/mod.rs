@@ -347,8 +347,7 @@ impl Env {
             }
             if commands::canonical(word) == "rivet" {
                 let parsed = commands::parse(rest);
-                let default_cmd = crate::acp::default_command_setting(self.shell);
-                let spec = crate::acp::parse_command_with_default(&parsed.args, default_cmd.as_deref());
+                let spec = self.shell.settings.with_untracked(|s| crate::acp::parse_command_with_settings(&parsed.args, s));
                 let rest = rest.to_owned();
                 return Plan::sends(format!("opens {}", spec.display), move || env.run_or_close(rest.clone())).echoed();
             }
