@@ -2138,19 +2138,85 @@ pub(super) fn composer(
     let any_focused = computed(move || focused_seg.get().is_some());
     let has_blocks = computed(move || segments.with(|segs| segs.len() > 1));
 
-    let menu = computed(move || {
-        let v = segments.with(|segs| {
-            if segs.len() != 1 {
-                return None;
+    // Lazily populated workspace file list for rich `@` file mentions (#10).
+    let mention_files: Signal<Vec<String>> = signal(Vec::new());
+    let mention_files_loaded = Rc::new(Cell::new(false));
+    {
+        let mention_cwd = live.cwd.clone();
+        let loaded = mention_files_loaded.clone();
+        effect(move || {
+            if loaded.get() {
+                return;
             }
-            match &segs[0].kind {
-                ComposerSegmentKind::Text { text } => Some(text.get()),
-                ComposerSegmentKind::Block { .. } => None,
+            let cid = focused_seg.get();
+            let wants_mention = cid.is_some_and(|id_seg| {
+                segments.with(|segs| {
+                    segs.iter()
+                        .find(|s| s.id == id_seg)
+                        .and_then(|s| match &s.kind {
+                            ComposerSegmentKind::Text { text } => Some(text.with(|t| t.contains('@'))),
+                            ComposerSegmentKind::Block { .. } => None,
+                        })
+                        .unwrap_or(false)
+                })
+            });
+            if wants_mention {
+                loaded.set(true);
+                let dir = mention_cwd.clone();
+                spawn(async move {
+                    let files = git::off_thread(move || crate::files::list(&dir)).await;
+                    mention_files.set(files);
+                });
+            }
+        });
+    }
+
+    let mention_cwd_for_menu = live.cwd.clone();
+    let menu = computed(move || {
+        let active_text = segments.with(|segs| {
+            if let Some(cid) = focused_seg.get() {
+                segs.iter().find(|s| s.id == cid).and_then(|s| match &s.kind {
+                    ComposerSegmentKind::Text { text } => Some((segs.len() == 1, text.get())),
+                    ComposerSegmentKind::Block { .. } => None,
+                })
+            } else if segs.len() == 1 {
+                match &segs[0].kind {
+                    ComposerSegmentKind::Text { text } => Some((true, text.get())),
+                    ComposerSegmentKind::Block { .. } => None,
+                }
+            } else {
+                None
             }
         })?;
+        let (is_single_seg, v) = active_text;
         let at = byte_of(&v, focused_selection.get().0).min(v.len());
         let in_walk = parked_walk.with(Option::is_some);
-        commands.with(|cmds| slash_suggestions(&v, at, cmds, in_walk))
+        let slash = if is_single_seg {
+            commands.with(|cmds| slash_suggestions(&v, at, cmds, in_walk))
+        } else {
+            None
+        };
+        let terms: Vec<(u64, String)> = shell
+            .terms_of(&mention_cwd_for_menu)
+            .into_iter()
+            .map(|t| (t.id, t.title))
+            .collect();
+        let mentions = mention_files.with(|files| mention_suggestions(&v, at, files, &terms));
+        match (slash, mentions) {
+            (Some(mut s), Some(m)) if s.from == m.from => {
+                // Merge leading `@rivet/...` commands with `@changes`/`@terminal`/files.
+                for it in m.items {
+                    if !s.items.iter().any(|x| x.insert == it.insert) {
+                        s.items.push(it);
+                    }
+                }
+                s.items.truncate(12);
+                Some(s)
+            }
+            (Some(s), _) => Some(s),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
+        }
     });
     let open = computed(move || {
         let m = menu.get()?;
@@ -2305,12 +2371,19 @@ pub(super) fn composer(
                 return;
             };
             let seg = segments.with_untracked(|segs| {
-                if segs.len() != 1 {
-                    return None;
-                }
-                match &segs[0].kind {
-                    ComposerSegmentKind::Text { text } => Some((segs[0].id, *text)),
-                    ComposerSegmentKind::Block { .. } => None,
+                let target_id = focused_seg.get_untracked();
+                if let Some(cid) = target_id {
+                    segs.iter().find(|s| s.id == cid).and_then(|s| match &s.kind {
+                        ComposerSegmentKind::Text { text } => Some((s.id, *text)),
+                        ComposerSegmentKind::Block { .. } => None,
+                    })
+                } else if segs.len() == 1 {
+                    match &segs[0].kind {
+                        ComposerSegmentKind::Text { text } => Some((segs[0].id, *text)),
+                        ComposerSegmentKind::Block { .. } => None,
+                    }
+                } else {
+                    None
                 }
             });
             let Some((seg_id, text_sig)) = seg else {
@@ -2318,8 +2391,51 @@ pub(super) fn composer(
             };
             let v = text_sig.get_untracked();
             let at = byte_of(&v, focused_selection.get_untracked().0).min(v.len());
-            let next = format!("{}{}{}", &v[..m.from], item.insert, &v[at..]);
-            let to = m.from + item.insert.len();
+            let replacement = match &item.action {
+                SuggestionAction::InsertText => item.insert.clone(),
+                SuggestionAction::AttachFile(rel) => {
+                    let tag = attach_workspace_file(&live, Path::new(rel));
+                    format!("{tag} ")
+                }
+                SuggestionAction::AttachChanges => {
+                    let cwd = live.cwd.clone();
+                    let diff_text = git::git(&["diff", "HEAD"], &cwd)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| git::git(&["diff"], &cwd).ok().filter(|s| !s.trim().is_empty()))
+                        .or_else(|| git::git(&["status", "--short"], &cwd).ok())
+                        .unwrap_or_else(|| "(no uncommitted changes)".to_owned());
+                    let capped = crate::acp::cap_tool_output(diff_text, 64 * 1024);
+                    let tag = attach_context_block(
+                        &live,
+                        "changes".into(),
+                        "rivet://changes".into(),
+                        Some("text/x-diff".into()),
+                        capped,
+                    );
+                    format!("{tag} ")
+                }
+                SuggestionAction::AttachTerminal { term_id, title } => {
+                    let raw = crate::state::terminal_text(*term_id).unwrap_or_default();
+                    let lines: Vec<&str> = raw.lines().collect();
+                    let tail = if lines.len() > 200 {
+                        lines[lines.len() - 200..].join("\n")
+                    } else {
+                        raw
+                    };
+                    let capped = crate::acp::cap_tool_output(tail, 64 * 1024);
+                    let tag = attach_context_block(
+                        &live,
+                        title.clone(),
+                        format!("rivet://terminal/{term_id}"),
+                        Some("text/plain".into()),
+                        capped,
+                    );
+                    format!("{tag} ")
+                }
+            };
+            let next = format!("{}{}{}", &v[..m.from], replacement, &v[at..]);
+            let to = m.from + replacement.len();
             let units = utf16_of(&next, to);
             text_sig.set(next);
             dismissed.set(Some(m.from));

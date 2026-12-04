@@ -21,6 +21,20 @@ pub(super) enum AttachmentKind {
     Link {
         url: String,
     },
+    File {
+        path: String,
+        display: String,
+        is_dir: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+    Context {
+        label: String,
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        text: String,
+    },
 }
 
 impl Attachment {
@@ -71,20 +85,25 @@ pub(super) fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: 
                 let att = item.get_untracked();
                 let att_id = att.id;
                 let remove_cb = on_remove.clone();
-                let mut tile = view()
-                    .relative()
-                    .w(px(40.0))
-                    .h(px(40.0))
-                    .rounded(px(8.0))
-                    .overflow_hidden();
-                tile = match att.kind {
-                    AttachmentKind::Image { preview_url, .. } => tile.child(
-                        image(preview_url)
-                            .w(px(40.0))
-                            .h(px(40.0))
-                            .object_fit(ResizeMode::Cover),
-                    ),
-                    AttachmentKind::Note { .. } => tile
+                let mut tile = match att.kind {
+                    AttachmentKind::Image { preview_url, .. } => view()
+                        .relative()
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .child(
+                            image(preview_url)
+                                .w(px(40.0))
+                                .h(px(40.0))
+                                .object_fit(ResizeMode::Cover),
+                        ),
+                    AttachmentKind::Note { .. } => view()
+                        .relative()
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
                         .bg(move || panel())
                         .items_center()
                         .justify_center()
@@ -94,7 +113,66 @@ pub(super) fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: 
                                 .h(px(20.0))
                                 .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
                         ),
-                    AttachmentKind::Link { .. } => tile,
+                    AttachmentKind::File { display, is_dir, .. } => {
+                        let pad_r = if remove_cb.is_some() { 22.0 } else { 10.0 };
+                        view()
+                            .relative()
+                            .h(px(32.0))
+                            .max_w(px(220.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .pl(px(9.0))
+                            .pr(px(pad_r))
+                            .rounded(px(8.0))
+                            .bg(move || panel())
+                            .border_1()
+                            .border_color(rgba(0xffffff14))
+                            .child(
+                                text(if is_dir { "📁" } else { "📄" })
+                                    .text_size(px(11.0))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text(display)
+                                    .min_w(px(0.0))
+                                    .number_of_lines(1)
+                                    .font_family(terminals::font_family())
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(FG)),
+                            )
+                    }
+                    AttachmentKind::Context { label, .. } => {
+                        let pad_r = if remove_cb.is_some() { 22.0 } else { 10.0 };
+                        view()
+                            .relative()
+                            .h(px(32.0))
+                            .max_w(px(220.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .pl(px(9.0))
+                            .pr(px(pad_r))
+                            .rounded(px(8.0))
+                            .bg(move || panel())
+                            .border_1()
+                            .border_color(rgba(0xffffff14))
+                            .child(
+                                text("◈")
+                                    .text_size(px(10.5))
+                                    .flex_shrink_0()
+                                    .text_color(move || Hsla::from(rgb(theme::current().vars.info))),
+                            )
+                            .child(
+                                text(label)
+                                    .min_w(px(0.0))
+                                    .number_of_lines(1)
+                                    .font_family(terminals::font_family())
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(FG)),
+                            )
+                    }
+                    AttachmentKind::Link { .. } => view(),
                 };
                 if let Some(cb) = remove_cb {
                     tile = tile.child(
@@ -241,6 +319,8 @@ pub(super) fn paint_tagged_text_in(
                 Some((v.info, 0.24_f32))
             } else if tok.starts_with("[Note: ") {
                 Some((v.accent, 0.24_f32))
+            } else if tok.starts_with("[File: ") || tok.starts_with("[Context: ") {
+                Some((v.info, 0.22_f32))
             } else if link_url.is_some() {
                 Some((v.info, 0.20_f32))
             } else {
@@ -439,23 +519,121 @@ pub(super) fn attach_image(
     }
 }
 
+fn guess_mime_type(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "rs" => "text/x-rust",
+        "ts" | "tsx" => "text/typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "text/javascript",
+        "py" => "text/x-python",
+        "go" => "text/x-go",
+        "json" => "application/json",
+        "toml" => "application/toml",
+        "yaml" | "yml" => "application/yaml",
+        "md" | "markdown" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "sh" | "zsh" | "bash" => "text/x-shellscript",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        _ => return None,
+    };
+    Some(mime.to_owned())
+}
+
+pub(super) fn attach_workspace_file(live: &LiveAgent, path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(&live.cwd).join(path)
+    };
+    let is_dir = abs.is_dir();
+    let display = abs
+        .strip_prefix(&live.cwd)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| abs.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| abs.to_string_lossy().into_owned());
+    let tag = format!("[File: {display}]");
+    let abs_str = abs.to_string_lossy().into_owned();
+    let mime_type = (!is_dir).then(|| guess_mime_type(&abs)).flatten();
+    live.attachments.update(|list| {
+        if !list.iter().any(|a| a.tag == tag) {
+            list.push(Attachment {
+                id: next_key(),
+                tag: tag.clone(),
+                kind: AttachmentKind::File {
+                    path: abs_str,
+                    display,
+                    is_dir,
+                    mime_type,
+                },
+            });
+        }
+    });
+    tag
+}
+
+pub(super) fn attach_context_block(
+    live: &LiveAgent,
+    label: String,
+    uri: String,
+    mime_type: Option<String>,
+    text: String,
+) -> String {
+    let tag = format!("[Context: {label}]");
+    live.attachments.update(|list| {
+        if let Some(existing) = list.iter_mut().find(|a| a.tag == tag) {
+            existing.kind = AttachmentKind::Context { label, uri, mime_type, text };
+        } else {
+            list.push(Attachment {
+                id: next_key(),
+                tag: tag.clone(),
+                kind: AttachmentKind::Context { label, uri, mime_type, text },
+            });
+        }
+    });
+    tag
+}
+
 pub(super) fn attach_image_file_uri(live: &LiveAgent, active: Option<&ActiveInput>, uri: &str) -> bool {
     let path_str = uri.strip_prefix("file://").unwrap_or(uri);
     let decoded = percent_decode(path_str);
-    let Ok(bytes) = std::fs::read(&decoded) else { return false };
-    let Some(mime) = nsh_clip::image_mime(&bytes) else { return false };
-    let preview_url = nsh_clip::data_uri(mime, &bytes);
-    let Some((mime_owned, data)) = parse_data_uri(&preview_url) else { return false };
-    let num = live.next_image_num.get();
-    live.next_image_num.set(num + 1);
-    let tag = format!("[Image #{num}]");
-    live.attachments.update(|list| {
-        list.push(Attachment {
-            id: next_key(),
-            tag: tag.clone(),
-            kind: AttachmentKind::Image { preview_url, mime_type: mime_owned, data },
-        });
-    });
+    let path = PathBuf::from(&decoded);
+    let Ok(meta) = std::fs::metadata(&path) else { return false };
+
+    let tag = if meta.is_file() {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Some(mime) = nsh_clip::image_mime(&bytes) {
+                let preview_url = nsh_clip::data_uri(mime, &bytes);
+                if let Some((mime_owned, data)) = parse_data_uri(&preview_url) {
+                    let num = live.next_image_num.get();
+                    live.next_image_num.set(num + 1);
+                    let tag = format!("[Image #{num}]");
+                    live.attachments.update(|list| {
+                        list.push(Attachment {
+                            id: next_key(),
+                            tag: tag.clone(),
+                            kind: AttachmentKind::Image { preview_url, mime_type: mime_owned, data },
+                        });
+                    });
+                    tag
+                } else {
+                    attach_workspace_file(live, &path)
+                }
+            } else {
+                attach_workspace_file(live, &path)
+            }
+        } else {
+            attach_workspace_file(live, &path)
+        }
+    } else if meta.is_dir() {
+        attach_workspace_file(live, &path)
+    } else {
+        return false;
+    };
+
     if let Some(inp) = active {
         let sel = inp.selection.get_untracked();
         let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
@@ -1148,11 +1326,31 @@ pub(super) fn build_prompt_blocks(draft: &str, attachments: &[Attachment]) -> Ve
         blocks.push(PromptBlock::Text(text));
     }
     for att in attachments {
-        if let AttachmentKind::Image { mime_type, data, .. } = &att.kind {
-            blocks.push(PromptBlock::Image {
-                mime_type: mime_type.clone(),
-                data: data.clone(),
-            });
+        match &att.kind {
+            AttachmentKind::Image { mime_type, data, .. } => {
+                blocks.push(PromptBlock::Image {
+                    mime_type: mime_type.clone(),
+                    data: data.clone(),
+                });
+            }
+            AttachmentKind::File { path, display, is_dir, mime_type } => {
+                blocks.push(PromptBlock::ResourceLink {
+                    uri: format!("file://{path}"),
+                    name: display.clone(),
+                    title: None,
+                    description: (*is_dir).then(|| "directory".to_owned()),
+                    mime_type: mime_type.clone(),
+                });
+            }
+            AttachmentKind::Context { uri, mime_type, text, .. } => {
+                blocks.push(PromptBlock::Resource {
+                    uri: uri.clone(),
+                    mime_type: mime_type.clone(),
+                    text: Some(text.clone()),
+                    blob: None,
+                });
+            }
+            AttachmentKind::Note { .. } | AttachmentKind::Link { .. } => {}
         }
     }
     blocks

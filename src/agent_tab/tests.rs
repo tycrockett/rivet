@@ -8089,3 +8089,66 @@ fn popover_model_filter_and_shift_tab_mode_cycling_work_cleanly() {
     let wrapped = SessionModes { current_id: "auto".into(), available: modes.available };
     assert_eq!(next_cycled_mode_id(&wrapped).as_deref(), Some("default"));
 }
+
+
+#[test]
+fn rich_mentions_and_non_image_file_attachments_build_resource_blocks() {
+    let files = vec![
+        "src/lib.rs".into(),
+        "src/agent_tab/composer.rs".into(),
+        "Cargo.toml".into(),
+    ];
+    let terms = vec![(42_u64, "cargo test".into())];
+
+    // Mid-sentence `@comp` matches workspace file.
+    let m1 = mention_suggestions("Please inspect @comp", "Please inspect @comp".len(), &files, &terms)
+        .expect("file mention menu");
+    assert_eq!(m1.from, "Please inspect ".len());
+    assert!(m1.items.iter().any(|it| it.action == SuggestionAction::AttachFile("src/agent_tab/composer.rs".into())));
+
+    // `@cha` matches `@changes`, `@term` matches open terminal.
+    let m2 = mention_suggestions("Check @cha", "Check @cha".len(), &files, &terms).expect("changes menu");
+    assert!(m2.items.iter().any(|it| it.action == SuggestionAction::AttachChanges));
+    let m3 = mention_suggestions("Look at @term", "Look at @term".len(), &files, &terms).expect("terminal menu");
+    assert!(m3.items.iter().any(|it| matches!(it.action, SuggestionAction::AttachTerminal { term_id: 42, .. })));
+
+    // Emails do NOT trigger mention autocomplete.
+    assert!(mention_suggestions("mail foo@bar.com", "mail foo@bar.com".len(), &files, &terms).is_none());
+
+    // File + Context attachments serialize into ACP ResourceLink and Resource blocks.
+    let atts = vec![
+        Attachment {
+            id: 1,
+            tag: "[File: src/lib.rs]".into(),
+            kind: AttachmentKind::File {
+                path: "/repo/src/lib.rs".into(),
+                display: "src/lib.rs".into(),
+                is_dir: false,
+                mime_type: Some("text/x-rust".into()),
+            },
+        },
+        Attachment {
+            id: 2,
+            tag: "[Context: changes]".into(),
+            kind: AttachmentKind::Context {
+                label: "changes".into(),
+                uri: "rivet://changes".into(),
+                mime_type: Some("text/x-diff".into()),
+                text: "+fn ok() {}".into(),
+            },
+        },
+    ];
+    let blocks = build_prompt_blocks("Check [File: src/lib.rs] [Context: changes]", &atts);
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(&blocks[0], PromptBlock::Text(_)));
+    assert!(matches!(
+        &blocks[1],
+        PromptBlock::ResourceLink { uri, name, mime_type, .. }
+            if uri == "file:///repo/src/lib.rs" && name == "src/lib.rs" && mime_type.as_deref() == Some("text/x-rust")
+    ));
+    assert!(matches!(
+        &blocks[2],
+        PromptBlock::Resource { uri, text, .. }
+            if uri == "rivet://changes" && text.as_deref() == Some("+fn ok() {}")
+    ));
+}

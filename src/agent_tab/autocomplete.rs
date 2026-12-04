@@ -29,11 +29,20 @@ pub(super) fn rivet_commands(in_walk: bool) -> Vec<SlashCommand> {
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SuggestionAction {
+    InsertText,
+    AttachFile(String),
+    AttachChanges,
+    AttachTerminal { term_id: u64, title: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SlashSuggestion {
     pub(super) name: String,
     pub(super) description: String,
     pub(super) hint: Option<String>,
     pub(super) insert: String,
+    pub(super) action: SuggestionAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +88,7 @@ pub(super) fn collect_command_suggestions(
             description: cmd.description.clone(),
             hint: cmd.hint.clone(),
             insert: format!("{prefix}{}{space}", cmd.name),
+            action: SuggestionAction::InsertText,
         };
         if query.is_empty() {
             prefix_matches.push(item);
@@ -182,9 +192,88 @@ pub(super) fn slash_suggestions(text: &str, caret_byte: usize, server_cmds: &[Sl
 /// Whether the token currently under the command popup already matches `item`'s
 /// exact command word, so pressing Enter submits instead of re-inserting it.
 pub(super) fn slash_menu_matches_exact(text: &str, caret_byte: usize, menu: &SlashMenu, item: &SlashSuggestion) -> bool {
+    if item.action != SuggestionAction::InsertText {
+        return false;
+    }
     let at = caret_byte.min(text.len());
     let typed = text.get(menu.from.min(at)..at).unwrap_or("").trim();
     typed.eq_ignore_ascii_case(item.insert.trim_end())
+}
+
+/// Finds an `@<query>` mention token ending at `caret_byte` anywhere inside
+/// `text` (provided `@` is at index 0 or immediately after whitespace so emails
+/// like `user@example.com` never trigger).
+pub(super) fn active_mention_token(text: &str, caret_byte: usize) -> Option<(usize, &str)> {
+    let at = caret_byte.min(text.len());
+    let before = &text[..at];
+    let word_start = before
+        .rfind(char::is_whitespace)
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &before[word_start..];
+    let query = token.strip_prefix('@')?;
+    // Let leading `@rivet/...` stay handled by `slash_suggestions`.
+    if word_start == 0 && query.to_ascii_lowercase().starts_with("rivet/") {
+        return None;
+    }
+    Some((word_start, query))
+}
+
+/// Builds `@` context & workspace file mention suggestions (`@changes`,
+/// `@terminal`, and fuzzy-matched workspace files via `crate::files::matches`).
+pub(super) fn mention_suggestions(
+    text: &str,
+    caret_byte: usize,
+    workspace_files: &[String],
+    terminals: &[(u64, String)],
+) -> Option<SlashMenu> {
+    let (from, raw_query) = active_mention_token(text, caret_byte)?;
+    let query = raw_query.trim();
+    let q_lower = query.to_ascii_lowercase();
+    let mut items: Vec<SlashSuggestion> = Vec::new();
+
+    if q_lower.is_empty() || "changes".starts_with(&q_lower) || "diff".starts_with(&q_lower) {
+        items.push(SlashSuggestion {
+            name: "changes".into(),
+            description: "Attach current git working-tree diff".into(),
+            hint: Some("git diff".into()),
+            insert: "@changes ".into(),
+            action: SuggestionAction::AttachChanges,
+        });
+    }
+
+    if !terminals.is_empty() && (q_lower.is_empty() || "terminal".starts_with(&q_lower) || "term".starts_with(&q_lower)) {
+        for (idx, (term_id, title)) in terminals.iter().take(3).enumerate() {
+            let clean = title.trim();
+            let label = if clean.is_empty() {
+                format!("terminal {}", idx + 1)
+            } else {
+                clean.to_owned()
+            };
+            items.push(SlashSuggestion {
+                name: label.clone(),
+                description: "Attach recent terminal scrollback".into(),
+                hint: Some("terminal".into()),
+                insert: format!("@terminal:{label} "),
+                action: SuggestionAction::AttachTerminal { term_id: *term_id, title: label },
+            });
+        }
+    }
+
+    let file_query = q_lower.strip_prefix("file:").unwrap_or(query);
+    let max_files = 12usize.saturating_sub(items.len()).max(4);
+    for rel in crate::files::matches(file_query, workspace_files, max_files) {
+        items.push(SlashSuggestion {
+            name: rel.to_owned(),
+            description: "Attach workspace file".into(),
+            hint: Some("file".into()),
+            insert: format!("@{rel} "),
+            action: SuggestionAction::AttachFile(rel.to_owned()),
+        });
+    }
+
+    items.truncate(12);
+    (!items.is_empty()).then_some(SlashMenu { from, items })
 }
 
 
