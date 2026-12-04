@@ -7565,3 +7565,40 @@ fn linkify_memo_resolves_from_snapshot_without_disk_io_and_defers_streaming_tail
     let out3_again = memo.linkify_with_snapshot(chunk3, fake_cwd, false, &snap, None);
     assert_eq!(out3_again, out3);
 }
+
+
+#[test]
+fn virtual_window_mounts_only_visible_slice_with_accurate_spacers_and_offsets() {
+    let heights = vec![100.0_f32; 200];
+
+    // Small slice below VIRTUALIZE_THRESHOLD mounts everything with zero spacers.
+    let small = compute_virtual_window_from_heights(&heights[..10], 0.0, 600.0, false);
+    assert_eq!((small.start, small.end), (0, 10));
+    assert_eq!(small.top_spacer, 0.0);
+    assert_eq!(small.bottom_spacer, 0.0);
+
+    // Near top (scroll_y = 0, viewport_h = 600): mounts top slice only, bottom_spacer > 0.
+    let top_win = compute_virtual_window_from_heights(&heights, 0.0, 600.0, false);
+    assert_eq!(top_win.start, 0);
+    assert!(top_win.end < 30, "expected small mounted window at top, got {}..{}", top_win.start, top_win.end);
+    assert_eq!(top_win.top_spacer, 0.0);
+    assert!(top_win.bottom_spacer > 15_000.0);
+
+    // Middle of transcript (scroll_y = 11_200, around entry 100): both spacers > 0, small mounted count.
+    let mid_win = compute_virtual_window_from_heights(&heights, 11_200.0, 600.0, false);
+    assert!(mid_win.start > 70 && mid_win.end < 130, "mid window out of range: {}..{}", mid_win.start, mid_win.end);
+    assert!(mid_win.top_spacer > 7_000.0);
+    assert!(mid_win.bottom_spacer > 7_000.0);
+
+    // Near bottom with pin_tail = true: mounts through the last entry with 0 bottom spacer.
+    let bot_win = compute_virtual_window_from_heights(&heights, 21_500.0, 600.0, true);
+    assert_eq!(bot_win.end, 200);
+    assert_eq!(bot_win.bottom_spacer, 0.0);
+    assert!(bot_win.top_spacer > 18_000.0);
+
+    // Offscreen offset lookup matches exact measured cumulative position (16px top padding + idx * 112px).
+    let keyed: Vec<(u64, f32)> = (1..=200_u64).map(|k| (k, 100.0_f32)).collect();
+    let (y100, h100) = estimate_keyed_offset(&keyed, 101).expect("offset for entry 101");
+    assert!((y100 - (16.0 + 100.0 * 112.0)).abs() < 0.01);
+    assert!((h100 - 100.0).abs() < 0.01);
+}

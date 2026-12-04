@@ -318,6 +318,171 @@ pub(super) fn chat_spinner(status: Signal<AgentStatus>, outage: OutageSignals) -
     )
 }
 
+/// Transcript virtualization constants: below `VIRTUALIZE_THRESHOLD` entries
+/// every row mounts directly; for longer threads only entries near the visible
+/// viewport (+ overscan) and the active tail remain mounted, while offscreen
+/// entries are replaced by fixed-height spacers derived from measured/estimated
+/// row heights.
+pub(super) const VIRTUALIZE_THRESHOLD: usize = 64;
+const VIRTUALIZE_OVERSCAN_PX: f32 = 1200.0;
+const VIRTUALIZE_TAIL_PIN: usize = 12;
+const VIRTUALIZE_SCROLL_BUCKET_PX: f32 = 240.0;
+const VIRTUALIZE_ENTRY_GAP_PX: f32 = 12.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct VirtualWindow {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) top_spacer: f32,
+    pub(super) bottom_spacer: f32,
+}
+
+pub(super) fn virtual_scroll_bucket(scroll_y: f32) -> f32 {
+    (scroll_y.max(0.0) / VIRTUALIZE_SCROLL_BUCKET_PX).floor() * VIRTUALIZE_SCROLL_BUCKET_PX
+}
+
+pub(super) fn estimate_entry_height(entry: &ThreadEntry) -> f32 {
+    match &entry.kind {
+        EntryKind::User { text, .. } => {
+            let lines = (text.with_untracked(String::len) as f32 / 58.0).ceil().max(1.0);
+            (28.0 + lines * 20.0).clamp(48.0, 320.0)
+        }
+        EntryKind::Assistant { text, .. } => {
+            let len = text.with_untracked(String::len);
+            let lines = (len as f32 / 86.0).ceil().max(1.0);
+            (24.0 + lines * 20.0).clamp(48.0, 640.0)
+        }
+        EntryKind::Thought { text, .. } => {
+            let lines = (text.with_untracked(String::len) as f32 / 86.0).ceil().max(1.0);
+            (28.0 + lines * 18.0).clamp(40.0, 260.0)
+        }
+        EntryKind::ToolGroup(group) => {
+            let count = group.tools.with_untracked(Vec::len).max(1);
+            let rows = ((count + 7) / 8) as f32;
+            (rows * 60.0).clamp(56.0, 360.0)
+        }
+    }
+}
+
+fn entry_height_or_est(entry: &ThreadEntry, measured: &HashMap<u64, f32>) -> f32 {
+    measured
+        .get(&entry.key)
+        .copied()
+        .filter(|h| *h > 1.0)
+        .unwrap_or_else(|| estimate_entry_height(entry))
+}
+
+/// Computes the mounted slice `[start..end)` and top/bottom spacer heights for
+/// `entries` at `(scroll_y, viewport_h)`. Always keeps the last
+/// `VIRTUALIZE_TAIL_PIN` entries mounted when near the tail or streaming, and
+/// preserves exact total height via measured/estimated spacers.
+pub(super) fn compute_virtual_window(
+    entries: &[ThreadEntry],
+    measured: &HashMap<u64, f32>,
+    scroll_y: f32,
+    viewport_h: f32,
+    pin_tail: bool,
+) -> VirtualWindow {
+    let heights: Vec<f32> = entries
+        .iter()
+        .map(|entry| entry_height_or_est(entry, measured))
+        .collect();
+    compute_virtual_window_from_heights(&heights, scroll_y, viewport_h, pin_tail)
+}
+
+pub(super) fn compute_virtual_window_from_heights(
+    heights: &[f32],
+    scroll_y: f32,
+    viewport_h: f32,
+    pin_tail: bool,
+) -> VirtualWindow {
+    let len = heights.len();
+    if len < VIRTUALIZE_THRESHOLD || viewport_h <= 1.0 {
+        return VirtualWindow { start: 0, end: len, top_spacer: 0.0, bottom_spacer: 0.0 };
+    }
+
+    let win_top = (scroll_y - VIRTUALIZE_OVERSCAN_PX).max(0.0);
+    let win_bot = scroll_y + viewport_h + VIRTUALIZE_OVERSCAN_PX;
+
+    let mut y = 16.0_f32; // matches `.pt_4()`
+    let mut start = len;
+    let mut end = 0usize;
+
+    for (i, &h) in heights.iter().enumerate() {
+        let row_top = y;
+        let row_bot = y + h;
+        if row_bot >= win_top && row_top <= win_bot {
+            if start == len {
+                start = i;
+            }
+            end = i + 1;
+        }
+        y = row_bot + VIRTUALIZE_ENTRY_GAP_PX;
+    }
+
+    if start >= end {
+        // Fallback if scroll_y is past current estimates: mount the tail slice.
+        start = len.saturating_sub(VIRTUALIZE_TAIL_PIN);
+        end = len;
+    } else if pin_tail && end + VIRTUALIZE_TAIL_PIN >= len {
+        end = len;
+    }
+
+    // Also include the last `VIRTUALIZE_TAIL_PIN` entries when scrolled into the bottom third
+    // so live streaming & sticky prompt transitions stay seamless.
+    let tail_start = len.saturating_sub(VIRTUALIZE_TAIL_PIN);
+    if pin_tail && start <= tail_start && end >= tail_start {
+        end = len;
+    }
+
+    let top_spacer = if start > 0 {
+        let sum_h: f32 = heights[..start].iter().sum();
+        let gaps = (start as f32) * VIRTUALIZE_ENTRY_GAP_PX;
+        // Subtract one gap because `.gap_3()` on the container adds a gap between
+        // the top spacer itself and the first mounted row.
+        (sum_h + gaps - VIRTUALIZE_ENTRY_GAP_PX).max(0.0)
+    } else {
+        0.0
+    };
+
+    let bottom_spacer = if end < len {
+        let count = len - end;
+        let sum_h: f32 = heights[end..].iter().sum();
+        let gaps = (count as f32) * VIRTUALIZE_ENTRY_GAP_PX;
+        (sum_h + gaps - VIRTUALIZE_ENTRY_GAP_PX).max(0.0)
+    } else {
+        0.0
+    };
+
+    VirtualWindow { start, end, top_spacer, bottom_spacer }
+}
+
+/// Returns the estimated or measured `(y, height)` of `target_key` inside the
+/// transcript container (used by keyboard prompt navigation, search jump, and
+/// tick rail when jumping to an offscreen unmounted entry).
+pub(super) fn estimate_entry_offset(
+    entries: &[ThreadEntry],
+    measured: &HashMap<u64, f32>,
+    target_key: u64,
+) -> Option<(f32, f32)> {
+    let keyed: Vec<(u64, f32)> = entries
+        .iter()
+        .map(|entry| (entry.key, entry_height_or_est(entry, measured)))
+        .collect();
+    estimate_keyed_offset(&keyed, target_key)
+}
+
+pub(super) fn estimate_keyed_offset(entries: &[(u64, f32)], target_key: u64) -> Option<(f32, f32)> {
+    let mut y = 16.0_f32;
+    for &(key, h) in entries {
+        if key == target_key {
+            return Some((y, h));
+        }
+        y += h + VIRTUALIZE_ENTRY_GAP_PX;
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Props)]
 pub struct AgentViewProps {
     /// The Agent tab ([`crate::state::AgentTab::id`]).
@@ -420,6 +585,24 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
         cleanup(move || alive.set(false));
     }
     let user_bounds: Signal<HashMap<u64, (f32, f32)>> = signal(HashMap::new());
+    let measured_heights: Rc<RefCell<HashMap<u64, f32>>> = Rc::new(RefCell::new(HashMap::new()));
+    let scroll_bucket = computed(move || virtual_scroll_bucket(scroll_y.get()));
+    let virtual_window = computed({
+        let entries = live.entries;
+        let status = live.status;
+        let heights = measured_heights.clone();
+        move || {
+            let bucket = scroll_bucket.get();
+            let vh = viewport_h.get();
+            let active = matches!(
+                status.get(),
+                AgentStatus::Starting | AgentStatus::Running | AgentStatus::Permission
+            );
+            entries.with(|list| {
+                compute_virtual_window(list, &heights.borrow(), bucket, vh, active)
+            })
+        }
+    });
     let last_user = computed({
         let entries = live.entries;
         move || {
@@ -447,6 +630,8 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     // Keep any keyboard-highlighted sent user prompt scrolled cleanly into view.
     {
         let prompt_nav = live.prompt_nav;
+        let entries_on_nav = live.entries;
+        let heights_on_nav = measured_heights.clone();
         let follow_on_nav = live.follow_tail.clone();
         let tail_on_nav = tail_state.clone();
         let gen_on_nav = seek_gen.clone();
@@ -455,7 +640,14 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
             let Some(PromptNav::Sent { entry_key }) = prompt_nav.get() else {
                 return;
             };
-            let Some((y, h)) = user_bounds.with_untracked(|m| m.get(&entry_key).copied()) else {
+            let Some((y, h)) = user_bounds
+                .with_untracked(|m| m.get(&entry_key).copied())
+                .or_else(|| {
+                    entries_on_nav.with_untracked(|list| {
+                        estimate_entry_offset(list, &heights_on_nav.borrow(), entry_key)
+                    })
+                })
+            else {
                 return;
             };
             let hidden_by_sticky = sticky_prompt
@@ -693,24 +885,65 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                 );
                                             }
                                         })
+                                        .child(when(
+                                            move || virtual_window.with(|w| w.top_spacer > 0.5),
+                                            move || {
+                                                view()
+                                                    .w_full()
+                                                    .h(move || px(virtual_window.with(|w| w.top_spacer)))
+                                            },
+                                        ))
                                         .child(each(
                                             {
                                                 let entries = live.entries;
-                                                move || entries.get()
+                                                move || {
+                                                    let win = virtual_window.get();
+                                                    entries.with(|list| {
+                                                        let start = win.start.min(list.len());
+                                                        let end = win.end.min(list.len()).max(start);
+                                                        list[start..end].to_vec()
+                                                    })
+                                                }
                                             },
                                             |e| e.key,
                                             {
                                                 let live_entry = live.clone();
+                                                let heights = measured_heights.clone();
                                                 move |entry, _| {
-                                                    entry_row(
-                                                        shell,
-                                                        id,
-                                                        live_entry.clone(),
-                                                        entry.get_untracked(),
-                                                        user_bounds,
-                                                        sticky_prompt,
-                                                    )
+                                                    let item = entry.get_untracked();
+                                                    let key = item.key;
+                                                    let heights = heights.clone();
+                                                    view()
+                                                        .w_full()
+                                                        .on_layout(move |b: &Bounds<Points>| {
+                                                            let h = b.size.height.0;
+                                                            if h > 1.0 {
+                                                                let mut map = heights.borrow_mut();
+                                                                let same = map
+                                                                    .get(&key)
+                                                                    .is_some_and(|prev| (*prev - h).abs() < 1.0);
+                                                                if !same {
+                                                                    map.insert(key, h);
+                                                                }
+                                                            }
+                                                        })
+                                                        .child(entry_row(
+                                                            shell,
+                                                            id,
+                                                            live_entry.clone(),
+                                                            item,
+                                                            user_bounds,
+                                                            sticky_prompt,
+                                                        ))
                                                 }
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || virtual_window.with(|w| w.bottom_spacer > 0.5),
+                                            move || {
+                                                view()
+                                                    .w_full()
+                                                    .h(move || px(virtual_window.with(|w| w.bottom_spacer)))
                                             },
                                         ))
                                         .child(chat_spinner(live.status, live.outage)),
