@@ -1,0 +1,225 @@
+use super::*;
+
+/// Live handle to an ACP or `rho --mode rpc` session, either running directly
+/// as an in-process child (`Local`) or hosted inside `acpd` (`Daemon`) so it
+/// outlives Rivet restarts.
+///
+/// Calling [`close`] always terminates the underlying child process. Dropping a
+/// `Local` handle also terminates its child, whereas dropping a `Daemon` handle
+/// only disconnects from `acpd` so the agent keeps running in the background.
+pub struct AcpClient {
+    pub(super) inner: ClientInner,
+}
+
+pub(super) enum ClientInner {
+    Local(Arc<LocalClient>),
+    Daemon(crate::acpd::DaemonHandle),
+}
+
+
+impl AcpClient {
+    /// Canonical lowercase binary name of the resolved ACP executable
+    /// (e.g. `"agy"` even when launched via a shell alias like `/r a`).
+    pub fn resolved_harness(&self) -> &str {
+        match &self.inner {
+            ClientInner::Local(c) => &c.resolved_harness,
+            ClientInner::Daemon(d) => d.resolved_harness(),
+        }
+    }
+
+    /// Daemon session id when hosted inside `acpd`, or `None` for a direct local child.
+    pub fn daemon_session_id(&self) -> Option<&str> {
+        match &self.inner {
+            ClientInner::Local(_) => None,
+            ClientInner::Daemon(d) => Some(d.daemon_id()),
+        }
+    }
+
+    pub fn is_daemon(&self) -> bool {
+        matches!(self.inner, ClientInner::Daemon(_))
+    }
+
+    /// Whether the underlying harness supports non-destructive mid-turn steering
+    /// (`_session/steering` in ACP or `steer` in `rho --mode rpc`).
+    pub fn supports_steering(&self) -> bool {
+        match &self.inner {
+            ClientInner::Local(c) => c.supports_steering(),
+            ClientInner::Daemon(d) => d.supports_steering(),
+        }
+    }
+
+    /// Refreshes cached steering capability from `acpd` after `initialize` completes.
+    pub fn refresh_supports_steering(&self) -> bool {
+        match &self.inner {
+            ClientInner::Local(c) => c.supports_steering(),
+            ClientInner::Daemon(d) => d.refresh_supports_steering(),
+        }
+    }
+
+    /// Spawns `program` with `args` in `cwd` directly as a child of the current
+    /// process (used by `acpd` itself and unit tests).
+    pub fn spawn(
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        mcp_servers: Vec<McpServerConfig>,
+        resume_session: Option<String>,
+    ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
+        let (local, rx) = LocalClient::spawn(cwd, program, args, mcp_servers, resume_session)?;
+        Ok((Arc::new(Self { inner: ClientInner::Local(local) }), rx))
+    }
+
+    /// Spawns `program` with `args` inside `acpd` so the session survives Rivet restarts.
+    pub fn spawn_daemon(
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        mcp_servers: Vec<McpServerConfig>,
+        resume_session: Option<String>,
+    ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
+        let (handle, rx) = crate::acpd::DaemonHandle::spawn(cwd, program, args, command, mcp_servers, resume_session)?;
+        Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), rx))
+    }
+
+    /// Reattaches to a live session already hosted inside `acpd`.
+    pub fn attach_daemon(
+        daemon_id: &str,
+    ) -> Result<(Arc<Self>, crate::acpd::AttachedSession, UnboundedReceiver<AcpEvent>), String> {
+        let (handle, snapshot, rx) = crate::acpd::DaemonHandle::attach(daemon_id)?;
+        Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), snapshot, rx))
+    }
+
+    /// Sends one or more ACP content blocks along with the user's display text
+    /// (recorded by `acpd` for instant replay on reattach).
+    pub fn send_prompt(
+        &self,
+        display_text: &str,
+        attachments: Option<Value>,
+        blocks: &[PromptBlock],
+    ) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.send_prompt_blocks(blocks),
+            ClientInner::Daemon(d) => d.send_prompt(display_text, attachments, blocks),
+        }
+    }
+
+    /// Sends one or more ACP content blocks (text and optional images) to the active session.
+    pub fn send_prompt_blocks(&self, blocks: &[PromptBlock]) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.send_prompt_blocks(blocks),
+            ClientInner::Daemon(d) => {
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        PromptBlock::Text(t) if !t.is_empty() => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                d.send_prompt(&text, None, blocks)
+            }
+        }
+    }
+
+    /// Enqueues a follow-up prompt in `acpd` so it auto-dispatches even while
+    /// Rivet is closed. No-op for local clients (which manage their queue in UI).
+    pub fn enqueue_prompt(&self, item: &crate::acpd::DaemonQueuedPrompt) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(_) => Ok(()),
+            ClientInner::Daemon(d) => d.enqueue_prompt(item),
+        }
+    }
+
+    /// Removes a previously queued follow-up prompt from `acpd`.
+    pub fn remove_queued_prompt(&self, queued_id: u64) {
+        if let ClientInner::Daemon(d) = &self.inner {
+            d.remove_queued(queued_id);
+        }
+    }
+
+    /// Removes a previously sent user prompt bubble from `acpd`'s replay buffer.
+    pub fn remove_user_prompt(&self, rev_index: usize, text: &str) {
+        if let ClientInner::Daemon(d) = &self.inner {
+            d.remove_user_prompt(rev_index, text);
+        }
+    }
+
+    /// Injects a mid-turn steering prompt (`_session/steering` for supporting ACP
+    /// servers, or `steer` for `rho --mode rpc`) without cancelling the active turn.
+    pub fn steer_prompt_blocks(&self, blocks: &[PromptBlock]) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.steer_prompt_blocks(blocks),
+            ClientInner::Daemon(_) => Err("Use force_queued_prompt on daemon-backed sessions".into()),
+        }
+    }
+
+    /// Forces immediate dispatch of a queued prompt in `acpd` using either
+    /// non-destructive mid-turn steering (`Steer`) or cancel-and-dispatch (`Interrupt`).
+    pub fn force_queued_prompt(&self, queued_id: u64, mode: QueueForceMode) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(_) => Err("force_queued_prompt requires a daemon-backed session".into()),
+            ClientInner::Daemon(d) => d.force_queued(queued_id, mode),
+        }
+    }
+
+    /// Sends a `session/cancel` notification (or `abort` for `rho --mode rpc`) to interrupt an active turn.
+    pub fn cancel(&self) {
+        match &self.inner {
+            ClientInner::Local(c) => c.cancel(),
+            ClientInner::Daemon(d) => d.cancel(),
+        }
+    }
+
+    /// Switches the active ACP session mode (`session/set_mode`, with automatic
+    /// fallback to `session/set_config_option` if the server only implements config options).
+    pub fn set_mode(&self, mode_id: &str) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.set_mode(mode_id),
+            ClientInner::Daemon(d) => d.set_mode(mode_id),
+        }
+    }
+
+    /// Switches the active ACP session model (`session/set_config_option` for
+    /// `configOptions`-backed models, or `session/set_model` / `rho` `set_model`).
+    pub fn set_model(&self, config_id: Option<&str>, model_id: &str) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.set_model(config_id, model_id),
+            ClientInner::Daemon(d) => d.set_model(config_id, model_id),
+        }
+    }
+
+    /// Responds to an inbound `session/request_permission` (or `rho` approval) request from the agent.
+    pub fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
+        match &self.inner {
+            ClientInner::Local(c) => c.respond_permission(request_id, option_id),
+            ClientInner::Daemon(d) => d.respond_permission(request_id, option_id),
+        }
+    }
+
+    /// Responds to an inbound `elicitation/create` request from the agent.
+    pub fn respond_elicitation(&self, request_id: Value, action: &str, content: Option<Value>) {
+        match &self.inner {
+            ClientInner::Local(c) => c.respond_elicitation(request_id, action, content),
+            ClientInner::Daemon(d) => d.respond_elicitation(request_id, action, content),
+        }
+    }
+
+    /// Explicitly terminates the ACP subprocess (called when closing a tab).
+    pub fn close(&self) {
+        match &self.inner {
+            ClientInner::Local(c) => c.close(),
+            ClientInner::Daemon(d) => d.kill(),
+        }
+    }
+}
+
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        if let ClientInner::Local(c) = &self.inner {
+            c.close();
+        }
+    }
+}
+
+

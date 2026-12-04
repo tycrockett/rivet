@@ -1,0 +1,24 @@
+use super::*;
+
+/// Protocol-specific driver plugged into [`LocalClient`].
+///
+/// Each supported harness protocol (ACP JSON-RPC, Claude `stream-json`, Rho RPC)
+/// implements this trait so [`LocalClient`] stays protocol-agnostic and owns only
+/// stdio transport, subprocess lifecycle, and shared session/capability state.
+pub(super) trait HarnessAdapter: Send + Sync {
+    fn on_spawn(&self, client: &LocalClient) -> Result<(), String>;
+    fn send_prompt_blocks(&self, client: &LocalClient, blocks: &[PromptBlock]) -> Result<(), String>;
+    fn steer_prompt_blocks(&self, client: &LocalClient, blocks: &[PromptBlock]) -> Result<(), String>;
+    fn cancel(&self, client: &LocalClient);
+    fn set_mode(&self, client: &LocalClient, mode_id: &str) -> Result<(), String>;
+    fn set_model(&self, client: &LocalClient, config_id: Option<&str>, model_id: &str) -> Result<(), String>;
+    fn respond_permission(&self, client: &LocalClient, request_id: Value, option_id: Option<&str>);
+    fn respond_elicitation(
+        &self,
+        client: &LocalClient,
+        request_id: Value,
+        action: &str,
+        content: Option<Value>,
+    );
+    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &UnboundedSender<AcpEvent>);
+}
