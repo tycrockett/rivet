@@ -2185,6 +2185,7 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: owner.run(|| signal(Vec::new())),
@@ -2654,6 +2655,7 @@ fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
@@ -2862,6 +2864,7 @@ fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
@@ -3055,6 +3058,7 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
@@ -3443,6 +3447,7 @@ fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: owner.run(|| signal(Vec::new())),
@@ -3550,6 +3555,7 @@ fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() 
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: owner.run(|| signal(Vec::new())),
@@ -3721,6 +3727,7 @@ fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion(
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: owner.run(|| signal(Vec::new())),
@@ -3954,6 +3961,7 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                     plan: signal(Vec::new()),
                     activity_status: signal(None),
                     last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
@@ -4304,6 +4312,7 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                     plan: signal(Vec::new()),
                     activity_status: signal(None),
                     last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
@@ -4536,6 +4545,7 @@ fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
                     plan: signal(Vec::new()),
                     activity_status: signal(None),
                     last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
@@ -4804,6 +4814,7 @@ fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
                 plan: signal(Vec::new()),
                 activity_status: signal(None),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                 usage: signal(None),
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: signal(Vec::new()),
@@ -4986,6 +4997,7 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
                 plan: signal(Vec::new()),
                 activity_status: signal(None),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                 usage: signal(None),
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: signal(Vec::new()),
@@ -5476,6 +5488,7 @@ fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
                 plan: signal(Vec::new()),
                 activity_status: signal(None),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                 usage: signal(Some(ContextUsage { used: 1200, size: Some(10000) })),
                 applied_default_mode: Rc::new(Cell::new(true)),
                 commands: signal(Vec::new()),
@@ -5835,6 +5848,7 @@ fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
                     plan: signal(Vec::new()),
                     activity_status: signal(None),
                     last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
@@ -6329,6 +6343,7 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
@@ -6797,6 +6812,7 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
@@ -7203,6 +7219,7 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
@@ -7498,4 +7515,53 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
             Ok(Box::new(()) as Box<dyn ToJs>)
         })),
     }));
+}
+
+
+#[test]
+fn linkify_memo_resolves_from_snapshot_without_disk_io_and_defers_streaming_tail_line() {
+    // Use a nonexistent workspace root so any accidental `is_file()` syscall would fail!
+    let fake_cwd = "/nonexistent-rivet-test-workspace-c8";
+    let snap = WorkspacePathSnapshot::for_test(["src/app.rs", "Cargo.toml"], 1);
+    let mut memo = LinkifyMemo::default();
+
+    // Streaming chunk 1: line 1 complete, line 2 incomplete (no trailing newline).
+    let chunk1 = "See `src/app.rs:12`.\nAlso check `Cargo.toml`";
+    let out1 = memo.linkify_with_snapshot(chunk1, fake_cwd, true, &snap, None);
+    assert!(
+        out1.contains("[src/app.rs:12](rivet-file://"),
+        "completed line should linkify from snapshot without disk I/O: {out1}"
+    );
+    assert!(
+        out1.ends_with("Also check `Cargo.toml`"),
+        "trailing incomplete line should be deferred verbatim while streaming: {out1}"
+    );
+
+    // Streaming chunk 2: line 2 finishes with newline + fenced code block begins.
+    let chunk2 = "See `src/app.rs:12`.\nAlso check `Cargo.toml`\n```\nsrc/app.rs\n";
+    let out2 = memo.linkify_with_snapshot(chunk2, fake_cwd, true, &snap, None);
+    assert!(
+        out2.contains("[Cargo.toml](rivet-file://"),
+        "newly completed line should now linkify: {out2}"
+    );
+    assert!(
+        out2.ends_with("```\nsrc/app.rs\n"),
+        "fenced code block should remain unlinked across incremental chunks: {out2}"
+    );
+
+    // Settled (`streaming = false`): closing fence + final line without newline linkifies.
+    let chunk3 = "See `src/app.rs:12`.\nAlso check `Cargo.toml`\n```\nsrc/app.rs\n```\nFinal src/app.rs";
+    let out3 = memo.linkify_with_snapshot(chunk3, fake_cwd, false, &snap, None);
+    assert!(
+        out3.contains("Final [src/app.rs](rivet-file://"),
+        "final line should linkify once streaming ends: {out3}"
+    );
+    assert!(
+        !out3.contains("```\n[src/app.rs]"),
+        "code inside fence must stay plain: {out3}"
+    );
+
+    // Cache hit when called again with identical inputs.
+    let out3_again = memo.linkify_with_snapshot(chunk3, fake_cwd, false, &snap, None);
+    assert_eq!(out3_again, out3);
 }

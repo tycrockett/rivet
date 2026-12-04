@@ -312,6 +312,7 @@ struct LiveAgent {
     plan: Signal<Vec<PlanEntry>>,
     activity_status: Signal<Option<String>>,
     last_turn_usage: Rc<RefCell<Option<TurnUsage>>>,
+    path_cache_rev: Signal<u64>,
     usage: Signal<Option<ContextUsage>>,
     applied_default_mode: Rc<Cell<bool>>,
     commands: Signal<Vec<SlashCommand>>,

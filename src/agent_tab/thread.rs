@@ -1,3 +1,6 @@
+use std::time::Instant;
+
+use crate::hub::engine::spawn_root;
 use super::*;
 
 pub(super) fn tool_glyph(status: ToolStatus) -> &'static str {
@@ -116,11 +119,19 @@ pub(super) fn assistant_markdown_view(
     md_cwd: String,
     click_cwd: String,
     streaming: Signal<bool>,
+    path_cache_rev: Signal<u64>,
     markdown: impl Fn() -> String + 'static,
 ) -> AnyElement {
+    warm_workspace_paths(&md_cwd, path_cache_rev);
+    let memo = Rc::new(RefCell::new(LinkifyMemo::default()));
     text_view()
         .w_full()
-        .markdown(move || Some(SharedString::from(linkify_files(&markdown(), &md_cwd))))
+        .markdown(move || {
+            let _rev = path_cache_rev.get();
+            let is_streaming = streaming.get();
+            let raw = markdown();
+            Some(memo.borrow_mut().linkify_cached(&raw, &md_cwd, is_streaming, path_cache_rev))
+        })
         .styles(move || markdown_styles())
         .options(move || MarkdownOptions {
             streaming: streaming.get(),
@@ -290,26 +301,38 @@ pub(super) fn entry_row(
         // Assistant response: streaming Markdown rendered natively via `nsh_base::text_view`,
         // with Rivet-themed inline code colors and clickable underlined file links.
         EntryKind::Assistant { text: body, streaming } => {
-            let shape = computed(move || {
+            let path_cache_rev = live.path_cache_rev;
+            // Memoize `parse_semantic_parts` ONCE per text update so nested text
+            // and semantic block views index into the cached Vec instead of
+            // re-parsing 1 + 2N times per streamed chunk.
+            let parsed_parts = computed(move || {
                 body.with(|s| {
                     if !s.contains("</") {
-                        return Vec::new();
+                        return None;
                     }
                     let parts = parse_semantic_parts(s, true);
                     if !parts.iter().any(|p| matches!(p, ComposerPart::Block { .. })) {
-                        return Vec::new();
+                        return None;
                     }
+                    Some(parts)
+                })
+            });
+            let shape = computed(move || {
+                parsed_parts.with(|opt| {
+                    let Some(parts) = opt.as_ref() else {
+                        return Vec::new();
+                    };
                     parts
-                        .into_iter()
+                        .iter()
                         .enumerate()
                         .map(|(idx, p)| match p {
                             ComposerPart::Text(_) => (idx, None),
-                            ComposerPart::Block { tag, .. } => (idx, Some(tag)),
+                            ComposerPart::Block { tag, .. } => (idx, Some(tag.clone())),
                         })
                         .collect::<Vec<_>>()
                 })
             });
-            let has_blocks = computed(move || !shape.with(Vec::is_empty));
+            let has_blocks = computed(move || parsed_parts.with(Option::is_some));
             view()
                 .w_full()
                 .px_1()
@@ -318,7 +341,14 @@ pub(super) fn entry_row(
                     if !has_blocks.get() {
                         let md_cwd = cwd.clone();
                         let click_cwd = cwd.clone();
-                        return assistant_markdown_view(shell, md_cwd, click_cwd, streaming, move || body.get());
+                        return assistant_markdown_view(
+                            shell,
+                            md_cwd,
+                            click_cwd,
+                            streaming,
+                            path_cache_rev,
+                            move || body.get(),
+                        );
                     }
                     let row_cwd = cwd.clone();
                     view()
@@ -332,12 +362,19 @@ pub(super) fn entry_row(
                                 let md_cwd = row_cwd.clone();
                                 let click_cwd = row_cwd.clone();
                                 match tag {
-                                    None => assistant_markdown_view(shell, md_cwd, click_cwd, streaming, move || {
-                                        body.with(|s| match parse_semantic_parts(s, true).into_iter().nth(idx) {
-                                            Some(ComposerPart::Text(t)) => t,
-                                            _ => String::new(),
-                                        })
-                                    }),
+                                    None => assistant_markdown_view(
+                                        shell,
+                                        md_cwd,
+                                        click_cwd,
+                                        streaming,
+                                        path_cache_rev,
+                                        move || {
+                                            parsed_parts.with(|opt| match opt.as_ref().and_then(|v| v.get(idx)) {
+                                                Some(ComposerPart::Text(t)) => t.clone(),
+                                                _ => String::new(),
+                                            })
+                                        },
+                                    ),
                                     Some(tag_name) => {
                                         let md_cwd_body = md_cwd.clone();
                                         let click_cwd_body = click_cwd.clone();
@@ -359,8 +396,8 @@ pub(super) fn entry_row(
                                             )
                                             .child(when(
                                                 move || {
-                                                    body.with(|s| {
-                                                        match parse_semantic_parts(s, true).into_iter().nth(idx) {
+                                                    parsed_parts.with(|opt| {
+                                                        match opt.as_ref().and_then(|v| v.get(idx)) {
                                                             Some(ComposerPart::Block { content, .. }) => !content.is_empty(),
                                                             _ => false,
                                                         }
@@ -374,10 +411,11 @@ pub(super) fn entry_row(
                                                         md_cwd,
                                                         click_cwd,
                                                         streaming,
+                                                        path_cache_rev,
                                                         move || {
-                                                            body.with(|s| {
-                                                                match parse_semantic_parts(s, true).into_iter().nth(idx) {
-                                                                    Some(ComposerPart::Block { content, .. }) => content,
+                                                            parsed_parts.with(|opt| {
+                                                                match opt.as_ref().and_then(|v| v.get(idx)) {
+                                                                    Some(ComposerPart::Block { content, .. }) => content.clone(),
                                                                     _ => String::new(),
                                                                 }
                                                             })
@@ -397,8 +435,11 @@ pub(super) fn entry_row(
 
         // Thinking card: dark borderless card showing italicized Markdown thought directly.
         EntryKind::Thought { text: body, streaming } => {
+            let path_cache_rev = live.path_cache_rev;
             let md_cwd = cwd.clone();
             let click_cwd = cwd;
+            warm_workspace_paths(&md_cwd, path_cache_rev);
+            let memo = Rc::new(RefCell::new(LinkifyMemo::default()));
             view()
                 .w_full()
                 .p_3()
@@ -408,7 +449,12 @@ pub(super) fn entry_row(
                 .child(
                     text_view()
                         .w_full()
-                        .markdown(move || Some(SharedString::from(linkify_files(&body.get(), &md_cwd))))
+                        .markdown(move || {
+                            let _rev = path_cache_rev.get();
+                            let is_streaming = streaming.get();
+                            let raw = body.get();
+                            Some(memo.borrow_mut().linkify_cached(&raw, &md_cwd, is_streaming, path_cache_rev))
+                        })
                         .styles(move || thought_markdown_styles(shell))
                         .options(move || MarkdownOptions {
                             streaming: streaming.get(),
@@ -425,7 +471,14 @@ pub(super) fn entry_row(
 
         // Consecutive tool calls rendered as compact 52×52 square tiles (plus a
         // detail drawer) and full-width job cards for execution/subagent tools.
-        EntryKind::ToolGroup(group) => tool_group_row(shell, cwd, group, active_todo, superseded_todos),
+        EntryKind::ToolGroup(group) => tool_group_row(
+            shell,
+            cwd,
+            group,
+            active_todo,
+            superseded_todos,
+            live.path_cache_rev,
+        ),
     }
 }
 
@@ -616,8 +669,12 @@ pub(super) fn decode_file_url(url: &str) -> Option<(PathBuf, Option<u32>, Option
 }
 
 /// Splits optional `:line`, `:line:col`, `:line-end`, or `#Lline` off `raw`
-/// and resolves it against `cwd`, returning `Some` only if the file exists.
-pub(super) fn parse_file_target(raw: &str, cwd: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+/// and computes the resolved path and optional workspace-relative key WITHOUT
+/// hitting the filesystem (`is_file()`).
+pub(super) fn parse_file_target_parts(
+    raw: &str,
+    cwd: &str,
+) -> Option<(PathBuf, Option<String>, Option<u32>, Option<u32>)> {
     let s = raw.trim().trim_matches(|c| matches!(c, '`' | '"' | '\''));
     if s.is_empty() || s.contains("://") && !s.starts_with("file://") || s.starts_with("mailto:") {
         return None;
@@ -639,13 +696,332 @@ pub(super) fn parse_file_target(raw: &str, cwd: &str) -> Option<(PathBuf, Option
     if !path_part.contains('/') && !path_part.contains('.') {
         return None;
     }
-    let candidate = if let Some(rest) = path_part.strip_prefix("~/") {
-        dirs::home_dir()?.join(rest)
+    let cwd_path = Path::new(cwd);
+    let (candidate, rel_key) = if let Some(rest) = path_part.strip_prefix("~/") {
+        let abs = dirs::home_dir()?.join(rest);
+        let rel = abs.strip_prefix(cwd_path).ok().map(normalize_rel_path);
+        (abs, rel)
     } else {
         let p = Path::new(path_part);
-        if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) }
+        if p.is_absolute() {
+            let rel = p.strip_prefix(cwd_path).ok().map(normalize_rel_path);
+            (p.to_path_buf(), rel)
+        } else {
+            let trimmed = path_part.trim_start_matches("./");
+            let abs = cwd_path.join(trimmed);
+            let rel = (!trimmed.starts_with("../") && trimmed != "..").then(|| trimmed.to_owned());
+            (abs, rel)
+        }
     };
+    Some((candidate, rel_key, line, col))
+}
+
+fn normalize_rel_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.trim_start_matches("./").to_owned()
+}
+
+/// Splits optional `:line`, `:line:col`, `:line-end`, or `#Lline` off `raw`
+/// and resolves it against `cwd`, returning `Some` only if the file exists.
+pub(super) fn parse_file_target(raw: &str, cwd: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+    let (candidate, _rel, line, col) = parse_file_target_parts(raw, cwd)?;
     candidate.is_file().then_some((candidate, line, col))
+}
+
+const WORKSPACE_PATH_TTL: Duration = Duration::from_secs(15);
+const MAX_EXTRA_PATH_PROBES: usize = 64;
+
+struct CachedWorkspacePaths {
+    rel_files: Arc<HashSet<String>>,
+    extra_files: Arc<HashMap<PathBuf, bool>>,
+    probing: HashSet<PathBuf>,
+    fetched_at: Instant,
+    refreshing: bool,
+    ready: bool,
+    rev: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct WorkspacePathSnapshot {
+    rel_files: Arc<HashSet<String>>,
+    extra_files: Arc<HashMap<PathBuf, bool>>,
+    ready: bool,
+    rev: u64,
+}
+
+#[cfg(test)]
+impl WorkspacePathSnapshot {
+    pub(super) fn for_test(rel_files: impl IntoIterator<Item = &'static str>, rev: u64) -> Self {
+        Self {
+            rel_files: Arc::new(rel_files.into_iter().map(str::to_owned).collect()),
+            extra_files: Arc::new(HashMap::new()),
+            ready: true,
+            rev,
+        }
+    }
+}
+
+impl Default for WorkspacePathSnapshot {
+    fn default() -> Self {
+        Self {
+            rel_files: Arc::new(HashSet::new()),
+            extra_files: Arc::new(HashMap::new()),
+            ready: false,
+            rev: 0,
+        }
+    }
+}
+
+fn workspace_path_cache() -> &'static std::sync::Mutex<HashMap<String, CachedWorkspacePaths>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, CachedWorkspacePaths>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn snapshot_workspace_paths(cwd: &str) -> WorkspacePathSnapshot {
+    let cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match cache.get(cwd) {
+        Some(entry) => WorkspacePathSnapshot {
+            rel_files: entry.rel_files.clone(),
+            extra_files: entry.extra_files.clone(),
+            ready: entry.ready,
+            rev: entry.rev,
+        },
+        None => WorkspacePathSnapshot::default(),
+    }
+}
+
+/// Ensures the workspace file index for `cwd` is populated off the UI thread.
+/// Bumps `rev` when the background `crate::files::list` finishes.
+pub(super) fn warm_workspace_paths(cwd: &str, rev: Signal<u64>) {
+    if cwd.is_empty() {
+        return;
+    }
+    let needs_fetch = {
+        let mut cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(cwd.to_owned()).or_insert_with(|| CachedWorkspacePaths {
+            rel_files: Arc::new(HashSet::new()),
+            extra_files: Arc::new(HashMap::new()),
+            probing: HashSet::new(),
+            fetched_at: Instant::now() - WORKSPACE_PATH_TTL,
+            refreshing: false,
+            ready: false,
+            rev: 0,
+        });
+        if !entry.refreshing && (!entry.ready || entry.fetched_at.elapsed() >= WORKSPACE_PATH_TTL) {
+            entry.refreshing = true;
+            true
+        } else {
+            false
+        }
+    };
+    if !needs_fetch {
+        return;
+    }
+    let cwd_owned = cwd.to_owned();
+    spawn_root(async move {
+        let dir = cwd_owned.clone();
+        let files = git::off_thread(move || crate::files::list(&dir)).await;
+        let set: HashSet<String> = files.into_iter().collect();
+        {
+            let mut cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = cache.entry(cwd_owned).or_insert_with(|| CachedWorkspacePaths {
+                rel_files: Arc::new(HashSet::new()),
+                extra_files: Arc::new(HashMap::new()),
+                probing: HashSet::new(),
+                fetched_at: Instant::now(),
+                refreshing: false,
+                ready: false,
+                rev: 0,
+            });
+            entry.rel_files = Arc::new(set);
+            entry.fetched_at = Instant::now();
+            entry.refreshing = false;
+            entry.ready = true;
+            entry.rev = entry.rev.wrapping_add(1);
+        }
+        rev.update(|n| *n = n.wrapping_add(1));
+    });
+}
+
+/// Marks `cwd`'s workspace path index stale (e.g. after `FileModified` or an
+/// `Edit`/`Write` tool finishes) and triggers an asynchronous refresh.
+pub(super) fn invalidate_workspace_paths(cwd: &str, rev: Signal<u64>) {
+    if cwd.is_empty() {
+        return;
+    }
+    {
+        let mut cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get_mut(cwd) {
+            entry.fetched_at = Instant::now() - WORKSPACE_PATH_TTL;
+            entry.extra_files = Arc::new(HashMap::new());
+            entry.probing.clear();
+        }
+    }
+    warm_workspace_paths(cwd, rev);
+}
+
+fn queue_extra_path_probe(cwd: &str, candidate: PathBuf, rev: Signal<u64>) {
+    let should_probe = {
+        let mut cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(cwd.to_owned()).or_insert_with(|| CachedWorkspacePaths {
+            rel_files: Arc::new(HashSet::new()),
+            extra_files: Arc::new(HashMap::new()),
+            probing: HashSet::new(),
+            fetched_at: Instant::now() - WORKSPACE_PATH_TTL,
+            refreshing: false,
+            ready: false,
+            rev: 0,
+        });
+        if entry.extra_files.len() + entry.probing.len() >= MAX_EXTRA_PATH_PROBES
+            || entry.extra_files.contains_key(&candidate)
+            || !entry.probing.insert(candidate.clone())
+        {
+            false
+        } else {
+            true
+        }
+    };
+    if !should_probe {
+        return;
+    }
+    let cwd_owned = cwd.to_owned();
+    spawn_root(async move {
+        let check = candidate.clone();
+        let exists = git::off_thread(move || check.is_file()).await;
+        {
+            let mut cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get_mut(&cwd_owned) {
+                entry.probing.remove(&candidate);
+                let mut next = (*entry.extra_files).clone();
+                next.insert(candidate, exists);
+                entry.extra_files = Arc::new(next);
+                if exists {
+                    entry.rev = entry.rev.wrapping_add(1);
+                }
+            }
+        }
+        if exists {
+            rev.update(|n| *n = n.wrapping_add(1));
+        }
+    });
+}
+
+/// Resolves a candidate file reference strictly from `snap` (zero filesystem
+/// syscalls on the UI thread). Uncached external/untracked paths are queued for
+/// background verification.
+pub(super) fn resolve_file_target_cached(
+    raw: &str,
+    cwd: &str,
+    snap: &WorkspacePathSnapshot,
+    probe_rev: Option<Signal<u64>>,
+) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+    let (candidate, rel_key, line, col) = parse_file_target_parts(raw, cwd)?;
+    if let Some(ref rel) = rel_key {
+        if snap.rel_files.contains(rel) {
+            return Some((candidate, line, col));
+        }
+        if !snap.ready {
+            return None;
+        }
+    }
+    if let Some(&exists) = snap.extra_files.get(&candidate) {
+        return exists.then_some((candidate, line, col));
+    }
+    if let Some(rev) = probe_rev {
+        queue_extra_path_probe(cwd, candidate, rev);
+    }
+    None
+}
+
+/// Incremental, line-memoized file linkifier for streaming Markdown views.
+/// Completed lines are linkified once (using the non-blocking workspace cache)
+/// and cached; while `streaming == true`, the trailing incomplete line is
+/// emitted verbatim until terminated by `\n` or stream completion.
+#[derive(Default)]
+pub(super) struct LinkifyMemo {
+    last_input: String,
+    last_rev: u64,
+    last_streaming: bool,
+    finalized_bytes: usize,
+    prefix_out: String,
+    fence_at_finalized: Option<(char, usize)>,
+    last_output: SharedString,
+}
+
+impl LinkifyMemo {
+    pub(super) fn linkify_cached(
+        &mut self,
+        markdown: &str,
+        cwd: &str,
+        streaming: bool,
+        rev: Signal<u64>,
+    ) -> SharedString {
+        let snap = snapshot_workspace_paths(cwd);
+        self.linkify_with_snapshot(markdown, cwd, streaming, &snap, Some(rev))
+    }
+
+    pub(super) fn linkify_with_snapshot(
+        &mut self,
+        markdown: &str,
+        cwd: &str,
+        streaming: bool,
+        snap: &WorkspacePathSnapshot,
+        probe_rev: Option<Signal<u64>>,
+    ) -> SharedString {
+        if cwd.is_empty() || markdown.is_empty() {
+            self.last_input.clear();
+            self.finalized_bytes = 0;
+            self.prefix_out.clear();
+            self.fence_at_finalized = None;
+            self.last_rev = snap.rev;
+            self.last_streaming = streaming;
+            self.last_output = SharedString::from(markdown.to_owned());
+            return self.last_output.clone();
+        }
+        if markdown == self.last_input && snap.rev == self.last_rev && streaming == self.last_streaming {
+            return self.last_output.clone();
+        }
+        let prefix_valid = snap.rev == self.last_rev
+            && self.finalized_bytes <= markdown.len()
+            && self.finalized_bytes <= self.last_input.len()
+            && markdown.as_bytes()[..self.finalized_bytes] == self.last_input.as_bytes()[..self.finalized_bytes];
+        if !prefix_valid {
+            self.finalized_bytes = 0;
+            self.prefix_out.clear();
+            self.fence_at_finalized = None;
+        }
+
+        let tail = &markdown[self.finalized_bytes..];
+        let mut pending_incomplete: Option<&str> = None;
+        for segment in tail.split_inclusive('\n') {
+            if streaming && !segment.ends_with('\n') {
+                pending_incomplete = Some(segment);
+                break;
+            }
+            linkify_segment_with(segment, &mut self.fence_at_finalized, &mut self.prefix_out, |raw| {
+                resolve_file_target_cached(raw, cwd, snap, probe_rev)
+            });
+            self.finalized_bytes += segment.len();
+        }
+
+        let out = match pending_incomplete {
+            Some(rem) => {
+                let mut combined = String::with_capacity(self.prefix_out.len() + rem.len());
+                combined.push_str(&self.prefix_out);
+                combined.push_str(rem);
+                SharedString::from(combined)
+            }
+            None => SharedString::from(self.prefix_out.clone()),
+        };
+
+        self.last_input.clear();
+        self.last_input.push_str(markdown);
+        self.last_rev = snap.rev;
+        self.last_streaming = streaming;
+        self.last_output = out.clone();
+        out
+    }
 }
 
 pub(super) fn split_line_col(s: &str) -> (&str, Option<u32>, Option<u32>) {
@@ -681,6 +1057,7 @@ pub(super) fn extract_file_from_title(title: &str, cwd: &str) -> Option<(PathBuf
 /// Rewrites existing workspace file references (both `` `path` `` and bare `path`)
 /// outside fenced code blocks and existing Markdown links into clickable
 /// `rivet-file://` links so `TextView` renders them underlined and colored.
+#[cfg(test)]
 pub(super) fn linkify_files(markdown: &str, cwd: &str) -> String {
     if cwd.is_empty() || markdown.is_empty() {
         return markdown.to_owned();
@@ -689,37 +1066,50 @@ pub(super) fn linkify_files(markdown: &str, cwd: &str) -> String {
     let mut fence: Option<(char, usize)> = None;
 
     for segment in markdown.split_inclusive('\n') {
-        let (line, nl) = match segment.strip_suffix('\n') {
-            Some(l) => (l, "\n"),
-            None => (segment, ""),
-        };
-        let trimmed = line.trim_start();
-        if let Some((fc, flen)) = fence {
-            out.push_str(line);
-            out.push_str(nl);
-            let count = trimmed.chars().take_while(|c| *c == fc).count();
-            if count >= flen && trimmed[count * fc.len_utf8()..].trim().is_empty() {
-                fence = None;
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fc = trimmed.chars().next().unwrap();
-            let count = trimmed.chars().take_while(|c| *c == fc).count();
-            if count >= 3 {
-                fence = Some((fc, count));
-                out.push_str(line);
-                out.push_str(nl);
-                continue;
-            }
-        }
-        linkify_line(line, cwd, &mut out);
-        out.push_str(nl);
+        linkify_segment_with(segment, &mut fence, &mut out, |raw| parse_file_target(raw, cwd));
     }
     out
 }
 
-pub(super) fn linkify_line(line: &str, cwd: &str, out: &mut String) {
+fn linkify_segment_with(
+    segment: &str,
+    fence: &mut Option<(char, usize)>,
+    out: &mut String,
+    resolve: impl Fn(&str) -> Option<(PathBuf, Option<u32>, Option<u32>)>,
+) {
+    let (line, nl) = match segment.strip_suffix('\n') {
+        Some(l) => (l, "\n"),
+        None => (segment, ""),
+    };
+    let trimmed = line.trim_start();
+    if let Some((fc, flen)) = *fence {
+        out.push_str(line);
+        out.push_str(nl);
+        let count = trimmed.chars().take_while(|c| *c == fc).count();
+        if count >= flen && trimmed[count * fc.len_utf8()..].trim().is_empty() {
+            *fence = None;
+        }
+        return;
+    }
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        let fc = trimmed.chars().next().unwrap();
+        let count = trimmed.chars().take_while(|c| *c == fc).count();
+        if count >= 3 {
+            *fence = Some((fc, count));
+            out.push_str(line);
+            out.push_str(nl);
+            return;
+        }
+    }
+    linkify_line_with(line, out, resolve);
+    out.push_str(nl);
+}
+
+fn linkify_line_with(
+    line: &str,
+    out: &mut String,
+    resolve: impl Fn(&str) -> Option<(PathBuf, Option<u32>, Option<u32>)>,
+) {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -747,7 +1137,7 @@ pub(super) fn linkify_line(line: &str, cwd: &str, out: &mut String) {
                     let end = start + rel_end;
                     let inner = &line[start..end];
                     if ticks == 1 {
-                        if let Some((abs, l, c)) = parse_file_target(inner, cwd) {
+                        if let Some((abs, l, c)) = resolve(inner) {
                             let url = encode_file_url(&abs, l, c);
                             out.push('[');
                             out.push_str(inner);
@@ -775,7 +1165,7 @@ pub(super) fn linkify_line(line: &str, cwd: &str, out: &mut String) {
                 let core = raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '!' | '?' | ':'));
                 let suffix = &raw[core.len()..];
                 if !core.is_empty() && !core.contains("://") && !core.contains('@') {
-                    if let Some((abs, l, c)) = parse_file_target(core, cwd) {
+                    if let Some((abs, l, c)) = resolve(core) {
                         let url = encode_file_url(&abs, l, c);
                         out.push('[');
                         out.push_str(core);

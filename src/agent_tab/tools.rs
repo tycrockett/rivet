@@ -451,6 +451,7 @@ pub(super) fn tool_group_row(
     group: ToolGroupSignals,
     active_todo: Signal<Option<ToolSignals>>,
     superseded_todos: Signal<HashSet<u64>>,
+    path_cache_rev: Signal<u64>,
 ) -> AnyElement {
     let has_visible = computed(move || {
         let active = active_todo.get();
@@ -481,7 +482,9 @@ pub(super) fn tool_group_row(
                             })
                         },
                         |t| t.key,
-                        move |item, _| tool_item(shell, item_cwd.clone(), item.get_untracked(), group.selected),
+                        move |item, _| {
+                            tool_item(shell, item_cwd.clone(), item.get_untracked(), group.selected, path_cache_rev)
+                        },
                     )),
             )
             .child(dynamic(move || {
@@ -497,12 +500,18 @@ pub(super) fn tool_group_row(
     .into_element()
 }
 
-pub(super) fn tool_item(shell: Shell, cwd: String, tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoElement {
+pub(super) fn tool_item(
+    shell: Shell,
+    cwd: String,
+    tool: ToolSignals,
+    selected: Signal<Option<u64>>,
+    path_cache_rev: Signal<u64>,
+) -> impl IntoElement {
     let icon = computed(move || tool_icon_of(tool));
     dynamic(move || {
         let ic = icon.get();
         if ic.is_subagent() {
-            tool_subagent_card(shell, cwd.clone(), tool).into_element()
+            tool_subagent_card(shell, cwd.clone(), tool, path_cache_rev).into_element()
         } else if ic.is_todo() {
             tool_todo_card(tool).into_element()
         } else if ic.is_job() {
@@ -518,7 +527,12 @@ pub(super) fn tool_item(shell: Shell, cwd: String, tool: ToolSignals, selected: 
 /// branch rail, circular bot avatar with orbital activity ring, identity/model
 /// metadata pills, proportional prose brief, collapsed reply preview, and
 /// native Markdown output drawer with clickable file links.
-pub(super) fn tool_subagent_card(shell: Shell, cwd: String, tool: ToolSignals) -> impl IntoElement {
+pub(super) fn tool_subagent_card(
+    shell: Shell,
+    cwd: String,
+    tool: ToolSignals,
+    path_cache_rev: Signal<u64>,
+) -> impl IntoElement {
     let is_expanded = move || tool.expanded.get();
     let toggle = move || tool.expanded.update(|open| *open = !*open);
 
@@ -849,11 +863,21 @@ pub(super) fn tool_subagent_card(shell: Shell, cwd: String, tool: ToolSignals) -
                                         .text_color(faint()),
                                 )
                                 .child(
-                                    scroll().max_h(px(320.0)).child(
+                                    scroll().max_h(px(320.0)).child({
+                                        warm_workspace_paths(&link_cwd, path_cache_rev);
+                                        let memo = Rc::new(RefCell::new(LinkifyMemo::default()));
                                         text_view()
                                             .w_full()
                                             .markdown(move || {
-                                                Some(SharedString::from(linkify_files(&tool.output.get(), &link_cwd)))
+                                                let _rev = path_cache_rev.get();
+                                                let is_streaming = job_is_running(tool.status.get());
+                                                let raw = tool.output.get();
+                                                Some(memo.borrow_mut().linkify_cached(
+                                                    &raw,
+                                                    &link_cwd,
+                                                    is_streaming,
+                                                    path_cache_rev,
+                                                ))
                                             })
                                             .styles(move || subagent_markdown_styles(shell))
                                             .options(move || MarkdownOptions {
@@ -866,8 +890,8 @@ pub(super) fn tool_subagent_card(shell: Shell, cwd: String, tool: ToolSignals) -
                                             ])
                                             .on_link_press(move |ev: &TextViewLinkPressEvent| {
                                                 handle_link_press(shell, &press_cwd, ev.url.as_ref());
-                                            }),
-                                    ),
+                                            })
+                                    }),
                                 )
                                 .into_element(),
                         )

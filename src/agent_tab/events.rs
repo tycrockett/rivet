@@ -579,6 +579,7 @@ pub fn start(
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                path_cache_rev: owner.run(|| signal(0)),
                 usage,
                 applied_default_mode,
                 commands,
@@ -650,6 +651,7 @@ pub fn start(
                         plan: owner.run(|| signal(Vec::new())),
                         activity_status: owner.run(|| signal(None)),
                         last_turn_usage: Rc::new(RefCell::new(None)),
+                        path_cache_rev: owner.run(|| signal(0)),
                         usage,
                         applied_default_mode,
                         commands,
@@ -767,6 +769,7 @@ pub fn attach(
         plan: owner.run(|| signal(Vec::new())),
         activity_status: owner.run(|| signal(None)),
         last_turn_usage: Rc::new(RefCell::new(None)),
+        path_cache_rev: owner.run(|| signal(0)),
         usage,
         // Don't override whatever mode the live session is already running in.
         applied_default_mode: Rc::new(Cell::new(snapshot.status != DaemonStatus::Starting)),
@@ -1858,6 +1861,11 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             }
             if terminal_status {
                 prune_permissions_for_tool(shell, id, live, &patch.id);
+                if let Some(tool) = live.tool_calls.borrow().get(&patch.id).copied() {
+                    if matches!(tool_icon_untracked(tool), ToolIcon::Edit | ToolIcon::Write) {
+                        invalidate_workspace_paths(&live.cwd, live.path_cache_rev);
+                    }
+                }
             }
         }
         AcpEvent::PermissionRequest(mut req) => {
@@ -1983,6 +1991,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             }
         }
         AcpEvent::FileModified { path } => {
+            invalidate_workspace_paths(&live.cwd, live.path_cache_rev);
             if let Some(cwd) = shell.agents.with_untracked(|list| {
                 list.iter().find(|a| a.id == id).map(|a| a.cwd.clone())
             }) {
