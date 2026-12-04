@@ -72,6 +72,7 @@ pub fn App() -> impl IntoElement {
     notes::provide(shell);
     outage::provide(shell);
     group_memory::provide(shell);
+    mcp::config::provide();
     mcp::start(shell);
     let hints = hints::provide();
     let pr = pr_bar::provide(shell);

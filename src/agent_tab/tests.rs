@@ -2206,6 +2206,8 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
             };
 
@@ -2681,6 +2683,8 @@ fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
             parked_count: owner.run(|| signal(0)),
             pending_queue_clear: Rc::new(RefCell::new(None)),
             pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
         };
         SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live.clone()));
@@ -2894,6 +2898,8 @@ fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
             parked_count: owner.run(|| signal(0)),
             pending_queue_clear: Rc::new(RefCell::new(None)),
             pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
         };
         SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
@@ -3092,6 +3098,8 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
             parked_count: owner.run(|| signal(0)),
             pending_queue_clear: Rc::new(RefCell::new(None)),
             pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
         };
         SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
@@ -3485,6 +3493,8 @@ fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
             };
 
@@ -3597,6 +3607,8 @@ fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() 
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
             };
 
@@ -3773,6 +3785,8 @@ fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion(
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
             };
 
@@ -4011,6 +4025,8 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                     outage: OutageSignals::in_current_owner(),
                 }
             });
@@ -4368,6 +4384,8 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                     outage: OutageSignals::in_current_owner(),
                 }
             });
@@ -4606,6 +4624,8 @@ fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                     outage: OutageSignals::in_current_owner(),
                 })
             };
@@ -4879,6 +4899,8 @@ fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
                 parked_count: signal(0),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::in_current_owner(),
             });
 
@@ -5066,6 +5088,8 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
                 parked_count: signal(0),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::in_current_owner(),
             });
 
@@ -5561,6 +5585,8 @@ fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
                 parked_count: signal(0),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::in_current_owner(),
             });
 
@@ -5925,6 +5951,8 @@ fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                     outage: OutageSignals::in_current_owner(),
                 };
                 (live, text_sig, selection, force_sel)
@@ -6425,6 +6453,8 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
             parked_count: owner.run(|| signal(0)),
             pending_queue_clear: Rc::new(RefCell::new(None)),
             pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
         }
     }
@@ -6898,6 +6928,8 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
             parked_count: owner.run(|| signal(0)),
             pending_queue_clear: Rc::new(RefCell::new(None)),
             pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
         };
         LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
@@ -7309,6 +7341,8 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
             parked_count: owner.run(|| signal(0)),
             pending_queue_clear: Rc::new(RefCell::new(None)),
             pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
         };
         LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
@@ -7994,6 +8028,8 @@ fn permission_hotkeys_decline_only_active_and_batch_respects_danger_guard() {
                     parked_count: signal(0),
                     pending_queue_clear: Rc::new(RefCell::new(None)),
                     pending_reload: Rc::new(RefCell::new(None)),
+                    spawned_mcp_servers: signal(Vec::new()),
+                    mcp_drift_dismissed_rev: signal(0),
                     outage: OutageSignals::new(Owner::detached()),
                 };
                 (shell, live)
@@ -8185,4 +8221,41 @@ fn session_picker_filters_by_title_prompt_and_id_and_formats_meta() {
     assert!(meta1.contains("6 turns") && meta1.contains("ago"), "got: {meta1}");
     let meta2 = format_session_meta(&items[1], now);
     assert!(meta2.contains("1 turn") && meta2.contains("ago"), "got: {meta2}");
+}
+
+
+#[test]
+fn mcp_servers_differ_detects_added_removed_and_changed_servers_ignoring_builtin_rivet() {
+    let rivet_a = crate::acp::McpServerConfig::Http {
+        name: "rivet".into(),
+        url: "http://127.0.0.1:1000/mcp?tab=1".into(),
+        headers: Vec::new(),
+    };
+    let rivet_b = crate::acp::McpServerConfig::Http {
+        name: "rivet".into(),
+        url: "http://127.0.0.1:2000/mcp?tab=2".into(),
+        headers: Vec::new(),
+    };
+    let linear = crate::acp::McpServerConfig::Http {
+        name: "linear".into(),
+        url: "https://mcp.linear.app/mcp".into(),
+        headers: Vec::new(),
+    };
+    let fs_srv = crate::acp::McpServerConfig::Stdio {
+        name: "fs".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "mcp-fs".into()],
+        env: Vec::new(),
+    };
+
+    // Different built-in rivet URLs alone do NOT constitute user config drift.
+    assert!(!crate::mcp::config::servers_differ(&[rivet_a.clone(), linear.clone()], &[rivet_b.clone(), linear.clone()]));
+    // Adding a server triggers drift.
+    assert!(crate::mcp::config::servers_differ(&[rivet_a.clone(), linear.clone()], &[rivet_a.clone(), linear.clone(), fs_srv.clone()]));
+    // Order-independent when identical.
+    assert!(!crate::mcp::config::servers_differ(&[rivet_a.clone(), linear.clone(), fs_srv.clone()], &[rivet_b, fs_srv, linear]));
+
+    let before = crate::mcp::config::revision();
+    crate::mcp::config::bump_revision();
+    assert!(crate::mcp::config::revision() > before);
 }

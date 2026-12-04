@@ -365,6 +365,10 @@ struct LiveAgent {
     pending_queue_clear: Rc<RefCell<Option<PathBuf>>>,
     /// Active `@rivet/reload` (or resume) transition waiting for the replacement subprocess to replay or reach `Ready`.
     pending_reload: Rc<RefCell<Option<PendingReload>>>,
+    /// Snapshot of MCP servers passed when this session was spawned/reloaded (#13).
+    spawned_mcp_servers: Signal<Vec<crate::acp::McpServerConfig>>,
+    /// `mcp::config::tracked_rev()` value at which the drift banner was dismissed.
+    mcp_drift_dismissed_rev: Signal<u64>,
     /// Outage, retry, and unresponsive-model tracking signals for this ACP session.
     outage: OutageSignals,
 }

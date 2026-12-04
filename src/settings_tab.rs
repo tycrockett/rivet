@@ -331,6 +331,7 @@ fn acp_mcp_editor(shell: Shell) -> impl IntoElement {
         )
         .child(dynamic(move || {
             let _ = rev.get();
+            let _ = mcp::config::tracked_rev();
             let servers = mcp::config::load();
             if servers.is_empty() {
                 return None;

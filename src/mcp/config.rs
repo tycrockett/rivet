@@ -6,8 +6,14 @@ use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
+use nsh_core::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -16,6 +22,102 @@ use crate::{
 };
 
 pub const FILE: &str = "mcp.json";
+
+static MCP_CONFIG_ATOM_REV: AtomicU64 = AtomicU64::new(1);
+
+/// Reactive context signal bumped whenever `mcp.json` changes on disk or via
+/// Rivet's own config helpers.
+#[derive(Clone, Copy)]
+pub struct McpConfigRev(pub Signal<u64>);
+
+/// Bumps the global MCP config revision immediately (called after local saves).
+pub fn bump_revision() {
+    MCP_CONFIG_ATOM_REV.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns the current atomic MCP config revision without requiring a reactive context.
+pub fn revision() -> u64 {
+    MCP_CONFIG_ATOM_REV.load(Ordering::Relaxed)
+}
+
+/// Reads the current reactive MCP config revision (subscribing the caller when
+/// inside the app reactive context).
+pub fn tracked_rev() -> u64 {
+    if let Some(ctx) = use_context::<McpConfigRev>() {
+        ctx.0.get()
+    } else {
+        revision()
+    }
+}
+
+fn is_mcp_config_event(event: &notify::Event) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
+    if event.kind.is_access() {
+        return false;
+    }
+    event.paths.is_empty()
+        || event.paths.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == FILE || n == "mcp.json.tmp")
+        })
+}
+
+/// Starts a `NonRecursive` `notify` watcher on `settings::data_dir()` and
+/// provides [`McpConfigRev`] so Settings and open Agent tabs react to live
+/// `mcp.json` changes (including atomic rename saves).
+pub fn provide() {
+    let rev = signal(MCP_CONFIG_ATOM_REV.load(Ordering::Relaxed));
+    provide_context(McpConfigRev(rev));
+    if cfg!(test) {
+        return;
+    }
+    spawn(async move {
+        use notify::Watcher;
+        let dir = settings::data_dir();
+        let _ = fs::create_dir_all(&dir);
+        let watched_rev = Arc::new(AtomicU64::new(MCP_CONFIG_ATOM_REV.load(Ordering::Relaxed)));
+        let cb_rev = watched_rev.clone();
+        let _watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else { return };
+            if is_mcp_config_event(&ev) {
+                let next = MCP_CONFIG_ATOM_REV.fetch_add(1, Ordering::Relaxed) + 1;
+                cb_rev.store(next, Ordering::Relaxed);
+            }
+        })
+        .and_then(|mut w| {
+            w.watch(&dir, notify::RecursiveMode::NonRecursive)?;
+            Ok(w)
+        })
+        .ok();
+        let mut last_seen = rev.get_untracked();
+        loop {
+            timer(Duration::from_millis(500)).await;
+            let cur = MCP_CONFIG_ATOM_REV.load(Ordering::Relaxed).max(watched_rev.load(Ordering::Relaxed));
+            if cur != last_seen {
+                last_seen = cur;
+                rev.set(cur);
+            }
+        }
+    });
+}
+
+/// Returns whether the effective MCP server list on disk differs from the
+/// servers a running ACP session was spawned with.
+pub fn servers_differ(spawned: &[McpServerConfig], current: &[McpServerConfig]) -> bool {
+    let normalize = |list: &[McpServerConfig]| -> Vec<McpServerConfig> {
+        let mut out: Vec<McpServerConfig> = list
+            .iter()
+            .filter(|s| s.name() != "rivet")
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.name().cmp(b.name()));
+        out
+    };
+    normalize(spawned) != normalize(current)
+}
 
 /// One configured MCP server entry read from `mcp.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +326,7 @@ fn write_root_object(config_path: &Path, root: &Map<String, Value>) -> Result<()
     let tmp = config_path.with_extension("json.tmp");
     fs::write(&tmp, text).map_err(|e| format!("Could not write {FILE}: {e}"))?;
     fs::rename(&tmp, config_path).map_err(|e| format!("Could not save {FILE}: {e}"))?;
+    bump_revision();
     Ok(())
 }
 

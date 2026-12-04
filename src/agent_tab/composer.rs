@@ -2029,6 +2029,92 @@ pub(super) fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedS
 }
 
 
+/// Dismissible config-change banner shown above the composer when `mcp.json` on
+/// disk diverges from the MCP servers this ACP session was spawned with (#13).
+pub(super) fn mcp_drift_banner(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
+    let spawned_sig = live.spawned_mcp_servers;
+    let dismissed_rev = live.mcp_drift_dismissed_rev;
+    let status = live.status;
+    let harness = live.harness.clone();
+    dynamic(move || {
+        if matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited) {
+            return None;
+        }
+        let rev = crate::mcp::config::tracked_rev();
+        if dismissed_rev.get() == rev {
+            return None;
+        }
+        let spawned = spawned_sig.get();
+        let disk = mcp_servers_for_tab(id, &harness);
+        if !crate::mcp::config::servers_differ(&spawned, &disk) {
+            return None;
+        }
+        let live_reload = live.clone();
+        Some(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(RADIUS))
+                .bg(rgba(0x00000059))
+                .border_1()
+                .border_color(rgba(0xffffff14))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(warning()).flex_shrink_0())
+                        .child(
+                            text("MCP config changed — reload session to apply")
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_size(px(11.5))
+                                .text_color(muted()),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            view()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(rgba(0xffffff14))
+                                .hover(|s| s.bg(rgba(0xffffff24)))
+                                .cursor_pointer()
+                                .on_press(move || reload_session(shell, id, &live_reload, None))
+                                .child(
+                                    text("Reload")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(FG)),
+                                ),
+                        )
+                        .child(
+                            text("×")
+                                .px_1()
+                                .text_size(px(12.0))
+                                .text_color(faint())
+                                .hover(|s| s.text_color(rgb(FG)))
+                                .cursor_pointer()
+                                .on_press(move || dismissed_rev.set(rev)),
+                        ),
+                ),
+        )
+    })
+}
+
 pub(super) fn composer(
     shell: Shell,
     id: u64,
@@ -2052,11 +2138,15 @@ pub(super) fn composer(
     let usage = live.usage;
     let mode_menu_open = signal(false);
     let model_menu_open = signal(false);
+    let mcp_menu_open = signal(false);
     let active_config_menu: Signal<Option<String>> = signal(None);
     let popover_cursor = signal(0_usize);
     let model_filter = signal(String::new());
     let any_popover_open = computed(move || {
-        mode_menu_open.get() || model_menu_open.get() || active_config_menu.with(Option::is_some)
+        mode_menu_open.get()
+            || model_menu_open.get()
+            || mcp_menu_open.get()
+            || active_config_menu.with(Option::is_some)
     });
     let segments = live.composer_segments;
     let attachments = live.attachments;
@@ -2457,6 +2547,7 @@ pub(super) fn composer(
             } else if any_popover_open.get_untracked() {
                 mode_menu_open.set(false);
                 model_menu_open.set(false);
+                mcp_menu_open.set(false);
                 active_config_menu.set(None);
                 model_filter.set(String::new());
             } else if let Some(m) = open.get_untracked() {
@@ -2561,6 +2652,7 @@ pub(super) fn composer(
     let config_pick_live = live.clone();
     let cycle_mode_live = live.clone();
     let history_chip_live = live.clone();
+    let mcp_popover_live = live.clone();
     let seg_ctx = ComposerCtx {
         shell,
         id,
@@ -2852,6 +2944,7 @@ pub(super) fn composer(
             on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
                 mode_menu_open.set(false);
                 model_menu_open.set(false);
+                mcp_menu_open.set(false);
                 active_config_menu.set(None);
                 model_filter.set(String::new());
             });
@@ -3377,6 +3470,173 @@ pub(super) fn composer(
                     })),
                 )
         }))
+        .child(when(move || mcp_menu_open.get() && open.get().is_none(), move || {
+            let live_mcp = mcp_popover_live.clone();
+            let harness_mcp = live_mcp.harness.clone();
+            let spawned_sig = live_mcp.spawned_mcp_servers;
+            view()
+                .absolute()
+                .bottom(move || px(composer_h.get() + 6.0))
+                .left_0()
+                .right_0()
+                .max_w(px(400.0))
+                .rounded(px(RADIUS))
+                .overflow_hidden()
+                .bg(move || ui_theme().popover)
+                .border_1()
+                .border_color(move || ui_theme().border)
+                .child(dynamic(move || {
+                    let _rev = crate::mcp::config::tracked_rev();
+                    let spawned = spawned_sig.get();
+                    let disk = mcp_servers_for_tab(id, &harness_mcp);
+                    let has_drift = crate::mcp::config::servers_differ(&spawned, &disk);
+                    let configured = crate::mcp::config::load();
+                    let live_reload = live_mcp.clone();
+                    let open_cwd = live_mcp.cwd.clone();
+                    let mut col = view().w_full();
+                    col = col.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py(px(7.0))
+                            .border_b_1()
+                            .border_color(move || ui_theme().border)
+                            .child(
+                                text(format!("MCP servers ({} active)", spawned.len()))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(FG)),
+                            )
+                            .child(
+                                text("Open mcp.json")
+                                    .text_size(px(10.0))
+                                    .text_color(move || Hsla::from(rgb(theme::current().vars.info)))
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        mcp_menu_open.set(false);
+                                        if let Ok(path) = crate::mcp::config::ensure_file() {
+                                            shell.open_editable(
+                                                open_cwd.clone(),
+                                                path.to_string_lossy().into_owned(),
+                                            );
+                                        }
+                                    }),
+                            ),
+                    );
+                    // Built-in Rivet server row.
+                    col = col.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py(px(6.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(success()))
+                                    .child(text("rivet").text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(FG)))
+                                    .child(text("built-in").text_size(px(9.5)).text_color(faint())),
+                            )
+                            .child(text("http").font_family(terminals::font_family()).text_size(px(9.5)).text_color(faint())),
+                    );
+                    for entry in configured {
+                        let name = entry.name.clone();
+                        let name_toggle = entry.name.clone();
+                        let enabled = entry.enabled;
+                        let is_spawned = spawned.iter().any(|s| s.name() == entry.name);
+                        let pending = enabled != is_spawned;
+                        let transport = entry.config.transport_label();
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .px_3()
+                                .py(px(6.0))
+                                .hover(|s| s.bg(rgba(0xffffff0f)))
+                                .cursor_pointer()
+                                .on_press_down(move || {
+                                    let _ = crate::mcp::config::set_enabled(&name_toggle, !enabled);
+                                })
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            view()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(if enabled { success() } else { faint() }),
+                                        )
+                                        .child(
+                                            text(name)
+                                                .min_w(px(0.0))
+                                                .number_of_lines(1)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if enabled { rgb(FG) } else { faint() }),
+                                        )
+                                        .child(when(move || pending, move || {
+                                            text("pending reload")
+                                                .text_size(px(9.5))
+                                                .text_color(warning())
+                                        })),
+                                )
+                                .child(
+                                    text(transport)
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(9.5))
+                                        .text_color(faint()),
+                                ),
+                        );
+                    }
+                    if has_drift {
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(move || ui_theme().border)
+                                .px_3()
+                                .py(px(6.0))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .items_center()
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(0xffffff16))
+                                        .hover(|s| s.bg(rgba(0xffffff24)))
+                                        .cursor_pointer()
+                                        .on_press_down(move || {
+                                            mcp_menu_open.set(false);
+                                            reload_session(shell, id, &live_reload, None);
+                                        })
+                                        .child(
+                                            text("Reload session to apply MCP changes")
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(FG)),
+                                        ),
+                                ),
+                        );
+                    }
+                    Some(col)
+                }))
+        }))
         .child(when(move || open.get().is_some(), move || {
             let items = move || open.get().map(|m| m.items).unwrap_or_default();
             let accept_menu = accept_for_menu.clone();
@@ -3541,6 +3801,7 @@ pub(super) fn composer(
                                             if enabled {
                                                 let opening = !model_menu_open.get_untracked();
                                                 mode_menu_open.set(false);
+                                                mcp_menu_open.set(false);
                                                 active_config_menu.set(None);
                                                 model_filter.set(String::new());
                                                 if opening {
@@ -3593,6 +3854,7 @@ pub(super) fn composer(
                                         if enabled {
                                             let opening = !mode_menu_open.get_untracked();
                                             model_menu_open.set(false);
+                                            mcp_menu_open.set(false);
                                             active_config_menu.set(None);
                                             if opening {
                                                 let cur_idx = modes.with_untracked(|opt| {
@@ -3659,6 +3921,7 @@ pub(super) fn composer(
                                             .with_untracked(|c| c.as_deref() != Some(cfg_id_click.as_str()));
                                         mode_menu_open.set(false);
                                         model_menu_open.set(false);
+                                        mcp_menu_open.set(false);
                                         if opening {
                                             let cur_idx = config_options.with_untracked(|list| {
                                                 list.iter().find(|o| o.id == cfg_id_click).and_then(|o| {
@@ -3690,6 +3953,46 @@ pub(super) fn composer(
                             },
                         ))
                         .child(context_usage_chip(usage, model, models))
+                        .child({
+                            let spawned_sig = live.spawned_mcp_servers;
+                            let harness_chip = live.harness.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .rounded_full()
+                                .px_2()
+                                .py(px(4.0))
+                                .bg(move || if mcp_menu_open.get() { rgba(0xffffff38) } else { rgba(0xffffff14) })
+                                .hover(|s| s.bg(rgba(0xffffff28)))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let opening = !mcp_menu_open.get_untracked();
+                                    mode_menu_open.set(false);
+                                    model_menu_open.set(false);
+                                    active_config_menu.set(None);
+                                    mcp_menu_open.set(opening);
+                                })
+                                .child(when(
+                                    {
+                                        let harness_dot = harness_chip.clone();
+                                        move || {
+                                            let _rev = crate::mcp::config::tracked_rev();
+                                            let spawned = spawned_sig.get();
+                                            let disk = mcp_servers_for_tab(id, &harness_dot);
+                                            crate::mcp::config::servers_differ(&spawned, &disk)
+                                        }
+                                    },
+                                    move || view().w(px(5.0)).h(px(5.0)).rounded_full().bg(warning()),
+                                ))
+                                .child(
+                                    text(move || format!("MCP · {}", spawned_sig.with(Vec::len)))
+                                        .number_of_lines(1)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted()),
+                                )
+                        })
                         .child({
                             let live_hist = history_chip_live.clone();
                             view()

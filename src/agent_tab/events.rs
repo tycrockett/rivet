@@ -567,6 +567,7 @@ pub fn start_with_mode(
     let started_at_ms = nsh_core::time::unix_ms();
 
     let mcp_servers = mcp_servers_for_tab(id, &program);
+    let spawned_mcp_snapshot = mcp_servers.clone();
     let spawned = spawn_acp_client_with_mode(&cwd, &program, &args, &display, mcp_servers, start_mode);
 
     match spawned {
@@ -638,6 +639,8 @@ pub fn start_with_mode(
                 parked_count: owner.run(|| signal(0)),
                 pending_queue_clear: Rc::new(RefCell::new(None)),
                 pending_reload: Rc::new(RefCell::new(None)),
+                spawned_mcp_servers: owner.run(|| signal(spawned_mcp_snapshot)),
+                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
             };
             SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
@@ -714,6 +717,8 @@ pub fn start_with_mode(
                         parked_count: owner.run(|| signal(0)),
                         pending_queue_clear: Rc::new(RefCell::new(None)),
                         pending_reload: Rc::new(RefCell::new(None)),
+                        spawned_mcp_servers: owner.run(|| signal(spawned_mcp_snapshot)),
+                        mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                         outage: OutageSignals::new(owner),
                     },
                 )
@@ -837,6 +842,8 @@ pub fn attach(
         parked_count: owner.run(|| signal(0)),
         pending_queue_clear: Rc::new(RefCell::new(None)),
         pending_reload: Rc::new(RefCell::new(None)),
+        spawned_mcp_servers: owner.run(|| signal(mcp_servers_for_tab(id, &snapshot.program))),
+        mcp_drift_dismissed_rev: owner.run(|| signal(0)),
         outage: OutageSignals::new(owner),
     };
 
@@ -2296,6 +2303,8 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
     }
 
     let mcp_servers = mcp_servers_for_tab(id, &tab.program);
+    live.spawned_mcp_servers.set(mcp_servers.clone());
+    live.mcp_drift_dismissed_rev.set(0);
     let mcp_count = mcp_servers.len();
     let resume_session = tab.session_id.filter(|s| !s.is_empty());
 
