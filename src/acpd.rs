@@ -247,12 +247,18 @@ impl ReplayLog {
         self.push_item(ReplayItem::UserPrompt { text, attachments });
     }
 
-    fn push_user_chunk(&mut self, chunk: &str) {
+    fn push_chunk(&mut self, chunk: &str, kind: u8) {
         if chunk.is_empty() {
             return;
         }
         if let Some(entry) = self.items.back_mut() {
-            if let ReplayItem::UserChunk { text } = &mut entry.item {
+            let text = match (&mut entry.item, kind) {
+                (ReplayItem::UserChunk { text }, 0)
+                | (ReplayItem::Thought { text }, 1)
+                | (ReplayItem::Assistant { text }, 2) => Some(text),
+                _ => None,
+            };
+            if let Some(text) = text {
                 text.push_str(chunk);
                 entry.bytes += chunk.len();
                 self.bytes += chunk.len();
@@ -260,40 +266,17 @@ impl ReplayLog {
                 return;
             }
         }
-        self.push_item(ReplayItem::UserChunk { text: chunk.to_owned() });
+        let item = match kind {
+            0 => ReplayItem::UserChunk { text: chunk.to_owned() },
+            1 => ReplayItem::Thought { text: chunk.to_owned() },
+            _ => ReplayItem::Assistant { text: chunk.to_owned() },
+        };
+        self.push_item(item);
     }
 
-    fn push_thought(&mut self, chunk: &str) {
-        if chunk.is_empty() {
-            return;
-        }
-        if let Some(entry) = self.items.back_mut() {
-            if let ReplayItem::Thought { text } = &mut entry.item {
-                text.push_str(chunk);
-                entry.bytes += chunk.len();
-                self.bytes += chunk.len();
-                self.trim();
-                return;
-            }
-        }
-        self.push_item(ReplayItem::Thought { text: chunk.to_owned() });
-    }
-
-    fn push_assistant(&mut self, chunk: &str) {
-        if chunk.is_empty() {
-            return;
-        }
-        if let Some(entry) = self.items.back_mut() {
-            if let ReplayItem::Assistant { text } = &mut entry.item {
-                text.push_str(chunk);
-                entry.bytes += chunk.len();
-                self.bytes += chunk.len();
-                self.trim();
-                return;
-            }
-        }
-        self.push_item(ReplayItem::Assistant { text: chunk.to_owned() });
-    }
+    fn push_user_chunk(&mut self, chunk: &str) { self.push_chunk(chunk, 0); }
+    fn push_thought(&mut self, chunk: &str) { self.push_chunk(chunk, 1); }
+    fn push_assistant(&mut self, chunk: &str) { self.push_chunk(chunk, 2); }
 
     fn tool_entry_mut(&mut self, id: &str) -> Option<&mut ReplayEntry> {
         let abs_idx = *self.tool_index.get(id)?;
@@ -1579,12 +1562,9 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
                 s.model = Some(next_model.to_owned());
             }
             if let Some(next_models) = models {
-                if let Some(prev_id) = s.models.as_ref().map(|m| m.current_id.as_str()).filter(|s| !s.is_empty()) {
-                    if !next_models.current_id.is_empty() && prev_id != next_models.current_id {
-                        if let Some(u) = s.usage.as_mut() {
-                            u.size = None;
-                        }
-                    }
+                if !next_models.current_id.is_empty() {
+                    let prev_id = s.models.as_ref().map(|m| m.current_id.as_str()).filter(|s| !s.is_empty());
+                    clear_usage_size_on_model_change(prev_id, &next_models.current_id, &mut s.usage);
                 }
                 s.models = Some(next_models.clone());
             }
@@ -1611,12 +1591,9 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             PumpAction::None
         }
         AcpEvent::Models(m) => {
-            if let Some(prev_id) = s.models.as_ref().map(|cur| cur.current_id.as_str()).filter(|s| !s.is_empty()) {
-                if !m.current_id.is_empty() && prev_id != m.current_id {
-                    if let Some(u) = s.usage.as_mut() {
-                        u.size = None;
-                    }
-                }
+            if !m.current_id.is_empty() {
+                let prev_id = s.models.as_ref().map(|cur| cur.current_id.as_str()).filter(|s| !s.is_empty());
+                clear_usage_size_on_model_change(prev_id, &m.current_id, &mut s.usage);
             }
             if let Some(name) = m.current_name().map(str::to_owned) {
                 clear_usage_size_on_model_change(s.model.as_deref(), &name, &mut s.usage);
@@ -1633,11 +1610,11 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             } else {
                 model_id.clone()
             };
-            if prev_id.as_deref().is_some_and(|p| !p.is_empty() && p != model_id) {
-                if let Some(u) = s.usage.as_mut() {
-                    u.size = None;
-                }
-            }
+            clear_usage_size_on_model_change(
+                prev_id.as_deref().filter(|p| !p.is_empty()),
+                model_id,
+                &mut s.usage,
+            );
             clear_usage_size_on_model_change(s.model.as_deref(), &display, &mut s.usage);
             s.model = Some(display);
             PumpAction::None
@@ -1797,6 +1774,25 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
     }
 }
 
+fn send_queued_blocks(
+    shared: &Shared,
+    daemon_id: &str,
+    slot: &SessionSlot,
+    acp_client: &AcpClient,
+    blocks: &[PromptBlock],
+) {
+    if let Err(e) = acp_client.send_prompt_blocks(blocks) {
+        {
+            let mut s = slot.lock();
+            if s.status == DaemonStatus::Running {
+                s.status = DaemonStatus::Idle;
+            }
+            s.last_error = Some(e.clone());
+        }
+        shared.broadcast_session_event(slot, daemon_id, &AcpEvent::TurnDone { stop_reason: None, error: Some(e) });
+    }
+}
+
 fn dispatch_steer_fallback(shared: &Shared, daemon_id: &str, slot: &SessionSlot, item: DaemonQueuedPrompt) {
     let acp_client = {
         let mut s = slot.lock();
@@ -1810,16 +1806,7 @@ fn dispatch_steer_fallback(shared: &Shared, daemon_id: &str, slot: &SessionSlot,
         s.pending_elicitations.clear();
         s.client.clone()
     };
-    if let Err(e) = acp_client.send_prompt_blocks(&item.blocks) {
-        {
-            let mut s = slot.lock();
-            if s.status == DaemonStatus::Running {
-                s.status = DaemonStatus::Idle;
-            }
-            s.last_error = Some(e.clone());
-        }
-        shared.broadcast_session_event(slot, daemon_id, &AcpEvent::TurnDone { stop_reason: None, error: Some(e) });
-    }
+    send_queued_blocks(shared, daemon_id, slot, &acp_client, &item.blocks);
 }
 
 fn dispatch_next_queued(shared: &Shared, daemon_id: &str, slot: &SessionSlot) {
@@ -1845,16 +1832,7 @@ fn dispatch_next_queued(shared: &Shared, daemon_id: &str, slot: &SessionSlot) {
     };
     let (acp_client, item, dispatched_ev) = popped;
     shared.broadcast_session_event(slot, daemon_id, &dispatched_ev);
-    if let Err(e) = acp_client.send_prompt_blocks(&item.blocks) {
-        {
-            let mut s = slot.lock();
-            if s.status == DaemonStatus::Running {
-                s.status = DaemonStatus::Idle;
-            }
-            s.last_error = Some(e.clone());
-        }
-        shared.broadcast_session_event(slot, daemon_id, &AcpEvent::TurnDone { stop_reason: None, error: Some(e) });
-    }
+    send_queued_blocks(shared, daemon_id, slot, &acp_client, &item.blocks);
 }
 
 // ---------------------------------------------------------------------------
@@ -2120,24 +2098,6 @@ pub struct DaemonHandle {
 }
 
 impl DaemonHandle {
-    pub fn spawn(
-        cwd: &str,
-        program: &str,
-        args: &[String],
-        command: &str,
-        mcp_servers: Vec<McpServerConfig>,
-        resume_session: Option<String>,
-    ) -> Result<(Self, EventReceiver), String> {
-        Self::spawn_with_mode(
-            cwd,
-            program,
-            args,
-            command,
-            mcp_servers,
-            SessionStartMode::from_resume(resume_session),
-        )
-    }
-
     pub fn spawn_with_mode(
         cwd: &str,
         program: &str,

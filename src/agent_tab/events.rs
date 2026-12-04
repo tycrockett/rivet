@@ -433,24 +433,6 @@ pub(super) fn mcp_servers_for_tab(id: u64, program: &str) -> Vec<crate::acp::Mcp
     }
 }
 
-pub(super) fn spawn_acp_client(
-    cwd: &str,
-    program: &str,
-    args: &[String],
-    display: &str,
-    mcp_servers: Vec<crate::acp::McpServerConfig>,
-    resume_session: Option<String>,
-) -> Result<(Arc<AcpClient>, crate::acp::EventReceiver), String> {
-    spawn_acp_client_with_mode(
-        cwd,
-        program,
-        args,
-        display,
-        mcp_servers,
-        crate::acp::SessionStartMode::from_resume(resume_session),
-    )
-}
-
 pub(super) fn spawn_acp_client_with_mode(
     cwd: &str,
     program: &str,
@@ -513,219 +495,52 @@ pub fn start_with_mode(
     display: String,
     start_mode: crate::acp::SessionStartMode,
 ) {
-    let (
-        owner,
-        (
-            entries,
-            permission,
-            question,
-            error,
-            composer_segments,
-            attachments,
-            queued_prompts,
-            submit_pulse,
-            pending_focus,
-            status,
-            model,
-            models,
-            modes,
-            usage,
-            commands,
-        ),
-    ) = Owner::detached().run(|| {
-        create_root(|| {
-            (
-                signal(Vec::new()),
-                signal(None),
-                signal(None),
-                signal(None),
-                signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
-                signal(Vec::new()),
-                signal(Vec::new()),
-                signal((0_u64, false)),
-                signal(None),
-                signal(AgentStatus::Starting),
-                signal(None),
-                signal(None),
-                signal(None),
-                signal(None),
-                signal(Vec::new()),
-            )
-        })
-    });
-    let tool_calls = Rc::new(RefCell::new(HashMap::new()));
-    let pending_ask_input = Rc::new(RefCell::new(None));
-    let turn_had_ask_tool = Rc::new(Cell::new(false));
-    let turn_had_elicitation = Rc::new(Cell::new(false));
-    let answered_ask_tools = Rc::new(RefCell::new(HashSet::new()));
-    let pr_refreshed_tools = Rc::new(RefCell::new(HashSet::new()));
-    let turn_pr_refreshed = Rc::new(Cell::new(false));
-    let last_question_dismiss_ms = Rc::new(Cell::new(0.0_f64));
-    let next_image_num = Rc::new(Cell::new(1_u32));
-    let applied_default_mode = Rc::new(Cell::new(false));
-    let follow_tail = Rc::new(Cell::new(true));
     let started_at_ms = nsh_core::time::unix_ms();
-
     let mcp_servers = mcp_servers_for_tab(id, &program);
     let spawned_mcp_snapshot = mcp_servers.clone();
-    let spawned = spawn_acp_client_with_mode(&cwd, &program, &args, &display, mcp_servers, start_mode);
-
-    match spawned {
+    match spawn_acp_client_with_mode(&cwd, &program, &args, &display, mcp_servers, start_mode) {
         Ok((client, rx)) => {
             if let Some(did) = client.daemon_session_id() {
                 let did = did.to_owned();
                 shell.update_agent(id, |a| a.daemon_session_id = Some(did));
             }
             let harness = client.resolved_harness().to_owned();
-            let agent_name = owner.run(|| signal(friendly_agent_name(None, &harness)));
-            let supports_steering = owner.run(|| signal(client.supports_steering()));
-            let live = LiveAgent {
-                owner,
-                agent_name,
-                harness,
+            let supports_steering = client.supports_steering();
+            let live = LiveAgent::new(
                 cwd,
-                client: Rc::new(RefCell::new(Some(client))),
-                generation: Rc::new(Cell::new(1)),
-                entries,
-                tool_calls,
-                permission,
-                permission_queue_len: owner.run(|| signal(0)),
-                permission_queue: owner.run(|| signal(Vec::new())),
-                permission_cursor: owner.run(|| signal(0)),
-                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
-                question,
-                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
-                pending_ask_input,
-                turn_had_ask_tool,
-                turn_had_elicitation,
-                answered_ask_tools,
-                pr_refreshed_tools,
-                turn_pr_refreshed,
-                last_question_dismiss_ms,
-                error,
-                composer_segments,
-                attachments,
-                queued_prompts,
-                prompt_nav: owner.run(|| signal(None)),
+                harness.clone(),
+                friendly_agent_name(None, &harness),
+                Some(client),
                 supports_steering,
-                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
-                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
-                submit_pulse,
-                pending_focus,
-                next_image_num,
-                status,
-                model,
-                models,
-                modes,
-                config_options: owner.run(|| signal(Vec::new())),
-                plan: owner.run(|| signal(Vec::new())),
-                activity_status: owner.run(|| signal(None)),
-                last_turn_usage: Rc::new(RefCell::new(None)),
-                turn_started_at_ms: Rc::new(Cell::new(None)),
-                turn_edited_files: Rc::new(RefCell::new(Vec::new())),
-                path_cache_rev: owner.run(|| signal(0)),
-                usage,
-                applied_default_mode,
-                commands,
-                follow_tail,
+                spawned_mcp_snapshot,
+                AgentStatus::Starting,
                 started_at_ms,
-                wave_played: Rc::new(Cell::new(false)),
-                active_todo: owner.run(|| signal(None)),
-                active_todo_expanded: owner.run(|| signal(true)),
-                superseded_todos: owner.run(|| signal(HashSet::new())),
-                parked_walk: owner.run(|| signal(None)),
-                paused_walk_badge: owner.run(|| signal(None)),
-                parked_overlay: owner.run(|| signal(None)),
-                parked_count: owner.run(|| signal(0)),
-                pending_queue_clear: Rc::new(RefCell::new(None)),
-                pending_reload: Rc::new(RefCell::new(None)),
-                spawned_mcp_servers: owner.run(|| signal(spawned_mcp_snapshot)),
-                mcp_drift_dismissed_rev: owner.run(|| signal(0)),
-                outage: OutageSignals::new(owner),
-            };
+                false,
+                false,
+            );
             SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
             restore_persisted_walk(shell, id, &live, false);
             refresh_parked_count_async(live.clone());
             spawn_event_loop(shell, id, live, 1, rx);
         }
         Err(msg) => {
-            status.set(AgentStatus::Exited);
-            error.set(Some(msg));
+            let harness = crate::acp::harness_key(&program);
+            let live = LiveAgent::new(
+                cwd,
+                harness.clone(),
+                friendly_agent_name(None, &harness),
+                None,
+                false,
+                spawned_mcp_snapshot,
+                AgentStatus::Exited,
+                started_at_ms,
+                true,
+                false,
+            );
+            live.error.set(Some(msg));
             shell.update_agent(id, |a| a.status = AgentStatus::Exited);
-            SESSIONS.with(|s| {
-                let harness = crate::acp::harness_key(&program);
-                let agent_name = owner.run(|| signal(friendly_agent_name(None, &harness)));
-                s.borrow_mut().insert(
-                    id,
-                    LiveAgent {
-                        owner,
-                        agent_name,
-                        harness,
-                        cwd,
-                        client: Rc::new(RefCell::new(None)),
-                        generation: Rc::new(Cell::new(1)),
-                        entries,
-                        tool_calls,
-                        permission,
-                        permission_queue_len: owner.run(|| signal(0)),
-                        permission_queue: owner.run(|| signal(Vec::new())),
-                        permission_cursor: owner.run(|| signal(0)),
-                        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
-                        question,
-                        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
-                        pending_ask_input,
-                        turn_had_ask_tool,
-                        turn_had_elicitation,
-                        answered_ask_tools,
-                        pr_refreshed_tools,
-                        turn_pr_refreshed,
-                        last_question_dismiss_ms,
-                        error,
-                        composer_segments,
-                        attachments,
-                        queued_prompts,
-                        prompt_nav: owner.run(|| signal(None)),
-                        supports_steering: owner.run(|| signal(false)),
-                        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
-                        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
-                        submit_pulse,
-                        pending_focus,
-                        next_image_num,
-                        status,
-                        model,
-                        models,
-                        modes,
-                        config_options: owner.run(|| signal(Vec::new())),
-                        plan: owner.run(|| signal(Vec::new())),
-                        activity_status: owner.run(|| signal(None)),
-                        last_turn_usage: Rc::new(RefCell::new(None)),
-                        turn_started_at_ms: Rc::new(Cell::new(None)),
-                        turn_edited_files: Rc::new(RefCell::new(Vec::new())),
-                        path_cache_rev: owner.run(|| signal(0)),
-                        usage,
-                        applied_default_mode,
-                        commands,
-                        follow_tail,
-                        started_at_ms,
-                        wave_played: Rc::new(Cell::new(true)),
-                        active_todo: owner.run(|| signal(None)),
-                        active_todo_expanded: owner.run(|| signal(true)),
-                        superseded_todos: owner.run(|| signal(HashSet::new())),
-                        parked_walk: owner.run(|| signal(None)),
-                        paused_walk_badge: owner.run(|| signal(None)),
-                        parked_overlay: owner.run(|| signal(None)),
-                        parked_count: owner.run(|| signal(0)),
-                        pending_queue_clear: Rc::new(RefCell::new(None)),
-                        pending_reload: Rc::new(RefCell::new(None)),
-                        spawned_mcp_servers: owner.run(|| signal(spawned_mcp_snapshot)),
-                        mcp_drift_dismissed_rev: owner.run(|| signal(0)),
-                        outage: OutageSignals::new(owner),
-                    },
-                )
-            });
-            if let Some(live) = SESSIONS.with(|s| s.borrow().get(&id).cloned()) {
-                restore_persisted_walk(shell, id, &live, false);
-            }
+            SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
+            restore_persisted_walk(shell, id, &live, false);
         }
     }
 }
@@ -739,113 +554,19 @@ pub fn attach(
     snapshot: AttachedSession,
     rx: crate::acp::EventReceiver,
 ) {
-    let (
-        owner,
-        (
-            entries,
-            permission,
-            question,
-            error,
-            composer_segments,
-            attachments,
-            queued_prompts,
-            submit_pulse,
-            pending_focus,
-            status,
-            model,
-            models,
-            modes,
-            usage,
-            commands,
-        ),
-    ) = Owner::detached().run(|| {
-        create_root(|| {
-            (
-                signal(Vec::new()),
-                signal(None),
-                signal(None),
-                signal(None),
-                signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
-                signal(Vec::new()),
-                signal(Vec::new()),
-                signal((0_u64, false)),
-                signal(None),
-                signal(AgentStatus::Starting),
-                signal(None),
-                signal(None),
-                signal(None),
-                signal(None),
-                signal(Vec::new()),
-            )
-        })
-    });
     let harness = snapshot.resolved_harness.clone();
-    let agent_name = owner.run(|| signal(friendly_agent_name(snapshot.agent_name.as_deref(), &harness)));
-    let live = LiveAgent {
-        owner,
-        agent_name,
-        harness,
-        cwd: snapshot.cwd.clone(),
-        client: Rc::new(RefCell::new(Some(client))),
-        generation: Rc::new(Cell::new(1)),
-        entries,
-        tool_calls: Rc::new(RefCell::new(HashMap::new())),
-        permission,
-        permission_queue_len: owner.run(|| signal(0)),
-        permission_queue: owner.run(|| signal(Vec::new())),
-        permission_cursor: owner.run(|| signal(0)),
-        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
-        question,
-        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
-        pending_ask_input: Rc::new(RefCell::new(None)),
-        turn_had_ask_tool: Rc::new(Cell::new(false)),
-        turn_had_elicitation: Rc::new(Cell::new(false)),
-        answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
-        pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
-        turn_pr_refreshed: Rc::new(Cell::new(false)),
-        last_question_dismiss_ms: Rc::new(Cell::new(0.0_f64)),
-        next_image_num: Rc::new(Cell::new(1_u32)),
-        error,
-        composer_segments,
-        attachments,
-        queued_prompts,
-        prompt_nav: owner.run(|| signal(None)),
-        supports_steering: owner.run(|| signal(snapshot.supports_steering)),
-        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
-        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
-        submit_pulse,
-        pending_focus,
-        status,
-        model,
-        models,
-        modes,
-        config_options: owner.run(|| signal(Vec::new())),
-        plan: owner.run(|| signal(Vec::new())),
-        activity_status: owner.run(|| signal(None)),
-        last_turn_usage: Rc::new(RefCell::new(None)),
-        turn_started_at_ms: Rc::new(Cell::new(None)),
-        turn_edited_files: Rc::new(RefCell::new(Vec::new())),
-        path_cache_rev: owner.run(|| signal(0)),
-        usage,
-        // Don't override whatever mode the live session is already running in.
-        applied_default_mode: Rc::new(Cell::new(snapshot.status != DaemonStatus::Starting)),
-        commands,
-        follow_tail: Rc::new(Cell::new(true)),
-        started_at_ms: nsh_core::time::unix_ms(),
-        wave_played: Rc::new(Cell::new(true)),
-        active_todo: owner.run(|| signal(None)),
-        active_todo_expanded: owner.run(|| signal(true)),
-        superseded_todos: owner.run(|| signal(HashSet::new())),
-        parked_walk: owner.run(|| signal(None)),
-        paused_walk_badge: owner.run(|| signal(None)),
-        parked_overlay: owner.run(|| signal(None)),
-        parked_count: owner.run(|| signal(0)),
-        pending_queue_clear: Rc::new(RefCell::new(None)),
-        pending_reload: Rc::new(RefCell::new(None)),
-        spawned_mcp_servers: owner.run(|| signal(mcp_servers_for_tab(id, &snapshot.program))),
-        mcp_drift_dismissed_rev: owner.run(|| signal(0)),
-        outage: OutageSignals::new(owner),
-    };
+    let live = LiveAgent::new(
+        snapshot.cwd.clone(),
+        harness.clone(),
+        friendly_agent_name(snapshot.agent_name.as_deref(), &harness),
+        Some(client),
+        snapshot.supports_steering,
+        mcp_servers_for_tab(id, &snapshot.program),
+        AgentStatus::Starting,
+        nsh_core::time::unix_ms(),
+        true,
+        snapshot.status != DaemonStatus::Starting,
+    );
 
     restore_persisted_walk(shell, id, &live, false);
     refresh_parked_count_async(live.clone());
@@ -2331,7 +2052,14 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
         resumed,
     });
 
-    match spawn_acp_client(&tab.cwd, &tab.program, &tab.args, &tab.command, mcp_servers, resume_session) {
+    match spawn_acp_client_with_mode(
+        &tab.cwd,
+        &tab.program,
+        &tab.args,
+        &tab.command,
+        mcp_servers,
+        crate::acp::SessionStartMode::from_resume(resume_session),
+    ) {
         Ok((client, rx)) => {
             if let Some(did) = client.daemon_session_id() {
                 let did = did.to_owned();

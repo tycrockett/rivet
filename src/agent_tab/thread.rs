@@ -150,12 +150,13 @@ pub(super) fn render_user_prompt_body(
     col.into_element()
 }
 
-pub(super) fn assistant_markdown_view(
+pub(super) fn linked_markdown_view(
     shell: Shell,
     md_cwd: String,
     click_cwd: String,
-    streaming: Signal<bool>,
     path_cache_rev: Signal<u64>,
+    is_streaming: impl Fn() -> bool + Copy + 'static,
+    styles: impl Fn() -> TextViewStyles + 'static,
     markdown: impl Fn() -> String + 'static,
 ) -> AnyElement {
     warm_workspace_paths(&md_cwd, path_cache_rev);
@@ -164,13 +165,12 @@ pub(super) fn assistant_markdown_view(
         .w_full()
         .markdown(move || {
             let _rev = path_cache_rev.get();
-            let is_streaming = streaming.get();
             let raw = markdown();
-            Some(memo.borrow_mut().linkify_cached(&raw, &md_cwd, is_streaming, path_cache_rev))
+            Some(memo.borrow_mut().linkify_cached(&raw, &md_cwd, is_streaming(), path_cache_rev))
         })
-        .styles(move || markdown_styles())
+        .styles(styles)
         .options(move || MarkdownOptions {
-            streaming: streaming.get(),
+            streaming: is_streaming(),
             ..MarkdownOptions::default()
         })
         .selectable(true)
@@ -179,6 +179,54 @@ pub(super) fn assistant_markdown_view(
             handle_link_press(shell, &click_cwd, ev.url.as_ref());
         })
         .into_element()
+}
+
+pub(super) fn assistant_markdown_view(
+    shell: Shell,
+    md_cwd: String,
+    click_cwd: String,
+    streaming: Signal<bool>,
+    path_cache_rev: Signal<u64>,
+    markdown: impl Fn() -> String + 'static,
+) -> AnyElement {
+    linked_markdown_view(
+        shell,
+        md_cwd,
+        click_cwd,
+        path_cache_rev,
+        move || streaming.get(),
+        move || markdown_styles(),
+        markdown,
+    )
+}
+
+fn copy_pill(source: Signal<String>, copied: Signal<bool>) -> View {
+    view()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(rgba(0xffffff0a))
+        .hover(|s| s.bg(rgba(0xffffff18)))
+        .cursor_pointer()
+        .on_press(move || {
+            let txt = source.get_untracked();
+            if !txt.is_empty() {
+                set_clipboard(txt);
+                copied.set(true);
+                set_timeout(Duration::from_millis(1200), move || copied.set(false));
+            }
+        })
+        .child(
+            text(move || if copied.get() { "Copied" } else { "Copy" })
+                .text_size(px(10.0))
+                .text_color(move || {
+                    if copied.get() {
+                        Hsla::from(rgb(theme::current().vars.success))
+                    } else {
+                        muted().into()
+                    }
+                }),
+        )
 }
 
 /// Mounts a single thread entry once; all streaming/status updates flow
@@ -316,34 +364,7 @@ pub(super) fn entry_row(
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(
-                                view()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgba(0xffffff0a))
-                                    .hover(|s| s.bg(rgba(0xffffff18)))
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        let txt = body.get_untracked();
-                                        if !txt.is_empty() {
-                                            set_clipboard(txt);
-                                            copied.set(true);
-                                            set_timeout(Duration::from_millis(1200), move || copied.set(false));
-                                        }
-                                    })
-                                    .child(
-                                        text(move || if copied.get() { "Copied" } else { "Copy" })
-                                            .text_size(px(10.0))
-                                            .text_color(move || {
-                                                if copied.get() {
-                                                    Hsla::from(rgb(theme::current().vars.success))
-                                                } else {
-                                                    muted().into()
-                                                }
-                                            }),
-                                    ),
-                            )
+                            .child(copy_pill(body, copied))
                             .child(when(
                                 move || is_latest_user_and_idle.get(),
                                 move || {
@@ -635,34 +656,7 @@ pub(super) fn entry_row(
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(
-                                view()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgba(0xffffff0a))
-                                    .hover(|s| s.bg(rgba(0xffffff18)))
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        let md = body.get_untracked();
-                                        if !md.is_empty() {
-                                            set_clipboard(md);
-                                            copied.set(true);
-                                            set_timeout(Duration::from_millis(1200), move || copied.set(false));
-                                        }
-                                    })
-                                    .child(
-                                        text(move || if copied.get() { "Copied" } else { "Copy" })
-                                            .text_size(px(10.0))
-                                            .text_color(move || {
-                                                if copied.get() {
-                                                    Hsla::from(rgb(theme::current().vars.success))
-                                                } else {
-                                                    muted().into()
-                                                }
-                                            }),
-                                    ),
-                            );
+                            .child(copy_pill(body, copied));
                         if can_fork {
                             let live_for_fork = fork_live.clone();
                             actions = actions.child(
@@ -700,7 +694,6 @@ pub(super) fn entry_row(
             let md_cwd = cwd.clone();
             let click_cwd = cwd;
             warm_workspace_paths(&md_cwd, path_cache_rev);
-            let memo = Rc::new(RefCell::new(LinkifyMemo::default()));
             view()
                 .w_full()
                 .px_3()
@@ -730,27 +723,15 @@ pub(super) fn entry_row(
                         ),
                 )
                 .child(when(move || expanded.get(), move || {
-                    let md_cwd = md_cwd.clone();
-                    let click_cwd = click_cwd.clone();
-                    let memo = memo.clone();
-                    text_view()
-                        .w_full()
-                        .markdown(move || {
-                            let _rev = path_cache_rev.get();
-                            let is_streaming = streaming.get();
-                            let raw = body.get();
-                            Some(memo.borrow_mut().linkify_cached(&raw, &md_cwd, is_streaming, path_cache_rev))
-                        })
-                        .styles(move || thought_markdown_styles(shell))
-                        .options(move || MarkdownOptions {
-                            streaming: streaming.get(),
-                            ..MarkdownOptions::default()
-                        })
-                        .selectable(true)
-                        .code_block_actions(vec![TextViewCodeAction::new("copy").with_label("Copy")])
-                        .on_link_press(move |ev: &TextViewLinkPressEvent| {
-                            handle_link_press(shell, &click_cwd, ev.url.as_ref());
-                        })
+                    linked_markdown_view(
+                        shell,
+                        md_cwd.clone(),
+                        click_cwd.clone(),
+                        path_cache_rev,
+                        move || streaming.get(),
+                        move || thought_markdown_styles(shell),
+                        move || body.get(),
+                    )
                 }))
                 .into_element()
         }
@@ -847,32 +828,28 @@ pub(super) fn markdown_styles() -> TextViewStyles {
     styles
 }
 
-/// Muted Markdown styles for the Thinking card (uses `fg_muted` for prose while
-/// keeping themed inline code and clickable underlined file links).
-pub(super) fn thought_markdown_styles(shell: Shell) -> TextViewStyles {
-    let v = theme::current().vars;
-    let sz = shell.font_size_tracked();
+fn body_markdown_styles(color: u32, sz: f32, italic: bool) -> TextViewStyles {
     let mut styles = markdown_styles();
-    let root = ElementStyle::default()
+    let mut root = ElementStyle::default()
         .with(StyleKey::FontFamily, PropertyValue::FontFamily(Some(FontFamily::new(terminals::font_family()))))
-        .with(StyleKey::Color, PropertyValue::Color(Some(rgb(v.fg_muted).into())))
-        .with(StyleKey::FontSize, PropertyValue::FontSize(Some(px(sz)), None))
-        .with(StyleKey::FontStyle, PropertyValue::OptBool(Some(true)));
+        .with(StyleKey::Color, PropertyValue::Color(Some(rgb(color).into())))
+        .with(StyleKey::FontSize, PropertyValue::FontSize(Some(px(sz)), None));
+    if italic {
+        root = root.with(StyleKey::FontStyle, PropertyValue::OptBool(Some(true)));
+    }
     styles.root = Some(PartStyle(root));
     styles
 }
 
+/// Muted Markdown styles for the Thinking card (uses `fg_muted` for prose while
+/// keeping themed inline code and clickable underlined file links).
+pub(super) fn thought_markdown_styles(shell: Shell) -> TextViewStyles {
+    body_markdown_styles(theme::current().vars.fg_muted, shell.font_size_tracked(), true)
+}
+
 /// Compact Markdown styles for an expanded subagent card's response section.
 pub(super) fn subagent_markdown_styles(shell: Shell) -> TextViewStyles {
-    let v = theme::current().vars;
-    let sz = (shell.font_size_tracked() - 1.0).max(11.0);
-    let mut styles = markdown_styles();
-    let root = ElementStyle::default()
-        .with(StyleKey::FontFamily, PropertyValue::FontFamily(Some(FontFamily::new(terminals::font_family()))))
-        .with(StyleKey::Color, PropertyValue::Color(Some(rgb(v.fg).into())))
-        .with(StyleKey::FontSize, PropertyValue::FontSize(Some(px(sz)), None));
-    styles.root = Some(PartStyle(root));
-    styles
+    body_markdown_styles(theme::current().vars.fg, (shell.font_size_tracked() - 1.0).max(11.0), false)
 }
 
 pub(super) const FILE_SCHEME: &str = "rivet-file://";
@@ -923,23 +900,7 @@ pub(super) fn encode_file_url(path: &Path, line: Option<u32>, col: Option<u32>) 
 pub(super) fn decode_file_url(url: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
     let rest = url.strip_prefix(FILE_SCHEME)?;
     let (encoded_path, query) = rest.split_once('?').map_or((rest, ""), |(p, q)| (p, q));
-    let bytes = encoded_path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    decoded.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    let path_str = String::from_utf8(decoded).ok()?;
+    let path_str = percent_decode(encoded_path);
     let mut line = None;
     let mut col = None;
     for pair in query.split('&') {
@@ -1027,6 +988,20 @@ struct CachedWorkspacePaths {
     rev: u64,
 }
 
+impl Default for CachedWorkspacePaths {
+    fn default() -> Self {
+        Self {
+            rel_files: Arc::new(HashSet::new()),
+            extra_files: Arc::new(HashMap::new()),
+            probing: HashSet::new(),
+            fetched_at: Instant::now() - WORKSPACE_PATH_TTL,
+            refreshing: false,
+            ready: false,
+            rev: 0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct WorkspacePathSnapshot {
     rel_files: Arc<HashSet<String>>,
@@ -1085,15 +1060,7 @@ pub(super) fn warm_workspace_paths(cwd: &str, rev: Signal<u64>) {
     }
     let needs_fetch = {
         let mut cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let entry = cache.entry(cwd.to_owned()).or_insert_with(|| CachedWorkspacePaths {
-            rel_files: Arc::new(HashSet::new()),
-            extra_files: Arc::new(HashMap::new()),
-            probing: HashSet::new(),
-            fetched_at: Instant::now() - WORKSPACE_PATH_TTL,
-            refreshing: false,
-            ready: false,
-            rev: 0,
-        });
+        let entry = cache.entry(cwd.to_owned()).or_default();
         if !entry.refreshing && (!entry.ready || entry.fetched_at.elapsed() >= WORKSPACE_PATH_TTL) {
             entry.refreshing = true;
             true
@@ -1111,15 +1078,7 @@ pub(super) fn warm_workspace_paths(cwd: &str, rev: Signal<u64>) {
         let set: HashSet<String> = files.into_iter().collect();
         {
             let mut cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
-            let entry = cache.entry(cwd_owned).or_insert_with(|| CachedWorkspacePaths {
-                rel_files: Arc::new(HashSet::new()),
-                extra_files: Arc::new(HashMap::new()),
-                probing: HashSet::new(),
-                fetched_at: Instant::now(),
-                refreshing: false,
-                ready: false,
-                rev: 0,
-            });
+            let entry = cache.entry(cwd_owned).or_default();
             entry.rel_files = Arc::new(set);
             entry.fetched_at = Instant::now();
             entry.refreshing = false;
@@ -1150,15 +1109,7 @@ pub(super) fn invalidate_workspace_paths(cwd: &str, rev: Signal<u64>) {
 fn queue_extra_path_probe(cwd: &str, candidate: PathBuf, rev: Signal<u64>) {
     let should_probe = {
         let mut cache = workspace_path_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let entry = cache.entry(cwd.to_owned()).or_insert_with(|| CachedWorkspacePaths {
-            rel_files: Arc::new(HashSet::new()),
-            extra_files: Arc::new(HashMap::new()),
-            probing: HashSet::new(),
-            fetched_at: Instant::now() - WORKSPACE_PATH_TTL,
-            refreshing: false,
-            ready: false,
-            rev: 0,
-        });
+        let entry = cache.entry(cwd.to_owned()).or_default();
         if entry.extra_files.len() + entry.probing.len() >= MAX_EXTRA_PATH_PROBES
             || entry.extra_files.contains_key(&candidate)
             || !entry.probing.insert(candidate.clone())

@@ -1444,6 +1444,66 @@ pub(super) fn walk_action_button(action: WalkDraftAction, on_submit: Rc<dyn Fn()
     }
 }
 
+pub(super) fn session_summary_row(
+    session: &SessionSummary,
+    now_ms: u64,
+    cursor_highlight: Option<(Signal<usize>, usize)>,
+    on_pick: impl Fn() + 'static,
+) -> View {
+    let title = session.title.clone().unwrap_or_else(|| {
+        format!(
+            "Untitled · {}",
+            session.session_id.get(..8).unwrap_or(&session.session_id)
+        )
+    });
+    let meta = format_session_meta(session, now_ms);
+    let mut title_el = text(title).flex_1().min_w(px(0.0)).number_of_lines(1).text_size(px(12.5));
+    let mut row = view()
+        .w_full()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .gap(px(2.0))
+        .cursor_pointer()
+        .on_press(on_pick);
+    if let Some((cursor, idx)) = cursor_highlight {
+        title_el = title_el
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || if cursor.get() == idx { rgb(FG) } else { muted() });
+        row = row
+            .bg(move || if cursor.get() == idx { rgba(0xffffff1a) } else { rgba(0x00000000) })
+            .on_mouse_enter(move |_: &_| cursor.set(idx));
+    } else {
+        title_el = title_el.text_color(rgb(FG));
+        row = row.hover(|s| s.bg(rgba(0xffffff12)));
+    }
+    row = row.child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_baseline()
+            .gap_2()
+            .child(title_el)
+            .child(
+                text(meta)
+                    .flex_shrink_0()
+                    .font_family(terminals::font_family())
+                    .text_size(px(10.5))
+                    .text_color(faint()),
+            ),
+    );
+    if let Some(ref p) = session.last_prompt {
+        row = row.child(
+            text(p.clone())
+                .w_full()
+                .number_of_lines(1)
+                .text_size(px(11.0))
+                .text_color(faint()),
+        );
+    }
+    row
+}
+
 /// Floating dark composer box + semantic block cards + inline attachments
 /// + circular send/stop button + Bolt block caret matching `src/hub/palette/`.
 pub(super) fn parked_queue_header(
@@ -1779,66 +1839,13 @@ pub(super) fn parked_queue_header(
                                 }
                                 for (idx, session) in filtered.into_iter().enumerate() {
                                     let live_pick = live_list.clone();
-                                    let title = session.title.clone().unwrap_or_else(|| {
-                                        format!(
-                                            "Untitled · {}",
-                                            session.session_id.get(..8).unwrap_or(&session.session_id)
-                                        )
-                                    });
-                                    let meta = format_session_meta(session, now);
-                                    let preview = session.last_prompt.clone();
                                     let sid = session.session_id.clone();
-                                    let mut row = view()
-                                        .w_full()
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .rounded(px(7.0))
-                                        .gap(px(2.0))
-                                        .cursor_pointer()
-                                        .bg(move || {
-                                            if cursor.get() == idx {
-                                                rgba(0xffffff1a)
-                                            } else {
-                                                rgba(0x00000000)
-                                            }
-                                        })
-                                        .on_mouse_enter(move |_: &_| cursor.set(idx))
-                                        .on_press(move || reload_session(shell, id, &live_pick, Some(sid.clone())))
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_row()
-                                                .items_baseline()
-                                                .gap_2()
-                                                .child(
-                                                    text(title)
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .number_of_lines(1)
-                                                        .text_size(px(12.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || {
-                                                            if cursor.get() == idx { rgb(FG) } else { muted() }
-                                                        }),
-                                                )
-                                                .child(
-                                                    text(meta)
-                                                        .flex_shrink_0()
-                                                        .font_family(terminals::font_family())
-                                                        .text_size(px(10.5))
-                                                        .text_color(faint()),
-                                                ),
-                                        );
-                                    if let Some(p) = preview {
-                                        row = row.child(
-                                            text(p)
-                                                .w_full()
-                                                .number_of_lines(1)
-                                                .text_size(px(11.0))
-                                                .text_color(faint()),
-                                        );
-                                    }
-                                    col = col.child(row);
+                                    col = col.child(session_summary_row(
+                                        session,
+                                        now,
+                                        Some((cursor, idx)),
+                                        move || reload_session(shell, id, &live_pick, Some(sid.clone())),
+                                    ));
                                 }
                                 col
                             })),

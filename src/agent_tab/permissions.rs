@@ -1933,6 +1933,66 @@ pub(super) fn render_diff_rows(rows: &[DiffRow]) -> impl IntoElement {
     list
 }
 
+fn render_permission_badges(badges: &[PermissionBadge], gap: f32, font_sz: f32) -> View {
+    let mut row = view().flex_row().items_center().gap(px(gap)).flex_shrink_0();
+    for badge in badges {
+        row = match badge.tone {
+            PermissionBadgeTone::Added => row.child(
+                text(badge.label.clone())
+                    .font_family(terminals::font_family())
+                    .text_size(px(font_sz))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(success()),
+            ),
+            PermissionBadgeTone::Removed => row.child(
+                text(badge.label.clone())
+                    .font_family(terminals::font_family())
+                    .text_size(px(font_sz))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(error_tone()),
+            ),
+            PermissionBadgeTone::Danger => row.child(
+                view()
+                    .rounded_full()
+                    .px(px(7.0))
+                    .py(px(1.5))
+                    .bg(rgba(0xf8717122))
+                    .child(
+                        text(badge.label.clone())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(error_tone()),
+                    ),
+            ),
+            PermissionBadgeTone::Muted => row.child(
+                text(badge.label.clone())
+                    .font_family(terminals::font_family())
+                    .text_size(px(font_sz))
+                    .text_color(faint()),
+            ),
+        };
+    }
+    row
+}
+
+fn raw_toggle_pill(show_raw: Signal<bool>) -> View {
+    view()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .flex_shrink_0()
+        .bg(move || if show_raw.get() { rgba(0xffffff1a) } else { rgba(0xffffff0a) })
+        .hover(|s| s.bg(rgba(0xffffff18)))
+        .cursor_pointer()
+        .on_press(move || show_raw.update(|v| *v = !*v))
+        .child(
+            text(move || if show_raw.get() { "Formatted" } else { "Raw" })
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if show_raw.get() { rgb(FG).into() } else { muted() }),
+        )
+}
+
 pub(super) fn render_tool_approval_panel(approval: ToolApprovalPrompt) -> impl IntoElement {
     let show_raw = signal(false);
     let icon = approval.icon;
@@ -1999,65 +2059,11 @@ pub(super) fn render_tool_approval_panel(approval: ToolApprovalPrompt) -> impl I
     top_row = top_row.child(view().flex_1().min_w(px(4.0)));
 
     if !approval.badges.is_empty() {
-        let mut badge_row = view().flex_row().items_center().gap_1().flex_shrink_0();
-        for badge in &approval.badges {
-            badge_row = match badge.tone {
-                PermissionBadgeTone::Added => badge_row.child(
-                    text(badge.label.clone())
-                        .font_family(terminals::font_family())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(success()),
-                ),
-                PermissionBadgeTone::Removed => badge_row.child(
-                    text(badge.label.clone())
-                        .font_family(terminals::font_family())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(error_tone()),
-                ),
-                PermissionBadgeTone::Danger => badge_row.child(
-                    view()
-                        .rounded_full()
-                        .px_2()
-                        .py(px(1.0))
-                        .bg(rgba(0xf8717126))
-                        .child(
-                            text(badge.label.clone())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(error_tone()),
-                        ),
-                ),
-                PermissionBadgeTone::Muted => badge_row.child(
-                    text(badge.label.clone())
-                        .font_family(terminals::font_family())
-                        .text_size(px(10.5))
-                        .text_color(faint()),
-                ),
-            };
-        }
-        top_row = top_row.child(badge_row);
+        top_row = top_row.child(render_permission_badges(&approval.badges, 4.0, 10.5));
     }
 
     if has_raw_body {
-        top_row = top_row.child(
-            view()
-                .rounded(px(5.0))
-                .px(px(6.0))
-                .py(px(2.0))
-                .bg(rgba(0xffffff0a))
-                .flex_shrink_0()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xffffff1a)))
-                .on_press(move || show_raw.update(|v| *v = !*v))
-                .child(
-                    text(move || if show_raw.get() { "Formatted" } else { "Raw" })
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(faint()),
-                ),
-        );
+        top_row = top_row.child(raw_toggle_pill(show_raw));
     }
 
     let mut header = view().w_full().px(px(14.0)).py(px(11.0)).gap(px(5.0)).child(top_row);
@@ -2280,62 +2286,9 @@ pub(super) fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl Int
             header = header.child(view().flex_1());
         }
 
-        let mut right_meta = view().flex_row().items_center().gap(px(6.0)).flex_shrink_0();
-        for badge in vm.badges {
-            right_meta = match badge.tone {
-                PermissionBadgeTone::Added => right_meta.child(
-                    text(badge.label)
-                        .font_family(terminals::font_family())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(success()),
-                ),
-                PermissionBadgeTone::Removed => right_meta.child(
-                    text(badge.label)
-                        .font_family(terminals::font_family())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(error_tone()),
-                ),
-                PermissionBadgeTone::Danger => right_meta.child(
-                    view()
-                        .rounded_full()
-                        .px(px(7.0))
-                        .py(px(1.5))
-                        .bg(rgba(0xf8717122))
-                        .child(
-                            text(badge.label)
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(error_tone()),
-                        ),
-                ),
-                PermissionBadgeTone::Muted => right_meta.child(
-                    text(badge.label)
-                        .font_family(terminals::font_family())
-                        .text_size(px(10.0))
-                        .text_color(faint()),
-                ),
-            };
-        }
-
+        let mut right_meta = render_permission_badges(&vm.badges, 6.0, 10.0);
         if has_raw {
-            let is_raw = show_raw.get();
-            right_meta = right_meta.child(
-                view()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(if is_raw { rgba(0xffffff1a) } else { rgba(0xffffff0a) })
-                    .hover(|s| s.bg(rgba(0xffffff18)))
-                    .cursor_pointer()
-                    .on_press(move || show_raw.update(|v| *v = !*v))
-                    .child(
-                        text(if is_raw { "Formatted" } else { "Raw" })
-                            .text_size(px(10.0))
-                            .text_color(if is_raw { rgb(FG).into() } else { muted() }),
-                    ),
-            );
+            right_meta = right_meta.child(raw_toggle_pill(show_raw));
         }
 
         if total > 1 {
@@ -2710,6 +2663,15 @@ pub(super) fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl Int
             let is_reject = opt.kind.starts_with("reject");
             let hint = permission_option_hint(opt, &req.options);
 
+            let radio_tone = move || {
+                if is_allow {
+                    Hsla::from(success())
+                } else if is_reject {
+                    Hsla::from(error_tone())
+                } else {
+                    Hsla::from(rgb(theme::current().vars.accent))
+                }
+            };
             let radio = view()
                 .w(px(15.0))
                 .h(px(15.0))
@@ -2718,33 +2680,9 @@ pub(super) fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl Int
                 .border_1()
                 .items_center()
                 .justify_center()
-                .border_color(move || {
-                    let is_cur = cursor.get() == idx;
-                    if is_cur {
-                        if is_allow {
-                            Hsla::from(success())
-                        } else if is_reject {
-                            Hsla::from(error_tone())
-                        } else {
-                            Hsla::from(rgb(theme::current().vars.accent))
-                        }
-                    } else {
-                        Hsla::from(rgba(0xffffff33))
-                    }
-                })
+                .border_color(move || if cursor.get() == idx { radio_tone() } else { Hsla::from(rgba(0xffffff33)) })
                 .child(view().w(px(7.0)).h(px(7.0)).rounded_full().bg(move || {
-                    let is_cur = cursor.get() == idx;
-                    if is_cur {
-                        if is_allow {
-                            Hsla::from(success())
-                        } else if is_reject {
-                            Hsla::from(error_tone())
-                        } else {
-                            Hsla::from(rgb(theme::current().vars.accent))
-                        }
-                    } else {
-                        Hsla::from(rgba(0x00000000))
-                    }
+                    if cursor.get() == idx { radio_tone() } else { Hsla::from(rgba(0x00000000)) }
                 }));
 
             let mut label_row = view()

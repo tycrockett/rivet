@@ -89,6 +89,18 @@ fn clean_turn_preview(raw: &str) -> String {
 /// Groups transcript entries into turn ticks for the right-gutter outline rail.
 pub(super) fn build_turn_outline(entries: &[ThreadEntry], matches: &[SearchMatch]) -> Vec<TurnTick> {
     let mut ticks: Vec<TurnTick> = Vec::new();
+    let ensure_tick = |ticks: &mut Vec<TurnTick>, key: u64, label: &str| {
+        if ticks.is_empty() {
+            ticks.push(TurnTick {
+                turn_index: 0,
+                entry_key: key,
+                preview: label.to_owned(),
+                has_error: false,
+                has_edit: false,
+                match_count: 0,
+            });
+        }
+    };
     for entry in entries {
         match &entry.kind {
             EntryKind::User { text, .. } => {
@@ -108,16 +120,7 @@ pub(super) fn build_turn_outline(entries: &[ThreadEntry], matches: &[SearchMatch
                 });
             }
             EntryKind::Assistant { turn_meta, .. } => {
-                if ticks.is_empty() {
-                    ticks.push(TurnTick {
-                        turn_index: 0,
-                        entry_key: entry.key,
-                        preview: "Assistant".to_owned(),
-                        has_error: false,
-                        has_edit: false,
-                        match_count: 0,
-                    });
-                }
+                ensure_tick(&mut ticks, entry.key, "Assistant");
                 if let Some(last) = ticks.last_mut() {
                     if turn_meta.with_untracked(|m| m.as_ref().is_some_and(|tm| !tm.edited_files.is_empty())) {
                         last.has_edit = true;
@@ -125,28 +128,10 @@ pub(super) fn build_turn_outline(entries: &[ThreadEntry], matches: &[SearchMatch
                 }
             }
             EntryKind::Thought { .. } => {
-                if ticks.is_empty() {
-                    ticks.push(TurnTick {
-                        turn_index: 0,
-                        entry_key: entry.key,
-                        preview: "Thought".to_owned(),
-                        has_error: false,
-                        has_edit: false,
-                        match_count: 0,
-                    });
-                }
+                ensure_tick(&mut ticks, entry.key, "Thought");
             }
             EntryKind::ToolGroup(group) => {
-                if ticks.is_empty() {
-                    ticks.push(TurnTick {
-                        turn_index: 0,
-                        entry_key: entry.key,
-                        preview: "Tools".to_owned(),
-                        has_error: false,
-                        has_edit: false,
-                        match_count: 0,
-                    });
-                }
+                ensure_tick(&mut ticks, entry.key, "Tools");
                 if let Some(last) = ticks.last_mut() {
                     group.tools.with_untracked(|tools| {
                         for t in tools {
@@ -195,9 +180,6 @@ pub(super) fn transcript_find_bar(
 ) -> impl IntoElement {
     when(move || open.get(), move || {
         let iref = element_ref();
-        let jump_submit = on_jump.clone();
-        let jump_prev = on_jump.clone();
-        let jump_next = on_jump.clone();
         let close_esc = on_close.clone();
         let close_btn = on_close.clone();
 
@@ -223,6 +205,9 @@ pub(super) fn transcript_find_bar(
 
         let step_next_key = step_match.clone();
         let step_prev_key = step_match.clone();
+        let step_submit = step_match.clone();
+        let step_prev_btn = step_match.clone();
+        let step_next_btn = step_match;
         let close_key = on_close.clone();
         effect(move || {
             if !open.get() {
@@ -273,14 +258,7 @@ pub(super) fn transcript_find_bar(
                         query.set(next.to_owned());
                         active_idx.set(0);
                     })
-                    .on_submit(move |_: &str| {
-                        let len = matches.with_untracked(Vec::len);
-                        if len > 0 {
-                            let next = (active_idx.get_untracked() + 1) % len;
-                            active_idx.set(next);
-                            jump_submit(next);
-                        }
-                    })
+                    .on_submit(move |_: &str| step_submit(1))
                     .on_key_press(move |key: &str| {
                         if key == "Escape" {
                             close_esc();
@@ -312,15 +290,7 @@ pub(super) fn transcript_find_bar(
                     .rounded(px(4.0))
                     .hover(|s| s.bg(rgba(0xffffff16)))
                     .cursor_pointer()
-                    .on_press(move || {
-                        let len = matches.with_untracked(Vec::len);
-                        if len > 0 {
-                            let cur = active_idx.get_untracked();
-                            let prev = (cur + len - 1) % len;
-                            active_idx.set(prev);
-                            jump_prev(prev);
-                        }
-                    })
+                    .on_press(move || step_prev_btn(-1))
                     .child(text("↑").text_size(px(11.0)).text_color(muted())),
             )
             .child(
@@ -330,14 +300,7 @@ pub(super) fn transcript_find_bar(
                     .rounded(px(4.0))
                     .hover(|s| s.bg(rgba(0xffffff16)))
                     .cursor_pointer()
-                    .on_press(move || {
-                        let len = matches.with_untracked(Vec::len);
-                        if len > 0 {
-                            let next = (active_idx.get_untracked() + 1) % len;
-                            active_idx.set(next);
-                            jump_next(next);
-                        }
-                    })
+                    .on_press(move || step_next_btn(1))
                     .child(text("↓").text_size(px(11.0)).text_color(muted())),
             )
             .child(

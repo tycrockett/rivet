@@ -1280,56 +1280,12 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                     for session in items {
                                                         let live_pick = live_rows.clone();
                                                         let sid = session.session_id.clone();
-                                                        let title = session.title.clone().unwrap_or_else(|| {
-                                                            format!(
-                                                                "Untitled · {}",
-                                                                session.session_id.get(..8).unwrap_or(&session.session_id)
-                                                            )
-                                                        });
-                                                        let meta = format_session_meta(&session, now);
-                                                        let mut row = view()
-                                                            .w_full()
-                                                            .px(px(8.0))
-                                                            .py(px(6.0))
-                                                            .rounded(px(7.0))
-                                                            .gap(px(2.0))
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(rgba(0xffffff12)))
-                                                            .on_press(move || {
-                                                                reload_session(shell, id, &live_pick, Some(sid.clone()));
-                                                            })
-                                                            .child(
-                                                                view()
-                                                                    .w_full()
-                                                                    .flex_row()
-                                                                    .items_baseline()
-                                                                    .gap_2()
-                                                                    .child(
-                                                                        text(title)
-                                                                            .flex_1()
-                                                                            .min_w(px(0.0))
-                                                                            .number_of_lines(1)
-                                                                            .text_size(px(12.5))
-                                                                            .text_color(rgb(FG)),
-                                                                    )
-                                                                    .child(
-                                                                        text(meta)
-                                                                            .flex_shrink_0()
-                                                                            .font_family(terminals::font_family())
-                                                                            .text_size(px(10.5))
-                                                                            .text_color(faint()),
-                                                                    ),
-                                                            );
-                                                        if let Some(p) = session.last_prompt {
-                                                            row = row.child(
-                                                                text(p)
-                                                                    .w_full()
-                                                                    .number_of_lines(1)
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(faint()),
-                                                            );
-                                                        }
-                                                        card = card.child(row);
+                                                        card = card.child(session_summary_row(
+                                                            &session,
+                                                            now,
+                                                            None,
+                                                            move || reload_session(shell, id, &live_pick, Some(sid.clone())),
+                                                        ));
                                                     }
                                                     card
                                                 }

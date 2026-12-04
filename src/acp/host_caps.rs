@@ -174,18 +174,7 @@ impl TerminalExitStatus {
     }
 
     fn to_json(&self) -> Value {
-        let mut obj = serde_json::Map::new();
-        if let Some(code) = self.exit_code {
-            obj.insert("exitCode".into(), json!(code));
-        } else {
-            obj.insert("exitCode".into(), Value::Null);
-        }
-        if let Some(ref sig) = self.signal {
-            obj.insert("signal".into(), json!(sig));
-        } else {
-            obj.insert("signal".into(), Value::Null);
-        }
-        Value::Object(obj)
+        json!({ "exitCode": self.exit_code, "signal": self.signal })
     }
 }
 
@@ -339,20 +328,15 @@ impl TerminalManager {
             })
             .unwrap_or_default();
 
-        let cwd = params
+        let cwd = match params
             .get("cwd")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|p| {
-                let path = Path::new(p);
-                if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    Path::new(default_cwd).join(path)
-                }
-            })
-            .unwrap_or_else(|| PathBuf::from(default_cwd));
+        {
+            Some(p) => resolve_path(default_cwd, p)?,
+            None => PathBuf::from(default_cwd),
+        };
 
         let output_limit = params
             .get("outputByteLimit")
@@ -426,33 +410,25 @@ impl TerminalManager {
             killed: AtomicBool::new(false),
         });
 
-        let stdout_handle = stdout.map(|mut out| {
-            let term = term.clone();
-            thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = out.read(&mut buf) {
-                    if n == 0 {
-                        break;
+        fn spawn_pipe_reader(
+            pipe: Option<impl Read + Send + 'static>,
+            term: &Arc<ManagedTerminal>,
+        ) -> Option<thread::JoinHandle<()>> {
+            pipe.map(|mut reader| {
+                let term = term.clone();
+                thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = reader.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        term.state.lock().unwrap_or_else(|e| e.into_inner()).output.push(&buf[..n]);
                     }
-                    let mut st = term.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.output.push(&buf[..n]);
-                }
+                })
             })
-        });
-
-        let stderr_handle = stderr.map(|mut err| {
-            let term = term.clone();
-            thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = err.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut st = term.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.output.push(&buf[..n]);
-                }
-            })
-        });
+        }
+        let stdout_handle = spawn_pipe_reader(stdout, &term);
+        let stderr_handle = spawn_pipe_reader(stderr, &term);
 
         // Dedicated reaper thread: waits for child exit AND pipe readers to drain
         // before setting `exit_status` and waking any `terminal/wait_for_exit` waiters,
@@ -484,12 +460,16 @@ impl TerminalManager {
         Ok(json!({ "terminalId": id }))
     }
 
-    fn get_terminal(&self, params: Option<&Value>) -> Result<(String, Arc<ManagedTerminal>), (i64, String)> {
-        let term_id = params
+    fn parse_terminal_id(params: Option<&Value>) -> Result<&str, (i64, String)> {
+        params
             .and_then(|p| p.get("terminalId"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or((-32602, "Missing string `terminalId` parameter".to_owned()))?;
+            .ok_or((-32602, "Missing string `terminalId` parameter".to_owned()))
+    }
+
+    fn get_terminal(&self, params: Option<&Value>) -> Result<(String, Arc<ManagedTerminal>), (i64, String)> {
+        let term_id = Self::parse_terminal_id(params)?;
         let term = self
             .terminals
             .lock()
@@ -586,24 +566,19 @@ impl TerminalManager {
         Ok(json!({}))
     }
 
+    fn release_and_kill(term: &ManagedTerminal) {
+        {
+            let mut st = term.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.released = true;
+            term.cvar.notify_all();
+        }
+        term.kill_process_group();
+    }
+
     pub(in crate::acp) fn release(&self, params: Option<&Value>) -> Result<Value, (i64, String)> {
-        let term_id = params
-            .and_then(|p| p.get("terminalId"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or((-32602, "Missing string `terminalId` parameter".to_owned()))?;
-        let removed = self
-            .terminals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(term_id);
-        if let Some(term) = removed {
-            {
-                let mut st = term.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.released = true;
-                term.cvar.notify_all();
-            }
-            term.kill_process_group();
+        let term_id = Self::parse_terminal_id(params)?;
+        if let Some(term) = self.terminals.lock().unwrap_or_else(|e| e.into_inner()).remove(term_id) {
+            Self::release_and_kill(&term);
         }
         Ok(json!({}))
     }
@@ -614,12 +589,7 @@ impl TerminalManager {
             map.drain().map(|(_, t)| t).collect()
         };
         for term in all {
-            {
-                let mut st = term.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.released = true;
-                term.cvar.notify_all();
-            }
-            term.kill_process_group();
+            Self::release_and_kill(&term);
         }
     }
 }

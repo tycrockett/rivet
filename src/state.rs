@@ -380,13 +380,13 @@ fn restore_terminals(shell: Shell) {
                         ids.push(id);
                         reattached_agents += 1;
                     } else {
-                        ids.push(shell.adopt_agent(
+                        ids.push(shell.adopt_agent_with_mode(
                             a.cwd.clone(),
                             a.program.clone(),
                             a.args.clone(),
                             a.label.clone(),
                             a.command.clone(),
-                            a.session_id.clone(),
+                            crate::acp::SessionStartMode::from_resume(a.session_id.clone()),
                         ));
                         resumed_agents += 1;
                     }
@@ -1169,28 +1169,9 @@ impl Shell {
         id
     }
 
-    /// Registers an ACP agent tab and starts (or resumes) its subprocess without
-    /// placing it into a column yet; used by both [`Self::open_agent`] and
+    /// Registers an ACP agent tab and starts (or resumes/forks) its subprocess without
+    /// placing it into a column yet; used by both [`Self::open_agent_with_mode`] and
     /// [`restore_terminals`].
-    fn adopt_agent(
-        &self,
-        cwd: String,
-        program: String,
-        args: Vec<String>,
-        label: String,
-        command: String,
-        resume_session: Option<String>,
-    ) -> u64 {
-        self.adopt_agent_with_mode(
-            cwd,
-            program,
-            args,
-            label,
-            command,
-            crate::acp::SessionStartMode::from_resume(resume_session),
-        )
-    }
-
     fn adopt_agent_with_mode(
         &self,
         cwd: String,

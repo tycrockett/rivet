@@ -863,35 +863,15 @@ pub(super) fn tool_subagent_card(
                                         .text_color(faint()),
                                 )
                                 .child(
-                                    scroll().max_h(px(320.0)).child({
-                                        warm_workspace_paths(&link_cwd, path_cache_rev);
-                                        let memo = Rc::new(RefCell::new(LinkifyMemo::default()));
-                                        text_view()
-                                            .w_full()
-                                            .markdown(move || {
-                                                let _rev = path_cache_rev.get();
-                                                let is_streaming = job_is_running(tool.status.get());
-                                                let raw = tool.output.get();
-                                                Some(memo.borrow_mut().linkify_cached(
-                                                    &raw,
-                                                    &link_cwd,
-                                                    is_streaming,
-                                                    path_cache_rev,
-                                                ))
-                                            })
-                                            .styles(move || subagent_markdown_styles(shell))
-                                            .options(move || MarkdownOptions {
-                                                streaming: job_is_running(tool.status.get()),
-                                                ..MarkdownOptions::default()
-                                            })
-                                            .selectable(true)
-                                            .code_block_actions(vec![
-                                                TextViewCodeAction::new("copy").with_label("Copy"),
-                                            ])
-                                            .on_link_press(move |ev: &TextViewLinkPressEvent| {
-                                                handle_link_press(shell, &press_cwd, ev.url.as_ref());
-                                            })
-                                    }),
+                                    scroll().max_h(px(320.0)).child(linked_markdown_view(
+                                        shell,
+                                        link_cwd.clone(),
+                                        press_cwd.clone(),
+                                        path_cache_rev,
+                                        move || job_is_running(tool.status.get()),
+                                        move || subagent_markdown_styles(shell),
+                                        move || tool.output.get(),
+                                    )),
                                 )
                                 .into_element(),
                         )
@@ -1541,20 +1521,27 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
                             .into_element(),
                     )
                 }
-                DrawerViewTab::Input => {
-                    let pretty = tool.raw_input.with(|v| {
-                        v.as_ref()
-                            .and_then(|val| serde_json::to_string_pretty(val).ok())
-                            .unwrap_or_default()
-                    });
-                    if pretty.is_empty() {
+                DrawerViewTab::Input | DrawerViewTab::Output => {
+                    let (body, empty_label) = match tab {
+                        DrawerViewTab::Input => (
+                            tool.raw_input.with(|v| {
+                                v.as_ref()
+                                    .and_then(|val| serde_json::to_string_pretty(val).ok())
+                                    .unwrap_or_default()
+                            }),
+                            "No input",
+                        ),
+                        DrawerViewTab::Output => (tool.output.get(), "No output"),
+                        DrawerViewTab::Diff => unreachable!(),
+                    };
+                    if body.is_empty() {
                         Some(
                             view()
                                 .border_t_1()
                                 .border_color(line())
                                 .px_3()
                                 .py_2()
-                                .child(text("No input").text_size(px(11.0)).text_color(faint()))
+                                .child(text(empty_label).text_size(px(11.0)).text_color(faint()))
                                 .into_element(),
                         )
                     } else {
@@ -1566,38 +1553,7 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
                                 .px_3()
                                 .py_2()
                                 .child(
-                                    text(pretty)
-                                        .font_family(terminals::font_family())
-                                        .text_size(px(11.0))
-                                        .line_height(px(18.0))
-                                        .text_color(muted()),
-                                )
-                                .into_element(),
-                        )
-                    }
-                }
-                DrawerViewTab::Output => {
-                    let out = tool.output.get();
-                    if out.is_empty() {
-                        Some(
-                            view()
-                                .border_t_1()
-                                .border_color(line())
-                                .px_3()
-                                .py_2()
-                                .child(text("No output").text_size(px(11.0)).text_color(faint()))
-                                .into_element(),
-                        )
-                    } else {
-                        Some(
-                            scroll()
-                                .max_h(px(260.0))
-                                .border_t_1()
-                                .border_color(line())
-                                .px_3()
-                                .py_2()
-                                .child(
-                                    text(out)
+                                    text(body)
                                         .font_family(terminals::font_family())
                                         .text_size(px(11.0))
                                         .line_height(px(18.0))

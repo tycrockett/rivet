@@ -2115,6 +2115,128 @@ pub(super) fn mcp_drift_banner(shell: Shell, id: u64, live: LiveAgent) -> impl I
     })
 }
 
+fn composer_popover_shell(composer_h: Signal<f32>, max_w: f32) -> View {
+    view()
+        .absolute()
+        .bottom(move || px(composer_h.get() + 6.0))
+        .left_0()
+        .right_0()
+        .max_w(px(max_w))
+        .rounded(px(RADIUS))
+        .overflow_hidden()
+        .bg(move || ui_theme().popover)
+        .border_1()
+        .border_color(move || ui_theme().border)
+}
+
+fn popover_row_bg(idx: usize, active: bool, cursor: Signal<usize>) -> AdaptiveColor {
+    if cursor.get() == idx {
+        ui_theme().accent
+    } else if active {
+        rgba(0xffffff0d).into()
+    } else {
+        ui_theme().popover.opacity(0.0)
+    }
+}
+
+fn popover_option_inner(
+    idx: usize,
+    active: bool,
+    cursor: Signal<usize>,
+    check_color: impl Fn() -> Rgba + 'static,
+    name: String,
+    desc: Option<String>,
+) -> (Text, View) {
+    let mut body = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(2.0))
+        .child(
+            text(name)
+                .text_xs()
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(move || if active || cursor.get() == idx { rgb(FG) } else { muted() }),
+        );
+    if let Some(d) = desc {
+        body = body.child(text(d).text_size(px(10.0)).text_color(move || ui_theme().muted_foreground));
+    }
+    let check = text(if active { "✓" } else { " " })
+        .w(px(12.0))
+        .flex_shrink_0()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(check_color);
+    (check, body)
+}
+
+fn popover_option_row(
+    idx: usize,
+    active: bool,
+    cursor: Signal<usize>,
+    name: String,
+    desc: Option<String>,
+    on_pick: impl Fn() + 'static,
+) -> View {
+    let (check, body) = popover_option_inner(
+        idx,
+        active,
+        cursor,
+        move || rgb(theme::current().vars.accent),
+        name,
+        desc,
+    );
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py(px(7.0))
+        .cursor_pointer()
+        .bg(move || popover_row_bg(idx, active, cursor))
+        .on_mouse_enter(move |_: &_| cursor.set(idx))
+        .on_press_down(on_pick)
+        .child(check)
+        .child(body)
+}
+
+fn selector_chip(
+    glyph: &'static str,
+    label: impl IntoReactive<SharedString>,
+    tone: Rgba,
+    is_open: impl Fn() -> bool + 'static,
+    status: Signal<AgentStatus>,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let enabled = move || !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited);
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.0))
+        .rounded_full()
+        .px_2()
+        .py(px(4.0))
+        .bg(move || if is_open() { rgba(0xffffff38) } else { rgba(0xffffff24) })
+        .hover(|s| s.bg(rgba(0xffffff33)))
+        .cursor_pointer()
+        .opacity(move || if enabled() { 1.0_f32 } else { 0.5_f32 })
+        .on_press(move || {
+            if !matches!(status.get_untracked(), AgentStatus::Starting | AgentStatus::Exited) {
+                on_press();
+            }
+        })
+        .child(text(glyph).flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
+        .child(
+            text(label)
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tone),
+        )
+}
+
 pub(super) fn composer(
     shell: Shell,
     id: u64,
@@ -2148,6 +2270,13 @@ pub(super) fn composer(
             || mcp_menu_open.get()
             || active_config_menu.with(Option::is_some)
     });
+    let close_popovers = move || {
+        mode_menu_open.set(false);
+        model_menu_open.set(false);
+        mcp_menu_open.set(false);
+        active_config_menu.set(None);
+        model_filter.set(String::new());
+    };
     let segments = live.composer_segments;
     let attachments = live.attachments;
     let entries = live.entries;
@@ -2385,7 +2514,7 @@ pub(super) fn composer(
             Some((idx, segs.len(), is_block, at_top, at_bottom, at_start, at_end))
         })
     });
-    let can_up_from_composer = computed(move || {
+    let nav_segment_edges = computed(move || {
         if !any_focused.get()
             || open.get().is_some()
             || any_popover_open.get()
@@ -2393,62 +2522,33 @@ pub(super) fn composer(
             || question_keys_active.get()
             || prompt_nav.get().is_some()
         {
-            return false;
+            return None;
         }
-        let Some((idx, _, is_block, at_top, _, _, _)) = segment_edges.get() else {
+        segment_edges.get()
+    });
+    let can_up_from_composer = computed(move || {
+        let Some((idx, _, is_block, at_top, _, _, _)) = nav_segment_edges.get() else {
             return false;
         };
         if !at_top {
             return false;
         }
-        if idx > 0 {
-            return true;
-        }
-        let has_queue = !queued.with(Vec::is_empty);
-        let has_sent = has_sent_prompts_tracked(entries);
-        has_queue || is_block || has_sent
+        idx > 0 || !queued.with(Vec::is_empty) || is_block || has_sent_prompts_tracked(entries)
     });
     let can_down_from_composer = computed(move || {
-        if !any_focused.get()
-            || open.get().is_some()
-            || any_popover_open.get()
-            || permission_keys_active.get()
-            || question_keys_active.get()
-            || prompt_nav.get().is_some()
-        {
-            return false;
-        }
-        let Some((idx, len, is_block, _, at_bottom, _, _)) = segment_edges.get() else {
+        let Some((idx, len, is_block, _, at_bottom, _, _)) = nav_segment_edges.get() else {
             return false;
         };
         at_bottom && (idx + 1 < len || is_block)
     });
     let can_left_from_composer = computed(move || {
-        if !any_focused.get()
-            || open.get().is_some()
-            || any_popover_open.get()
-            || permission_keys_active.get()
-            || question_keys_active.get()
-            || prompt_nav.get().is_some()
-        {
-            return false;
-        }
-        let Some((idx, _, _, _, _, at_start, _)) = segment_edges.get() else {
+        let Some((idx, _, _, _, _, at_start, _)) = nav_segment_edges.get() else {
             return false;
         };
         at_start && idx > 0
     });
     let can_right_from_composer = computed(move || {
-        if !any_focused.get()
-            || open.get().is_some()
-            || any_popover_open.get()
-            || permission_keys_active.get()
-            || question_keys_active.get()
-            || prompt_nav.get().is_some()
-        {
-            return false;
-        }
-        let Some((idx, len, _, _, _, _, at_end)) = segment_edges.get() else {
+        let Some((idx, len, _, _, _, _, at_end)) = nav_segment_edges.get() else {
             return false;
         };
         at_end && idx + 1 < len
@@ -2545,11 +2645,7 @@ pub(super) fn composer(
                 esc_live.prompt_nav.set(None);
                 esc_live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
             } else if any_popover_open.get_untracked() {
-                mode_menu_open.set(false);
-                model_menu_open.set(false);
-                mcp_menu_open.set(false);
-                active_config_menu.set(None);
-                model_filter.set(String::new());
+                close_popovers();
             } else if let Some(m) = open.get_untracked() {
                 dismissed.set(Some(m.from));
             } else if esc_live.parked_overlay.with_untracked(Option::is_some) {
@@ -2942,11 +3038,7 @@ pub(super) fn composer(
                 }
             });
             on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-                mode_menu_open.set(false);
-                model_menu_open.set(false);
-                mcp_menu_open.set(false);
-                active_config_menu.set(None);
-                model_filter.set(String::new());
+                close_popovers();
             });
             if !any_focused.get() {
                 let confirm = confirm_enter.clone();
@@ -3015,18 +3107,9 @@ pub(super) fn composer(
                     activate_permission_cursor(shell, id, &live_enter);
                 });
             }
-            for digit in 1..=9usize {
-                let key = match digit {
-                    1 => "1",
-                    2 => "2",
-                    3 => "3",
-                    4 => "4",
-                    5 => "5",
-                    6 => "6",
-                    7 => "7",
-                    8 => "8",
-                    _ => "9",
-                };
+            const DIGIT_KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            for (idx, &key) in DIGIT_KEYS.iter().enumerate() {
+                let digit = idx + 1;
                 let live_d = p_digit_live.clone();
                 on_key_with(key, KeyOptions { when: When::Always, ..Default::default() }, move |_| {
                     pick_permission_by_digit(shell, id, &live_d, digit);
@@ -3133,17 +3216,7 @@ pub(super) fn composer(
             let live_pick = model_pick_live.clone();
             let confirm_filter = confirm_popover.clone();
             let show_filter = models.with_untracked(|m| m.as_ref().is_some_and(|sm| sm.available.len() >= 8));
-            view()
-                .absolute()
-                .bottom(move || px(composer_h.get() + 6.0))
-                .left_0()
-                .right_0()
-                .max_w(px(440.0))
-                .rounded(px(RADIUS))
-                .overflow_hidden()
-                .bg(move || ui_theme().popover)
-                .border_1()
-                .border_color(move || ui_theme().border)
+            composer_popover_shell(composer_h, 440.0)
                 .child(when(move || show_filter, move || {
                     let confirm_sub = confirm_filter.clone();
                     let iref = element_ref();
@@ -3198,59 +3271,18 @@ pub(super) fn composer(
                                 let opt_id = opt.id.clone();
                                 let cid = config_id.clone();
                                 let live_opt = live_pick.clone();
-                                let mut body = view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(opt.name.clone())
-                                            .text_xs()
-                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                            .text_color(move || {
-                                                if active || popover_cursor.get() == idx { rgb(FG) } else { muted() }
-                                            }),
-                                    );
-                                if let Some(ref desc) = opt.description {
-                                    body = body.child(
-                                        text(desc.clone())
-                                            .text_size(px(10.0))
-                                            .text_color(move || ui_theme().muted_foreground),
-                                    );
-                                }
-                                col = col.child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_3()
-                                        .py(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(move || {
-                                            if popover_cursor.get() == idx {
-                                                ui_theme().accent
-                                            } else if active {
-                                                rgba(0xffffff0d).into()
-                                            } else {
-                                                ui_theme().popover.opacity(0.0)
-                                            }
-                                        })
-                                        .on_mouse_enter(move |_: &_| popover_cursor.set(idx))
-                                        .on_press_down(move || {
-                                            model_menu_open.set(false);
-                                            model_filter.set(String::new());
-                                            set_model(&live_opt, cid.as_deref(), &opt_id);
-                                        })
-                                        .child(
-                                            text(if active { "✓" } else { " " })
-                                                .w(px(12.0))
-                                                .flex_shrink_0()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(move || rgb(theme::current().vars.accent)),
-                                        )
-                                        .child(body),
-                                );
+                                col = col.child(popover_option_row(
+                                    idx,
+                                    active,
+                                    popover_cursor,
+                                    opt.name.clone(),
+                                    opt.description.clone(),
+                                    move || {
+                                        model_menu_open.set(false);
+                                        model_filter.set(String::new());
+                                        set_model(&live_opt, cid.as_deref(), &opt_id);
+                                    },
+                                ));
                             }
                             Some(col)
                         })),
@@ -3258,17 +3290,7 @@ pub(super) fn composer(
         }))
         .child(when(move || mode_menu_open.get() && open.get().is_none(), move || {
             let live_pick = mode_pick_live.clone();
-            view()
-                .absolute()
-                .bottom(move || px(composer_h.get() + 6.0))
-                .left_0()
-                .right_0()
-                .max_w(px(420.0))
-                .rounded(px(RADIUS))
-                .overflow_hidden()
-                .bg(move || ui_theme().popover)
-                .border_1()
-                .border_color(move || ui_theme().border)
+            composer_popover_shell(composer_h, 420.0)
                 .child(dynamic(move || {
                     let m = modes.get()?;
                     let cur = m.current_id.clone();
@@ -3286,25 +3308,14 @@ pub(super) fn composer(
                         let live_opt = live_pick.clone();
                         let live_def = live_pick.clone();
                         let tone = mode_tone(&opt.id);
-                        let mut body = view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(
-                                text(opt.name)
-                                    .text_xs()
-                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                    .text_color(move || {
-                                        if active || popover_cursor.get() == idx { rgb(FG) } else { muted() }
-                                    }),
-                            );
-                        if let Some(desc) = opt.description {
-                            body = body.child(
-                                text(desc)
-                                    .text_size(px(10.0))
-                                    .text_color(move || ui_theme().muted_foreground),
-                            );
-                        }
+                        let (check, body) = popover_option_inner(
+                            idx,
+                            active,
+                            popover_cursor,
+                            move || tone,
+                            opt.name,
+                            opt.description,
+                        );
                         col = col.child(
                             view()
                                 .w_full()
@@ -3313,15 +3324,7 @@ pub(super) fn composer(
                                 .gap_2()
                                 .px_3()
                                 .py(px(7.0))
-                                .bg(move || {
-                                    if popover_cursor.get() == idx {
-                                        ui_theme().accent
-                                    } else if active {
-                                        rgba(0xffffff0d).into()
-                                    } else {
-                                        ui_theme().popover.opacity(0.0)
-                                    }
-                                })
+                                .bg(move || popover_row_bg(idx, active, popover_cursor))
                                 .on_mouse_enter(move |_: &_| popover_cursor.set(idx))
                                 .child(
                                     view()
@@ -3335,14 +3338,7 @@ pub(super) fn composer(
                                             mode_menu_open.set(false);
                                             set_mode(&live_opt, &opt_id);
                                         })
-                                        .child(
-                                            text(if active { "✓" } else { " " })
-                                                .w(px(12.0))
-                                                .flex_shrink_0()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(tone),
-                                        )
+                                        .child(check)
                                         .child(body),
                                 )
                                 .child(
@@ -3378,17 +3374,7 @@ pub(super) fn composer(
         }))
         .child(when(move || active_config_menu.with(Option::is_some) && open.get().is_none(), move || {
             let live_pick = config_pick_live.clone();
-            view()
-                .absolute()
-                .bottom(move || px(composer_h.get() + 6.0))
-                .left_0()
-                .right_0()
-                .max_w(px(380.0))
-                .rounded(px(RADIUS))
-                .overflow_hidden()
-                .bg(move || ui_theme().popover)
-                .border_1()
-                .border_color(move || ui_theme().border)
+            composer_popover_shell(composer_h, 380.0)
                 .child(
                     scroll().max_h(px(260.0)).child(dynamic(move || {
                         let cfg_id = active_config_menu.get()?;
@@ -3413,58 +3399,17 @@ pub(super) fn composer(
                             let val = choice.value.clone();
                             let cid = opt.id.clone();
                             let live_opt = live_pick.clone();
-                            let mut body = view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(2.0))
-                                .child(
-                                    text(choice.name)
-                                        .text_xs()
-                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                        .text_color(move || {
-                                            if active || popover_cursor.get() == idx { rgb(FG) } else { muted() }
-                                        }),
-                                );
-                            if let Some(desc) = choice.description {
-                                body = body.child(
-                                    text(desc)
-                                        .text_size(px(10.0))
-                                        .text_color(move || ui_theme().muted_foreground),
-                                );
-                            }
-                            col = col.child(
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3()
-                                    .py(px(7.0))
-                                    .cursor_pointer()
-                                    .bg(move || {
-                                        if popover_cursor.get() == idx {
-                                            ui_theme().accent
-                                        } else if active {
-                                            rgba(0xffffff0d).into()
-                                        } else {
-                                            ui_theme().popover.opacity(0.0)
-                                        }
-                                    })
-                                    .on_mouse_enter(move |_: &_| popover_cursor.set(idx))
-                                    .on_press_down(move || {
-                                        active_config_menu.set(None);
-                                        set_config_option(&live_opt, &cid, &val);
-                                    })
-                                    .child(
-                                        text(if active { "✓" } else { " " })
-                                            .w(px(12.0))
-                                            .flex_shrink_0()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(move || rgb(theme::current().vars.accent)),
-                                    )
-                                    .child(body),
-                            );
+                            col = col.child(popover_option_row(
+                                idx,
+                                active,
+                                popover_cursor,
+                                choice.name,
+                                choice.description,
+                                move || {
+                                    active_config_menu.set(None);
+                                    set_config_option(&live_opt, &cid, &val);
+                                },
+                            ));
                         }
                         Some(col)
                     })),
@@ -3474,17 +3419,7 @@ pub(super) fn composer(
             let live_mcp = mcp_popover_live.clone();
             let harness_mcp = live_mcp.harness.clone();
             let spawned_sig = live_mcp.spawned_mcp_servers;
-            view()
-                .absolute()
-                .bottom(move || px(composer_h.get() + 6.0))
-                .left_0()
-                .right_0()
-                .max_w(px(400.0))
-                .rounded(px(RADIUS))
-                .overflow_hidden()
-                .bg(move || ui_theme().popover)
-                .border_1()
-                .border_color(move || ui_theme().border)
+            composer_popover_shell(composer_h, 400.0)
                 .child(dynamic(move || {
                     let _rev = crate::mcp::config::tracked_rev();
                     let spawned = spawned_sig.get();
@@ -3781,50 +3716,26 @@ pub(super) fn composer(
                                 let unselected = current_label.is_none();
                                 let label = format!("{} ▾", current_label.unwrap_or_else(|| "Select model".into()));
                                 let tone = if unselected { warning() } else { muted() };
-                                let enabled = !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited);
-                                return Some(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .min_w(px(0.0))
-                                        .rounded_full()
-                                        .px_2()
-                                        .py(px(4.0))
-                                        .bg(move || {
-                                            if model_menu_open.get() { rgba(0xffffff38) } else { rgba(0xffffff24) }
-                                        })
-                                        .hover(|s| s.bg(rgba(0xffffff33)))
-                                        .cursor_pointer()
-                                        .opacity(if enabled { 1.0_f32 } else { 0.5_f32 })
-                                        .on_press(move || {
-                                            if enabled {
-                                                let opening = !model_menu_open.get_untracked();
-                                                mode_menu_open.set(false);
-                                                mcp_menu_open.set(false);
-                                                active_config_menu.set(None);
-                                                model_filter.set(String::new());
-                                                if opening {
-                                                    let cur_idx = models.with_untracked(|opt| {
-                                                        opt.as_ref().and_then(|m| {
-                                                            m.available.iter().position(|x| x.id == m.current_id)
-                                                        })
-                                                    }).unwrap_or(0);
-                                                    popover_cursor.set(cur_idx);
-                                                }
-                                                model_menu_open.set(opening);
-                                            }
-                                        })
-                                        .child(text("◈").flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
-                                        .child(
-                                            text(label)
-                                                .min_w(px(0.0))
-                                                .number_of_lines(1)
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(tone),
-                                        ),
-                                );
+                                return Some(selector_chip(
+                                    "◈",
+                                    label,
+                                    tone,
+                                    move || model_menu_open.get(),
+                                    status,
+                                    move || {
+                                        let opening = !model_menu_open.get_untracked();
+                                        close_popovers();
+                                        if opening {
+                                            let cur_idx = models.with_untracked(|opt| {
+                                                opt.as_ref().and_then(|m| {
+                                                    m.available.iter().position(|x| x.id == m.current_id)
+                                                })
+                                            }).unwrap_or(0);
+                                            popover_cursor.set(cur_idx);
+                                        }
+                                        model_menu_open.set(opening);
+                                    },
+                                ));
                             }
                             let m = model.get()?;
                             Some(chip("◈", m, muted).py(px(4.0)))
@@ -3836,47 +3747,26 @@ pub(super) fn composer(
                             }
                             let label = format!("{} ▾", m.current_name());
                             let tone = mode_tone(&m.current_id);
-                            let enabled = !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited);
-                            Some(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .min_w(px(0.0))
-                                    .rounded_full()
-                                    .px_2()
-                                    .py(px(4.0))
-                                    .bg(move || if mode_menu_open.get() { rgba(0xffffff38) } else { rgba(0xffffff24) })
-                                    .hover(|s| s.bg(rgba(0xffffff33)))
-                                    .cursor_pointer()
-                                    .opacity(if enabled { 1.0_f32 } else { 0.5_f32 })
-                                    .on_press(move || {
-                                        if enabled {
-                                            let opening = !mode_menu_open.get_untracked();
-                                            model_menu_open.set(false);
-                                            mcp_menu_open.set(false);
-                                            active_config_menu.set(None);
-                                            if opening {
-                                                let cur_idx = modes.with_untracked(|opt| {
-                                                    opt.as_ref().and_then(|m| {
-                                                        m.available.iter().position(|x| x.id == m.current_id)
-                                                    })
-                                                }).unwrap_or(0);
-                                                popover_cursor.set(cur_idx);
-                                            }
-                                            mode_menu_open.set(opening);
-                                        }
-                                    })
-                                    .child(text("◐").flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
-                                    .child(
-                                        text(label)
-                                            .min_w(px(0.0))
-                                            .number_of_lines(1)
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tone),
-                                    ),
-                            )
+                            Some(selector_chip(
+                                "◐",
+                                label,
+                                tone,
+                                move || mode_menu_open.get(),
+                                status,
+                                move || {
+                                    let opening = !mode_menu_open.get_untracked();
+                                    close_popovers();
+                                    if opening {
+                                        let cur_idx = modes.with_untracked(|opt| {
+                                            opt.as_ref().and_then(|m| {
+                                                m.available.iter().position(|x| x.id == m.current_id)
+                                            })
+                                        }).unwrap_or(0);
+                                        popover_cursor.set(cur_idx);
+                                    }
+                                    mode_menu_open.set(opening);
+                                },
+                            ))
                         }))
                         .child(each(
                             move || {
@@ -3889,39 +3779,27 @@ pub(super) fn composer(
                             },
                             |o| o.id.clone(),
                             move |item, _| {
-                                let opt = item.get_untracked();
-                                let cfg_id = opt.id.clone();
-                                let cfg_id_bg = cfg_id.clone();
+                                let cfg_id = item.get_untracked().id.clone();
+                                let cfg_id_open = cfg_id.clone();
                                 let cfg_id_click = cfg_id.clone();
-                                let cfg_id_label = cfg_id.clone();
-                                let enabled = move || !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited);
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .min_w(px(0.0))
-                                    .rounded_full()
-                                    .px_2()
-                                    .py(px(4.0))
-                                    .bg(move || {
-                                        if active_config_menu.with(|c| c.as_deref() == Some(cfg_id_bg.as_str())) {
-                                            rgba(0xffffff38)
-                                        } else {
-                                            rgba(0xffffff24)
-                                        }
-                                    })
-                                    .hover(|s| s.bg(rgba(0xffffff33)))
-                                    .cursor_pointer()
-                                    .opacity(move || if enabled() { 1.0_f32 } else { 0.5_f32 })
-                                    .on_press(move || {
-                                        if !enabled() {
-                                            return;
-                                        }
+                                let cfg_id_label = cfg_id;
+                                selector_chip(
+                                    "◇",
+                                    move || {
+                                        SharedString::from(config_options.with(|list| {
+                                            list.iter()
+                                                .find(|o| o.id == cfg_id_label)
+                                                .map(|o| format!("{} ▾", o.current_name()))
+                                                .unwrap_or_default()
+                                        }))
+                                    },
+                                    muted(),
+                                    move || active_config_menu.with(|c| c.as_deref() == Some(cfg_id_open.as_str())),
+                                    status,
+                                    move || {
                                         let opening = active_config_menu
                                             .with_untracked(|c| c.as_deref() != Some(cfg_id_click.as_str()));
-                                        mode_menu_open.set(false);
-                                        model_menu_open.set(false);
-                                        mcp_menu_open.set(false);
+                                        close_popovers();
                                         if opening {
                                             let cur_idx = config_options.with_untracked(|list| {
                                                 list.iter().find(|o| o.id == cfg_id_click).and_then(|o| {
@@ -3930,26 +3808,9 @@ pub(super) fn composer(
                                             }).unwrap_or(0);
                                             popover_cursor.set(cur_idx);
                                             active_config_menu.set(Some(cfg_id_click.clone()));
-                                        } else {
-                                            active_config_menu.set(None);
                                         }
-                                    })
-                                    .child(text("◇").flex_shrink(0.0).text_size(px(10.0)).text_color(muted()))
-                                    .child(
-                                        text(move || {
-                                            config_options.with(|list| {
-                                                list.iter()
-                                                    .find(|o| o.id == cfg_id_label)
-                                                    .map(|o| format!("{} ▾", o.current_name()))
-                                                    .unwrap_or_default()
-                                            })
-                                        })
-                                        .min_w(px(0.0))
-                                        .number_of_lines(1)
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(muted()),
-                                    )
+                                    },
+                                )
                             },
                         ))
                         .child(context_usage_chip(usage, model, models))
@@ -3968,9 +3829,7 @@ pub(super) fn composer(
                                 .cursor_pointer()
                                 .on_press(move || {
                                     let opening = !mcp_menu_open.get_untracked();
-                                    mode_menu_open.set(false);
-                                    model_menu_open.set(false);
-                                    active_config_menu.set(None);
+                                    close_popovers();
                                     mcp_menu_open.set(opening);
                                 })
                                 .child(when(

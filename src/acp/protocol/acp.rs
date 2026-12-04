@@ -80,82 +80,21 @@ impl AcpAdapter {
         )
     }
 
-    pub(in crate::acp) fn send_session_new(
+    pub(in crate::acp) fn send_session_start(
         &self,
         client: &LocalClient,
         cwd: &str,
         mcp_servers: &[&McpServerConfig],
+        method: &str,
+        kind: PendingMethod,
+        session_id: Option<&str>,
     ) -> Result<(), String> {
         let mcp_servers: Vec<Value> = mcp_servers.iter().map(|s| s.to_json()).collect();
-        self.send_request(
-            client,
-            PendingMethod::SessionNew,
-            "session/new",
-            json!({
-                "cwd": cwd,
-                "mcpServers": mcp_servers,
-            }),
-        )
-    }
-
-    pub(in crate::acp) fn send_session_load(
-        &self,
-        client: &LocalClient,
-        cwd: &str,
-        session_id: String,
-        mcp_servers: &[&McpServerConfig],
-    ) -> Result<(), String> {
-        let mcp_servers: Vec<Value> = mcp_servers.iter().map(|s| s.to_json()).collect();
-        self.send_request(
-            client,
-            PendingMethod::SessionLoad(session_id.clone()),
-            "session/load",
-            json!({
-                "sessionId": session_id,
-                "cwd": cwd,
-                "mcpServers": mcp_servers,
-            }),
-        )
-    }
-
-    pub(in crate::acp) fn send_session_resume(
-        &self,
-        client: &LocalClient,
-        cwd: &str,
-        session_id: String,
-        mcp_servers: &[&McpServerConfig],
-    ) -> Result<(), String> {
-        let mcp_servers: Vec<Value> = mcp_servers.iter().map(|s| s.to_json()).collect();
-        self.send_request(
-            client,
-            PendingMethod::SessionResume(session_id.clone()),
-            "session/resume",
-            json!({
-                "sessionId": session_id,
-                "cwd": cwd,
-                "mcpServers": mcp_servers,
-            }),
-        )
-    }
-
-    pub(in crate::acp) fn send_session_fork(
-        &self,
-        client: &LocalClient,
-        cwd: &str,
-        session_id: String,
-        mcp_servers: &[&McpServerConfig],
-    ) -> Result<(), String> {
-        let mcp_servers: Vec<Value> = mcp_servers.iter().map(|s| s.to_json()).collect();
-        self.send_request(
-            client,
-            PendingMethod::SessionFork(session_id.clone()),
-            "session/fork",
-            json!({
-                "sessionId": session_id,
-                "cwd": cwd,
-                "mcpServers": mcp_servers,
-            }),
-        )
+        let mut params = json!({ "cwd": cwd, "mcpServers": mcp_servers });
+        if let Some(sid) = session_id {
+            params["sessionId"] = json!(sid);
+        }
+        self.send_request(client, kind, method, params)
     }
 
     pub(in crate::acp) fn send_set_model(
@@ -723,7 +662,7 @@ pub(in crate::acp) fn handle_message(
                 // Stored/forked session may no longer exist on disk; fall back to a fresh session.
                 state.reset_session_usage();
                 let servers = state.filter_mcp_servers(mcp_servers);
-                if let Err(e) = adapter.send_session_new(client, cwd, &servers) {
+                if let Err(e) = adapter.send_session_start(client, cwd, &servers, "session/new", PendingMethod::SessionNew, None) {
                     let _ = tx.send(AcpEvent::Error(e));
                 }
             }
@@ -815,59 +754,48 @@ pub(in crate::acp) fn handle_message(
             let servers = state.filter_mcp_servers(mcp_servers);
             let mode = std::mem::take(start_mode);
             let start = match mode {
-                SessionStartMode::Fork(sid) if supports_fork && !sid.is_empty() => {
-                    adapter.send_session_fork(client, cwd, sid, &servers)
-                }
-                SessionStartMode::Resume(sid) if supports_resume && !sid.is_empty() => {
-                    adapter.send_session_resume(client, cwd, sid, &servers)
-                }
+                SessionStartMode::Fork(sid) if supports_fork && !sid.is_empty() => adapter.send_session_start(
+                    client, cwd, &servers, "session/fork", PendingMethod::SessionFork(sid.clone()), Some(&sid),
+                ),
+                SessionStartMode::Resume(sid) if supports_resume && !sid.is_empty() => adapter.send_session_start(
+                    client, cwd, &servers, "session/resume", PendingMethod::SessionResume(sid.clone()), Some(&sid),
+                ),
                 SessionStartMode::Resume(sid) | SessionStartMode::Load(sid) if supports_load && !sid.is_empty() => {
-                    adapter.send_session_load(client, cwd, sid, &servers)
+                    adapter.send_session_start(
+                        client, cwd, &servers, "session/load", PendingMethod::SessionLoad(sid.clone()), Some(&sid),
+                    )
                 }
-                _ => adapter.send_session_new(client, cwd, &servers),
+                _ => adapter.send_session_start(client, cwd, &servers, "session/new", PendingMethod::SessionNew, None),
             };
             if let Err(e) = start {
                 let _ = tx.send(AcpEvent::Error(e));
             }
         }
-        PendingMethod::SessionNew => {
-            if let Some(sid) = result.get("sessionId").and_then(Value::as_str).map(str::to_owned) {
-                *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
-                let models = extract_models(result);
-                let model = extract_model_from_config_options(result.get("configOptions"))
-                    .or_else(|| models.as_ref().and_then(|m| m.current_name().map(str::to_owned)));
-                let modes = extract_modes(result);
-                state.note_model(model.as_deref());
-                if let Some(parsed) = extract_usage_from_value(result, None, state.last_usage.and_then(|u| u.size), false, false) {
-                    if let Some(usage) = state.apply_parsed_usage(parsed, true, true) {
-                        let _ = tx.send(AcpEvent::Usage(usage));
-                    }
+        PendingMethod::SessionNew
+        | PendingMethod::SessionLoad(_)
+        | PendingMethod::SessionResume(_)
+        | PendingMethod::SessionFork(_) => {
+            let (resolved_sid, allow_fallback_zero) = match kind {
+                PendingMethod::SessionNew => {
+                    let Some(sid) = result.get("sessionId").and_then(Value::as_str).map(str::to_owned) else {
+                        let _ = tx.send(AcpEvent::Error("session/new returned no sessionId".into()));
+                        return;
+                    };
+                    (sid, true)
                 }
-                let _ = tx.send(AcpEvent::Ready {
-                    session_id: sid,
-                    agent_name: state.agent_name.clone(),
-                    model,
-                    models,
-                    modes,
-                });
-                let cfg_opts: Vec<SessionConfigOption> = parse_config_options(result.get("configOptions"))
-                    .into_iter()
-                    .filter(|o| !o.is_model_or_mode())
-                    .collect();
-                if !cfg_opts.is_empty() {
-                    let _ = tx.send(AcpEvent::ConfigOptions(cfg_opts));
-                }
-            } else {
-                let _ = tx.send(AcpEvent::Error("session/new returned no sessionId".into()));
-            }
-        }
-        PendingMethod::SessionLoad(sid) | PendingMethod::SessionResume(sid) | PendingMethod::SessionFork(sid) => {
-            let resolved_sid = result
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or(sid);
+                PendingMethod::SessionLoad(sid)
+                | PendingMethod::SessionResume(sid)
+                | PendingMethod::SessionFork(sid) => (
+                    result
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or(sid),
+                    false,
+                ),
+                _ => unreachable!(),
+            };
             *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolved_sid.clone());
             let models = extract_models(result);
             let model = extract_model_from_config_options(result.get("configOptions"))
@@ -875,7 +803,7 @@ pub(in crate::acp) fn handle_message(
             let modes = extract_modes(result);
             state.note_model(model.as_deref());
             if let Some(parsed) = extract_usage_from_value(result, None, state.last_usage.and_then(|u| u.size), false, false) {
-                if let Some(usage) = state.apply_parsed_usage(parsed, true, false) {
+                if let Some(usage) = state.apply_parsed_usage(parsed, true, allow_fallback_zero) {
                     let _ = tx.send(AcpEvent::Usage(usage));
                 }
             }
@@ -1596,32 +1524,18 @@ pub(in crate::acp) fn parse_config_options(options: Option<&Value>) -> Vec<Sessi
 }
 
 pub(in crate::acp) fn extract_model_from_config_options(options: Option<&Value>) -> Option<String> {
-    let arr = options?.as_array()?;
-    let opt = arr
-        .iter()
-        .find(|o| o.get("category").and_then(Value::as_str) == Some("model") || o.get("id").and_then(Value::as_str) == Some("model"))?;
-    let current = opt.get("currentValue").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
-    // Prefer the human-readable option name if present (searching grouped options too), else the raw id.
-    fn find_name<'a>(items: &'a [Value], current: &str) -> Option<&'a str> {
-        for item in items {
-            if let Some(sub) = item.get("options").and_then(Value::as_array) {
-                for s in sub {
-                    if s.get("value").and_then(Value::as_str) == Some(current) {
-                        if let Some(n) = s.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
-                            return Some(n);
-                        }
-                    }
-                }
-            } else if item.get("value").and_then(Value::as_str) == Some(current) {
-                if let Some(n) = item.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
-                    return Some(n);
-                }
-            }
-        }
-        None
+    if let Some(m) = extract_models_from_config_options(options) {
+        return m.current_name().map(str::to_owned).or_else(|| (!m.current_id.is_empty()).then_some(m.current_id));
     }
-    let name = opt.get("options").and_then(Value::as_array).and_then(|opts| find_name(opts, current));
-    Some(name.unwrap_or(current).to_owned())
+    options?
+        .as_array()?
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("model") || o.get("id").and_then(Value::as_str) == Some("model"))?
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 pub(in crate::acp) fn extract_models(result: &Value) -> Option<SessionModels> {
@@ -1674,58 +1588,18 @@ pub(in crate::acp) fn extract_models(result: &Value) -> Option<SessionModels> {
 }
 
 pub(in crate::acp) fn extract_models_from_config_options(options: Option<&Value>) -> Option<SessionModels> {
-    let arr = options?.as_array()?;
-    let opt = arr
-        .iter()
-        .find(|o| o.get("category").and_then(Value::as_str) == Some("model") || o.get("id").and_then(Value::as_str) == Some("model"))?;
-    let config_id = opt
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("model")
-        .to_owned();
-    let current_id = opt
-        .get("currentValue")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    let mut available = Vec::new();
-    let mut push_item = |item: &Value| {
-        let Some(id) = item.get("value").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-            return;
-        };
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        available.push(SessionModel { id: id.to_owned(), name, description });
-    };
-    if let Some(opts) = opt.get("options").and_then(Value::as_array) {
-        for item in opts {
-            if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
-                for sub in group_opts {
-                    push_item(sub);
-                }
-            } else {
-                push_item(item);
-            }
-        }
-    }
-    if available.is_empty() {
-        return None;
-    }
-    Some(SessionModels { config_id, current_id, available })
+    let opt = parse_config_options(options)
+        .into_iter()
+        .find(|o| o.category.as_deref() == Some("model") || o.id == "model")?;
+    Some(SessionModels {
+        config_id: opt.id,
+        current_id: opt.current_value,
+        available: opt
+            .options
+            .into_iter()
+            .map(|c| SessionModel { id: c.value, name: c.name, description: c.description })
+            .collect(),
+    })
 }
 
 pub(in crate::acp) fn extract_modes(result: &Value) -> Option<SessionModes> {
@@ -1769,46 +1643,20 @@ pub(in crate::acp) fn extract_modes(result: &Value) -> Option<SessionModes> {
 }
 
 pub(in crate::acp) fn extract_modes_from_config_options(options: Option<&Value>) -> Option<SessionModes> {
-    let arr = options?.as_array()?;
-    let opt = arr
-        .iter()
-        .find(|o| o.get("category").and_then(Value::as_str) == Some("mode") || o.get("id").and_then(Value::as_str) == Some("mode"))?;
-    let current_id = opt.get("currentValue").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-    let mut available = Vec::new();
-    let mut push_item = |item: &Value| {
-        let Some(id) = item.get("value").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-            return;
-        };
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        available.push(SessionMode { id: id.to_owned(), name, description });
-    };
-    if let Some(opts) = opt.get("options").and_then(Value::as_array) {
-        for item in opts {
-            if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
-                for sub in group_opts {
-                    push_item(sub);
-                }
-            } else {
-                push_item(item);
-            }
-        }
-    }
-    if available.is_empty() {
+    let opt = parse_config_options(options)
+        .into_iter()
+        .find(|o| o.category.as_deref() == Some("mode") || o.id == "mode")?;
+    if opt.current_value.is_empty() {
         return None;
     }
-    Some(SessionModes { current_id: current_id.to_owned(), available })
+    Some(SessionModes {
+        current_id: opt.current_value,
+        available: opt
+            .options
+            .into_iter()
+            .map(|c| SessionMode { id: c.value, name: c.name, description: c.description })
+            .collect(),
+    })
 }
 
 

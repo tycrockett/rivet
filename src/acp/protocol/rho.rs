@@ -14,6 +14,27 @@ impl RhoAdapter {
     }
 }
 
+impl RhoAdapter {
+    fn send_prompt_kind(&self, client: &LocalClient, kind: &str, blocks: &[PromptBlock]) -> Result<(), String> {
+        if client.session_id.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return Err("Session is not ready yet".to_owned());
+        }
+        let text = blocks
+            .iter()
+            .filter_map(PromptBlock::to_fallback_text)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if text.is_empty() {
+            return Err("Prompt has no sendable content".into());
+        }
+        if kind == "prompt" {
+            client.cancel_requested.store(false, Ordering::Relaxed);
+        }
+        let id = client.next_id.fetch_add(1, Ordering::Relaxed);
+        client.send_json(&json!({ "id": id.to_string(), "type": kind, "message": text }))
+    }
+}
+
 impl HarnessAdapter for RhoAdapter {
     fn on_spawn(&self, _client: &LocalClient) -> Result<(), String> {
         // `rho --mode rpc` emits `session_start` on its own.
@@ -21,44 +42,11 @@ impl HarnessAdapter for RhoAdapter {
     }
 
     fn send_prompt_blocks(&self, client: &LocalClient, blocks: &[PromptBlock]) -> Result<(), String> {
-        if client.session_id.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            return Err("Session is not ready yet".to_owned());
-        }
-        let text = blocks
-            .iter()
-            .filter_map(PromptBlock::to_fallback_text)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if text.is_empty() {
-            return Err("Prompt has no sendable content".into());
-        }
-        client.cancel_requested.store(false, Ordering::Relaxed);
-        let id = client.next_id.fetch_add(1, Ordering::Relaxed);
-        client.send_json(&json!({
-            "id": id.to_string(),
-            "type": "prompt",
-            "message": text,
-        }))
+        self.send_prompt_kind(client, "prompt", blocks)
     }
 
     fn steer_prompt_blocks(&self, client: &LocalClient, blocks: &[PromptBlock]) -> Result<(), String> {
-        if client.session_id.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            return Err("Session is not ready yet".to_owned());
-        }
-        let text = blocks
-            .iter()
-            .filter_map(PromptBlock::to_fallback_text)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if text.is_empty() {
-            return Err("Prompt has no sendable content".into());
-        }
-        let id = client.next_id.fetch_add(1, Ordering::Relaxed);
-        client.send_json(&json!({
-            "id": id.to_string(),
-            "type": "steer",
-            "message": text,
-        }))
+        self.send_prompt_kind(client, "steer", blocks)
     }
 
     fn cancel(&self, client: &LocalClient) {

@@ -113,8 +113,21 @@ pub(super) fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: 
                                 .h(px(20.0))
                                 .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
                         ),
-                    AttachmentKind::File { display, is_dir, .. } => {
+                    AttachmentKind::File { .. } | AttachmentKind::Context { .. } => {
+                        let (glyph, label_text, tinted) = match att.kind {
+                            AttachmentKind::File { display, is_dir, .. } => {
+                                (if is_dir { "📁" } else { "📄" }, display, false)
+                            }
+                            AttachmentKind::Context { label, .. } => ("◈", label, true),
+                            _ => unreachable!(),
+                        };
                         let pad_r = if remove_cb.is_some() { 22.0 } else { 10.0 };
+                        let mut icon = text(glyph).text_size(px(11.0)).flex_shrink_0();
+                        if tinted {
+                            icon = icon
+                                .text_size(px(10.5))
+                                .text_color(move || Hsla::from(rgb(theme::current().vars.info)));
+                        }
                         view()
                             .relative()
                             .h(px(32.0))
@@ -128,43 +141,9 @@ pub(super) fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: 
                             .bg(move || panel())
                             .border_1()
                             .border_color(rgba(0xffffff14))
+                            .child(icon)
                             .child(
-                                text(if is_dir { "📁" } else { "📄" })
-                                    .text_size(px(11.0))
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                text(display)
-                                    .min_w(px(0.0))
-                                    .number_of_lines(1)
-                                    .font_family(terminals::font_family())
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(FG)),
-                            )
-                    }
-                    AttachmentKind::Context { label, .. } => {
-                        let pad_r = if remove_cb.is_some() { 22.0 } else { 10.0 };
-                        view()
-                            .relative()
-                            .h(px(32.0))
-                            .max_w(px(220.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .pl(px(9.0))
-                            .pr(px(pad_r))
-                            .rounded(px(8.0))
-                            .bg(move || panel())
-                            .border_1()
-                            .border_color(rgba(0xffffff14))
-                            .child(
-                                text("◈")
-                                    .text_size(px(10.5))
-                                    .flex_shrink_0()
-                                    .text_color(move || Hsla::from(rgb(theme::current().vars.info))),
-                            )
-                            .child(
-                                text(label)
+                                text(label_text)
                                     .min_w(px(0.0))
                                     .number_of_lines(1)
                                     .font_family(terminals::font_family())
