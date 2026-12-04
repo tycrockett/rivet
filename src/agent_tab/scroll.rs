@@ -697,6 +697,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     let scroll_y = signal(0.0_f32);
     let content_h = signal(0.0_f32);
     let viewport_h = signal(0.0_f32);
+    let viewport_w = signal(0.0_f32);
     let tail_state = Rc::new(RefCell::new(TailSeekState::new()));
     let seek_gen = Rc::new(Cell::new(0_u64));
     let view_alive = Rc::new(Cell::new(true));
@@ -709,6 +710,113 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     }
     let user_bounds: Signal<HashMap<u64, (f32, f32)>> = signal(HashMap::new());
     let measured_heights: Rc<RefCell<HashMap<u64, f32>>> = Rc::new(RefCell::new(HashMap::new()));
+
+    // In-transcript Cmd+F search & right-gutter turn outline tick rail (#3).
+    let search_open = signal(false);
+    let search_query = signal(String::new());
+    let search_active_idx = signal(0_usize);
+    let search_matches = computed({
+        let entries = live.entries;
+        move || {
+            if !search_open.get() {
+                return Vec::new();
+            }
+            let q = search_query.get();
+            if q.trim().is_empty() {
+                return Vec::new();
+            }
+            entries.with(|list| find_transcript_matches(list, &q))
+        }
+    });
+    let active_match_key = computed(move || {
+        if !search_open.get() {
+            return None;
+        }
+        search_matches.with(|list| {
+            if list.is_empty() {
+                None
+            } else {
+                Some(list[search_active_idx.get().min(list.len() - 1)].entry_key)
+            }
+        })
+    });
+    let turn_ticks = computed({
+        let entries = live.entries;
+        move || {
+            let ms = search_matches.get();
+            entries.with(|list| build_turn_outline(list, &ms))
+        }
+    });
+    let jump_to_entry: Rc<dyn Fn(u64)> = {
+        let entries = live.entries;
+        let heights = measured_heights.clone();
+        let follow = live.follow_tail.clone();
+        let tail_state = tail_state.clone();
+        let seek_gen = seek_gen.clone();
+        let alive = view_alive.clone();
+        Rc::new(move |entry_key: u64| {
+            expand_thought_if_matched(entries, entry_key);
+            let target = user_bounds
+                .with_untracked(|m| m.get(&entry_key).copied())
+                .or_else(|| {
+                    entries.with_untracked(|list| estimate_entry_offset(list, &heights.borrow(), entry_key))
+                });
+            if let Some((y, _h)) = target {
+                follow.set(false);
+                let action = tail_state.borrow_mut().cancel();
+                apply_tail_seek_action(action, scroll_ref, scroll_y, &tail_state, &seek_gen, &alive);
+                let dest = (y - 56.0).max(0.0);
+                scroll_y.set(dest);
+                scroll_ref.scroll_to(point(px(0.0), px(dest)), true);
+            }
+        })
+    };
+    let jump_to_match: Rc<dyn Fn(usize)> = {
+        let jump_entry = jump_to_entry.clone();
+        Rc::new(move |idx: usize| {
+            let key = search_matches.with_untracked(|list| list.get(idx).map(|m| m.entry_key));
+            if let Some(k) = key {
+                jump_entry(k);
+            }
+        })
+    };
+    // Auto-jump to the first match whenever the search query updates.
+    {
+        let jump_first = jump_to_match.clone();
+        effect(move || {
+            if !search_open.get() {
+                return;
+            }
+            let _q = search_query.get();
+            if !search_matches.with_untracked(Vec::is_empty) {
+                jump_first(0);
+            }
+        });
+    }
+    // Bind Cmd+F / Ctrl+F when this Agent tab is active.
+    {
+        let search_cwd = live.cwd.clone();
+        effect(move || {
+            let active_here = column_active.get()
+                && !shell.panes_overlay.get()
+                && !palette_open.get()
+                && shell.directory() == search_cwd
+                && shell.shown(&search_cwd) == Some(id);
+            if !active_here {
+                return;
+            }
+            on_key_with("mod+f", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                search_open.set(true);
+            });
+        });
+    }
+    let close_search: Rc<dyn Fn()> = {
+        let focus = composer_focus.clone();
+        Rc::new(move || {
+            search_open.set(false);
+            focus.focus();
+        })
+    };
     let scroll_bucket = computed(move || virtual_scroll_bucket(scroll_y.get()));
     let virtual_window = computed({
         let entries = live.entries;
@@ -871,6 +979,10 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                         let vh = b.size.height.0;
                                         if (viewport_h.get_untracked() - vh).abs() >= 0.5 {
                                             viewport_h.set(vh);
+                                        }
+                                        let vw = b.size.width.0;
+                                        if (viewport_w.get_untracked() - vw).abs() >= 0.5 {
+                                            viewport_w.set(vw);
                                         }
                                         let active = matches!(
                                             status_on_viewport.get_untracked(),
@@ -1036,8 +1148,18 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                     let item = entry.get_untracked();
                                                     let key = item.key;
                                                     let heights = heights.clone();
+                                                    let is_search_hit = move || active_match_key.get() == Some(key);
                                                     view()
                                                         .w_full()
+                                                        .rounded(px(RADIUS + 2.0))
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if is_search_hit() {
+                                                                Hsla::from(warning()).opacity(0.65)
+                                                            } else {
+                                                                rgba(0x00000000).into()
+                                                            }
+                                                        })
                                                         .on_layout(move |b: &Bounds<Points>| {
                                                             let h = b.size.height.0;
                                                             if h > 1.0 {
@@ -1115,6 +1237,19 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                     );
                                 })
                             },
+                        ))
+                        .child(transcript_find_bar(
+                            search_open,
+                            search_query,
+                            search_active_idx,
+                            search_matches,
+                            jump_to_match,
+                            close_search,
+                        ))
+                        .child(transcript_tick_rail(
+                            turn_ticks,
+                            viewport_w,
+                            jump_to_entry,
                         )),
                 )
                 .child(

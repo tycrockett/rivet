@@ -7747,3 +7747,110 @@ fn thought_header_and_compact_formatters_render_cleanly() {
     assert_eq!(format_tokens_compact(1_250), "1.2k");
     assert_eq!(format_tokens_compact(1_500_000), "1.5M");
 }
+
+
+#[test]
+fn transcript_search_matches_all_entry_kinds_builds_tick_outline_and_expands_thoughts() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let (owner, entries_sig) = create_root(|| {
+                let thought_expanded = signal(false);
+                let thought_toggled = signal(false);
+                let tool = ToolSignals {
+                    key: 99,
+                    title: signal("Edit src/search.rs".into()),
+                    name: signal(Some("Edit".into())),
+                    kind: signal(Some("edit".into())),
+                    status: signal(ToolStatus::Failed),
+                    output: signal("needle inside tool output".into()),
+                    raw_input: signal(None),
+                    diffs: signal(Vec::new()),
+                    locations: signal(Vec::new()),
+                    expanded: signal(false),
+                    animate_in: signal(None),
+                };
+                let list = vec![
+                    ThreadEntry {
+                        key: 10,
+                        kind: EntryKind::User {
+                            text: signal("First turn prompt".into()),
+                            attachments: signal(Vec::new()),
+                            animate_in: signal(None),
+                        },
+                    },
+                    ThreadEntry {
+                        key: 11,
+                        kind: EntryKind::Thought {
+                            text: signal("Hidden NEEDLE inside thought".into()),
+                            streaming: signal(false),
+                            expanded: thought_expanded,
+                            user_toggled: thought_toggled,
+                            started_at_ms: 0.0,
+                            duration_ms: signal(Some(1200)),
+                        },
+                    },
+                    ThreadEntry {
+                        key: 12,
+                        kind: EntryKind::ToolGroup(ToolGroupSignals {
+                            tools: signal(vec![tool]),
+                            selected: signal(None),
+                        }),
+                    },
+                    ThreadEntry {
+                        key: 20,
+                        kind: EntryKind::User {
+                            text: signal("Second turn prompt".into()),
+                            attachments: signal(Vec::new()),
+                            animate_in: signal(None),
+                        },
+                    },
+                    ThreadEntry {
+                        key: 21,
+                        kind: EntryKind::Assistant {
+                            text: signal("Needle appears twice: needle.".into()),
+                            streaming: signal(false),
+                            turn_meta: signal(None),
+                        },
+                    },
+                ];
+                signal(list)
+            });
+
+            let matches = entries_sig.with_untracked(|list| find_transcript_matches(list, "needle"));
+            assert_eq!(matches.len(), 3);
+            assert_eq!(matches[0].entry_key, 11);
+            assert!(matches[0].is_thought);
+            assert_eq!(matches[0].turn_index, 0);
+            assert_eq!(matches[1].entry_key, 12);
+            assert_eq!(matches[1].turn_index, 0);
+            assert_eq!(matches[2].entry_key, 21);
+            assert_eq!(matches[2].count, 2);
+            assert_eq!(matches[2].turn_index, 1);
+
+            let ticks = entries_sig.with_untracked(|list| build_turn_outline(list, &matches));
+            assert_eq!(ticks.len(), 2);
+            assert!(ticks[0].has_error && ticks[0].has_edit && ticks[0].match_count == 2);
+            assert!(!ticks[1].has_error && ticks[1].match_count == 2);
+
+            // Jumping to a collapsed thought match auto-expands it.
+            expand_thought_if_matched(entries_sig, 11);
+            entries_sig.with_untracked(|list| match list[1].kind {
+                EntryKind::Thought { expanded, user_toggled, .. } => {
+                    assert!(expanded.get_untracked());
+                    assert!(user_toggled.get_untracked());
+                }
+                _ => panic!("expected Thought"),
+            });
+
+            owner.dispose();
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
