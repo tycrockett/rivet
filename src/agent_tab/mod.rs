@@ -274,6 +274,8 @@ struct LiveAgent {
     tool_calls: Rc<RefCell<HashMap<String, ToolSignals>>>,
     permission: Signal<Option<PermissionRequest>>,
     permission_queue_len: Signal<usize>,
+    permission_queue: Signal<Vec<PermissionRequest>>,
+    permission_cursor: Signal<usize>,
     pending_permissions: Rc<RefCell<VecDeque<PermissionRequest>>>,
     question: Signal<Option<QuestionPrompt>>,
     pending_elicitations: Rc<RefCell<VecDeque<QuestionPrompt>>>,

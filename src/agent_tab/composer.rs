@@ -1427,6 +1427,7 @@ pub(super) struct ComposerCtx {
     pub(super) dismissed: Signal<Option<usize>>,
     pub(super) mode_menu_open: Signal<bool>,
     pub(super) model_menu_open: Signal<bool>,
+    pub(super) permission_keys_active: Memo<bool>,
     pub(super) question_keys_active: Memo<bool>,
     pub(super) send_submit: Rc<dyn Fn()>,
     pub(super) accept_slash: Rc<dyn Fn(&SlashSuggestion)>,
@@ -1518,6 +1519,7 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
     let dismissed = ctx.dismissed;
     let mode_menu_open = ctx.mode_menu_open;
     let model_menu_open = ctx.model_menu_open;
+    let permission_keys_active = ctx.permission_keys_active;
     let question_keys_active = ctx.question_keys_active;
 
     view()
@@ -1585,6 +1587,10 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                             accept_slash(&item);
                             return;
                         }
+                    }
+                    if permission_keys_active.get_untracked() {
+                        activate_permission_cursor(shell, id, &live_submit);
+                        return;
                     }
                     if question_keys_active.get_untracked() {
                         activate_question_cursor(shell, id, &live_submit);
@@ -2088,8 +2094,32 @@ pub(super) fn composer(
         let m = menu.get()?;
         (any_focused.get() && !m.items.is_empty() && dismissed.get() != Some(m.from)).then_some(m)
     });
+    let permission = live.permission;
+    let cwd_for_perm_keys = live.cwd.clone();
+    let cwd_for_shift_esc = live.cwd.clone();
+    let permission_keys_active = computed(move || {
+        if !permission.with(Option::is_some)
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || prompt_nav.get().is_some()
+        {
+            return false;
+        }
+        if !composer_strictly_empty(segments) {
+            return false;
+        }
+        if shell.panes_overlay.get() {
+            return false;
+        }
+        if hub_ctx.is_some_and(|h| h.palette_focused.get()) {
+            return false;
+        }
+        shell.directory() == cwd_for_perm_keys && shell.shown(&cwd_for_perm_keys) == Some(id)
+    });
     let question_keys_active = computed(move || {
         if !question.with(Option::is_some)
+            || permission.with(Option::is_some)
             || open.get().is_some()
             || mode_menu_open.get()
             || model_menu_open.get()
@@ -2145,6 +2175,7 @@ pub(super) fn composer(
             || open.get().is_some()
             || mode_menu_open.get()
             || model_menu_open.get()
+            || permission_keys_active.get()
             || question_keys_active.get()
             || prompt_nav.get().is_some()
         {
@@ -2168,6 +2199,7 @@ pub(super) fn composer(
             || open.get().is_some()
             || mode_menu_open.get()
             || model_menu_open.get()
+            || permission_keys_active.get()
             || question_keys_active.get()
             || prompt_nav.get().is_some()
         {
@@ -2183,6 +2215,7 @@ pub(super) fn composer(
             || open.get().is_some()
             || mode_menu_open.get()
             || model_menu_open.get()
+            || permission_keys_active.get()
             || question_keys_active.get()
             || prompt_nav.get().is_some()
         {
@@ -2198,6 +2231,7 @@ pub(super) fn composer(
             || open.get().is_some()
             || mode_menu_open.get()
             || model_menu_open.get()
+            || permission_keys_active.get()
             || question_keys_active.get()
             || prompt_nav.get().is_some()
         {
@@ -2271,6 +2305,8 @@ pub(super) fn composer(
                     .is_some_and(is_todo_tool_anchored_untracked)
             {
                 esc_live.active_todo_expanded.set(false);
+            } else if permission.with_untracked(Option::is_some) {
+                decline_active_permission(shell, id, &esc_live);
             } else if question.with_untracked(Option::is_some) {
                 dismiss_question(shell, id, &esc_live);
             } else if matches!(status.get_untracked(), AgentStatus::Running | AgentStatus::Permission)
@@ -2321,6 +2357,7 @@ pub(super) fn composer(
         dismissed,
         mode_menu_open,
         model_menu_open,
+        permission_keys_active,
         question_keys_active,
         send_submit: send_submit.clone(),
         accept_slash,
@@ -2331,7 +2368,7 @@ pub(super) fn composer(
     let parked_chip_live = live.clone();
     let resume_chip_live = live.clone();
     let dismiss_chip_live = live.clone();
-    let stop_live = live;
+    let stop_live = live.clone();
 
     let has_draft = computed(move || composer_has_draft(segments, attachments));
     let walk_action = computed(move || {
@@ -2564,6 +2601,73 @@ pub(super) fn composer(
             model_menu_open.set(false);
         });
     });
+
+    // Direct keyboard hotkeys for the active permission card (Up/Down/Enter/1–9/Esc)
+    // when the composer is strictly empty, plus Shift+Esc to stop the whole turn.
+    {
+        let p_down_live = live.clone();
+        let p_up_live = live.clone();
+        let p_enter_live = live.clone();
+        let p_esc_live = live.clone();
+        let p_digit_live = live.clone();
+        effect(move || {
+            if !permission_keys_active.get() {
+                return;
+            }
+            let live_down = p_down_live.clone();
+            on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                move_permission_cursor(&live_down, 1);
+            });
+            let live_up = p_up_live.clone();
+            on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                move_permission_cursor(&live_up, -1);
+            });
+            let live_esc = p_esc_live.clone();
+            on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                decline_active_permission(shell, id, &live_esc);
+            });
+            if !any_focused.get() {
+                let live_enter = p_enter_live.clone();
+                on_key_with("enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                    activate_permission_cursor(shell, id, &live_enter);
+                });
+            }
+            for digit in 1..=9usize {
+                let key = match digit {
+                    1 => "1",
+                    2 => "2",
+                    3 => "3",
+                    4 => "4",
+                    5 => "5",
+                    6 => "6",
+                    7 => "7",
+                    8 => "8",
+                    _ => "9",
+                };
+                let live_d = p_digit_live.clone();
+                on_key_with(key, KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                    pick_permission_by_digit(shell, id, &live_d, digit);
+                });
+            }
+        });
+    }
+    {
+        let shift_esc_live = live.clone();
+        effect(move || {
+            let active_here = matches!(status.get(), AgentStatus::Running | AgentStatus::Permission)
+                && !shell.panes_overlay.get()
+                && !hub_ctx.is_some_and(|h| h.palette_focused.get())
+                && shell.directory() == cwd_for_shift_esc
+                && shell.shown(&cwd_for_shift_esc) == Some(id);
+            if !active_here {
+                return;
+            }
+            let live_stop = shift_esc_live.clone();
+            on_key_with("shift+escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                cancel_turn(shell, id, &live_stop);
+            });
+        });
+    }
 
     // Keyboard navigation for the stacked question picker (Up, Down, Enter, Space, Escape).
     effect(move || {

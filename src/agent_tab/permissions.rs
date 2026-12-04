@@ -21,15 +21,23 @@ pub(super) fn sync_interactive_status(shell: Shell, id: u64, live: &LiveAgent) {
 }
 
 pub(super) fn sync_permission_signals(live: &LiveAgent) {
-    let (front, len) = {
+    let (front, all, len) = {
         let q = live.pending_permissions.borrow();
-        (q.front().cloned(), q.len())
+        (q.front().cloned(), q.iter().cloned().collect::<Vec<_>>(), q.len())
     };
+    let prev_id = live.permission.with_untracked(|p| p.as_ref().map(|r| r.request_id.clone()));
+    let next_id = front.as_ref().map(|r| r.request_id.clone());
+    if prev_id != next_id {
+        live.permission_cursor.set(0);
+    }
     if live.permission.get_untracked() != front {
         live.permission.set(front);
     }
     if live.permission_queue_len.get_untracked() != len {
         live.permission_queue_len.set(len);
+    }
+    if live.permission_queue.get_untracked() != all {
+        live.permission_queue.set(all);
     }
 }
 
@@ -169,6 +177,119 @@ pub(super) fn answer_permission(shell: Shell, id: u64, live: &LiveAgent, option_
         client.respond_permission(req.request_id, option_id);
     }
     sync_interactive_status(shell, id, live);
+}
+
+/// Declines ONLY the active permission request (never cancelling the whole turn)
+/// and records a dismiss timestamp for the 150ms Escape debounce window.
+pub(super) fn decline_active_permission(shell: Shell, id: u64, live: &LiveAgent) {
+    live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+    answer_permission(shell, id, live, None);
+}
+
+pub(super) fn move_permission_cursor(live: &LiveAgent, delta: isize) {
+    let count = live
+        .permission
+        .with_untracked(|p| p.as_ref().map_or(0, |r| r.options.len()));
+    if count == 0 {
+        return;
+    }
+    live.permission_cursor.update(|cur| {
+        let next = (*cur as isize + delta).rem_euclid(count as isize);
+        *cur = next as usize;
+    });
+}
+
+pub(super) fn activate_permission_cursor(shell: Shell, id: u64, live: &LiveAgent) {
+    let cursor = live.permission_cursor.get_untracked();
+    let opt_id = live.permission.with_untracked(|p| {
+        let req = p.as_ref()?;
+        req.options
+            .get(cursor.min(req.options.len().saturating_sub(1)))
+            .map(|o| o.option_id.clone())
+    });
+    if let Some(opt_id) = opt_id {
+        live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+        answer_permission(shell, id, live, Some(&opt_id));
+    }
+}
+
+pub(super) fn pick_permission_by_digit(shell: Shell, id: u64, live: &LiveAgent, digit_1based: usize) -> bool {
+    if digit_1based == 0 {
+        return false;
+    }
+    let idx = digit_1based - 1;
+    let opt_id = live.permission.with_untracked(|p| {
+        p.as_ref()?.options.get(idx).map(|o| o.option_id.clone())
+    });
+    if let Some(opt_id) = opt_id {
+        live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+        answer_permission(shell, id, live, Some(&opt_id));
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn batch_allow_option_id(req: &PermissionRequest) -> Option<&str> {
+    req.options
+        .iter()
+        .find(|o| o.kind == "allow_once")
+        .or_else(|| req.options.iter().find(|o| o.kind.starts_with("allow")))
+        .map(|o| o.option_id.as_str())
+}
+
+pub(super) fn permission_has_danger(req: &PermissionRequest, cwd: &str) -> bool {
+    describe_permission(req, cwd)
+        .badges
+        .iter()
+        .any(|b| b.tone == PermissionBadgeTone::Danger)
+}
+
+/// Resolves queued permissions in batch. When `allow == true` and
+/// `include_dangerous == false`, dangerous requests (e.g. unsandboxed / destructive
+/// commands) are left in the queue for explicit individual review.
+pub(super) fn answer_all_permissions(
+    shell: Shell,
+    id: u64,
+    live: &LiveAgent,
+    allow: bool,
+    include_dangerous: bool,
+) -> usize {
+    let mut answered = 0usize;
+    let mut remaining = VecDeque::new();
+    let mut to_send: Vec<(serde_json::Value, Option<String>)> = Vec::new();
+    {
+        let mut q = live.pending_permissions.borrow_mut();
+        while let Some(req) = q.pop_front() {
+            if !allow {
+                to_send.push((req.request_id, None));
+                answered += 1;
+                continue;
+            }
+            if !include_dangerous && permission_has_danger(&req, &live.cwd) {
+                remaining.push_back(req);
+                continue;
+            }
+            if let Some(opt_id) = batch_allow_option_id(&req).map(str::to_owned) {
+                to_send.push((req.request_id, Some(opt_id)));
+                answered += 1;
+            } else {
+                remaining.push_back(req);
+            }
+        }
+        *q = remaining;
+    }
+    if answered > 0 {
+        live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+    }
+    sync_permission_signals(live);
+    if let Some(client) = live.client() {
+        for (req_id, opt_id) in to_send {
+            client.respond_permission(req_id, opt_id.as_deref());
+        }
+    }
+    sync_interactive_status(shell, id, live);
+    answered
 }
 
 
@@ -2077,66 +2198,72 @@ pub(super) fn render_tool_approval_panel(approval: ToolApprovalPrompt) -> impl I
 }
 
 /// Permission card matching `palette/cards.rs::choice_card`, with structured
-/// action headers, unified diffs, command blocks, and clickable file paths.
+/// Renders the permission approval card directly above the composer in the same
+/// quiet dark-glass visual grammar as [`question_bar`] and [`tool_todo_card`]:
+/// hairline border, clean header + Raw/Formatted toggle, expandable multi-item
+/// batch queue preview, soft rounded option pills with circular indicators and
+/// keyboard cursor highlight, and a subtle footer hotkey hint.
 pub(super) fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let perm = live.permission;
-    let queue_len = live.permission_queue_len;
+    let queue = live.permission_queue;
+    let cursor = live.permission_cursor;
     let cwd = live.cwd.clone();
+    let show_raw = signal(false);
+    let queue_expanded = signal(false);
+    let confirm_danger_batch = signal(false);
+
     dynamic(move || {
         let req = perm.get()?;
-        let live_cancel = live.clone();
         let vm = describe_permission(&req, &cwd);
-
+        let has_raw = req.raw_input.is_some();
         let icon = vm.icon;
+        let all_queued = queue.get();
+        let total = all_queued.len();
+        let any_danger = total > 1 && all_queued.iter().any(|r| permission_has_danger(r, &cwd));
+
         let mut header = view()
+            .w_full()
             .flex_row()
             .items_center()
-            .gap_2()
-            .px_3()
-            .pt(px(10.0))
-            .pb_2()
-            .child(chip("✋", vm.action_label.clone(), warning))
-            .child(dynamic(move || {
-                let total = queue_len.get();
-                (total > 1).then(|| {
-                    view()
-                        .rounded_full()
-                        .px_2()
-                        .py(px(1.0))
-                        .bg(rgba(0xf59e0b26))
-                        .flex_shrink_0()
-                        .child(
-                            text(format!("1 / {total}"))
-                                .font_family(terminals::font_family())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(warning()),
-                        )
-                })
-            }))
+            .gap(px(8.0))
+            .px(px(14.0))
+            .pt(px(11.0))
+            .pb(px(9.0))
             .child(
                 svg(ImageSrc::svg_markup(icon.svg()))
                     .w(px(14.0))
                     .h(px(14.0))
                     .flex_shrink_0()
                     .text_color(move || Hsla::from(rgb(icon.color(&theme::current().vars)))),
+            )
+            .child(
+                text(vm.action_label.clone())
+                    .flex_shrink_0()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(FG)),
             );
 
         if let Some(target) = vm.target {
             if let Some((abs, line_no, col_no)) = vm.file_link {
                 let open_cwd = cwd.clone();
                 header = header.child(
-                    text(target)
+                    view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .number_of_lines(1)
-                        .font_family(terminals::font_family())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .underline()
-                        .cursor_pointer()
-                        .text_color(move || Hsla::from(rgb(theme::current().vars.info)))
-                        .on_press(move || open_file_in_rivet(shell, &open_cwd, &abs, line_no, col_no)),
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(target)
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .font_family(terminals::font_family())
+                                .text_size(px(11.5))
+                                .underline()
+                                .cursor_pointer()
+                                .text_color(move || Hsla::from(rgb(theme::current().vars.info)))
+                                .on_press(move || open_file_in_rivet(shell, &open_cwd, &abs, line_no, col_no)),
+                        ),
                 );
             } else {
                 header = header.child(
@@ -2146,269 +2273,541 @@ pub(super) fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl Int
                         .number_of_lines(1)
                         .font_family(terminals::font_family())
                         .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(FG)),
+                        .text_color(muted()),
                 );
             }
         } else {
             header = header.child(view().flex_1());
         }
 
-        if !vm.badges.is_empty() {
-            let mut badge_row = view().flex_row().items_center().gap_1().flex_shrink_0();
-            for badge in vm.badges {
-                badge_row = match badge.tone {
-                    PermissionBadgeTone::Added => badge_row.child(
-                        text(badge.label)
-                            .font_family(terminals::font_family())
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(success()),
-                    ),
-                    PermissionBadgeTone::Removed => badge_row.child(
-                        text(badge.label)
-                            .font_family(terminals::font_family())
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(error_tone()),
-                    ),
-                    PermissionBadgeTone::Danger => badge_row.child(
-                        view()
-                            .rounded_full()
-                            .px_2()
-                            .py(px(1.0))
-                            .bg(rgba(0xf8717126))
-                            .child(
-                                text(badge.label)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(error_tone()),
-                            ),
-                    ),
-                    PermissionBadgeTone::Muted => badge_row.child(
-                        text(badge.label)
-                            .font_family(terminals::font_family())
-                            .text_size(px(10.0))
-                            .text_color(faint()),
-                    ),
-                };
-            }
-            header = header.child(badge_row);
+        let mut right_meta = view().flex_row().items_center().gap(px(6.0)).flex_shrink_0();
+        for badge in vm.badges {
+            right_meta = match badge.tone {
+                PermissionBadgeTone::Added => right_meta.child(
+                    text(badge.label)
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(success()),
+                ),
+                PermissionBadgeTone::Removed => right_meta.child(
+                    text(badge.label)
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(error_tone()),
+                ),
+                PermissionBadgeTone::Danger => right_meta.child(
+                    view()
+                        .rounded_full()
+                        .px(px(7.0))
+                        .py(px(1.5))
+                        .bg(rgba(0xf8717122))
+                        .child(
+                            text(badge.label)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(error_tone()),
+                        ),
+                ),
+                PermissionBadgeTone::Muted => right_meta.child(
+                    text(badge.label)
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.0))
+                        .text_color(faint()),
+                ),
+            };
         }
+
+        if has_raw {
+            let is_raw = show_raw.get();
+            right_meta = right_meta.child(
+                view()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(if is_raw { rgba(0xffffff1a) } else { rgba(0xffffff0a) })
+                    .hover(|s| s.bg(rgba(0xffffff18)))
+                    .cursor_pointer()
+                    .on_press(move || show_raw.update(|v| *v = !*v))
+                    .child(
+                        text(if is_raw { "Formatted" } else { "Raw" })
+                            .text_size(px(10.0))
+                            .text_color(if is_raw { rgb(FG).into() } else { muted() }),
+                    ),
+            );
+        }
+
+        if total > 1 {
+            let is_open = queue_expanded.get();
+            right_meta = right_meta.child(
+                view()
+                    .rounded_full()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .bg(if is_open { rgba(0xffffff22) } else { rgba(0xffffff10) })
+                    .hover(|s| s.bg(rgba(0xffffff1e)))
+                    .cursor_pointer()
+                    .on_press(move || {
+                        confirm_danger_batch.set(false);
+                        queue_expanded.update(|v| *v = !*v);
+                    })
+                    .child(
+                        text(format!("1 of {total} {}", if is_open { "▴" } else { "▾" }))
+                            .font_family(terminals::font_family())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted()),
+                    ),
+            );
+        }
+
+        header = header.child(right_meta);
 
         let mut card = view()
             .w_full()
             .rounded(px(RADIUS))
             .overflow_hidden()
-            .bg(move || panel())
+            .bg(rgba(0x00000059))
             .border_1()
-            .border_color(warning())
+            .border_color(rgba(0xffffff14))
             .child(header);
 
-        match vm.body {
-            PermissionBody::None => {}
-            PermissionBody::Diff(rows) => {
-                card = card.child(
-                    scroll()
-                        .max_h(px(220.0))
-                        .border_t_1()
-                        .border_color(line())
-                        .child(render_diff_rows(&rows)),
-                );
-            }
-            PermissionBody::DiffWithFields { fields, rows } => {
-                let mut col = view().w_full();
-                if !fields.is_empty() {
-                    let mut meta_row = view()
+        // Expandable multi-request queue preview & batch controls (#9).
+        if total > 1 {
+            let live_allow = live.clone();
+            let live_decline = live.clone();
+            let confirming = confirm_danger_batch.get();
+            let mut batch_section = view()
+                .w_full()
+                .border_t_1()
+                .border_color(rgba(0xffffff12))
+                .bg(rgba(0x00000024))
+                .px(px(14.0))
+                .py(px(7.0))
+                .gap(px(6.0));
+
+            if queue_expanded.get() {
+                let mut preview_list = view().w_full().gap(px(3.0));
+                for (q_idx, q_req) in all_queued.iter().enumerate() {
+                    let q_vm = describe_permission(q_req, &cwd);
+                    let q_danger = q_vm.badges.iter().any(|b| b.tone == PermissionBadgeTone::Danger);
+                    let summary = match q_vm.target {
+                        Some(t) => format!("{} · {t}", q_vm.action_label),
+                        None => q_vm.action_label,
+                    };
+                    let mut item_row = view()
                         .w_full()
                         .flex_row()
-                        .flex_wrap()
-                        .gap(px(12.0))
-                        .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(line());
-                    for (k, v) in fields {
-                        meta_row = meta_row.child(
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(format!("{}.", q_idx + 1))
+                                .font_family(terminals::font_family())
+                                .text_size(px(10.0))
+                                .text_color(faint()),
+                        )
+                        .child(
+                            text(summary)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_size(px(11.0))
+                                .text_color(if q_idx == 0 { rgb(FG) } else { muted() }),
+                        );
+                    if q_danger {
+                        item_row = item_row.child(
+                            text("danger")
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(error_tone()),
+                        );
+                    }
+                    preview_list = preview_list.child(item_row);
+                }
+                batch_section = batch_section.child(preview_list);
+            }
+
+            let allow_label = if any_danger && confirming {
+                format!("Confirm allow all {total} (incl. dangerous)")
+            } else if any_danger {
+                format!("Allow safe / review dangerous")
+            } else {
+                format!("Allow all {total}")
+            };
+
+            let mut btn_row = view().w_full().flex_row().items_center().gap(px(6.0));
+            if any_danger && !confirming {
+                let live_safe = live.clone();
+                btn_row = btn_row
+                    .child(
+                        view()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(0xffffff12))
+                            .hover(|s| s.bg(rgba(0xffffff1e)))
+                            .cursor_pointer()
+                            .on_press(move || {
+                                answer_all_permissions(shell, id, &live_safe, true, false);
+                            })
+                            .child(
+                                text("Allow non-dangerous")
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(success()),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(0xf871711a))
+                            .hover(|s| s.bg(rgba(0xf871712c)))
+                            .cursor_pointer()
+                            .on_press(move || confirm_danger_batch.set(true))
+                            .child(
+                                text(format!("Allow all {total}…"))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(error_tone()),
+                            ),
+                    );
+            } else {
+                btn_row = btn_row.child(
+                    view()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(if any_danger { rgba(0xf8717126) } else { rgba(0xffffff12) })
+                        .hover(|s| s.bg(if any_danger { rgba(0xf8717138) } else { rgba(0xffffff1e) }))
+                        .cursor_pointer()
+                        .on_press(move || {
+                            confirm_danger_batch.set(false);
+                            queue_expanded.set(false);
+                            answer_all_permissions(shell, id, &live_allow, true, any_danger);
+                        })
+                        .child(
+                            text(allow_label)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if any_danger { error_tone() } else { success() }),
+                        ),
+                );
+            }
+            btn_row = btn_row.child(
+                view()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0xffffff0a))
+                    .hover(|s| s.bg(rgba(0xffffff18)))
+                    .cursor_pointer()
+                    .on_press(move || {
+                        confirm_danger_batch.set(false);
+                        queue_expanded.set(false);
+                        answer_all_permissions(shell, id, &live_decline, false, true);
+                    })
+                    .child(
+                        text("Decline all")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted()),
+                    ),
+            );
+            batch_section = batch_section.child(btn_row);
+            card = card.child(batch_section);
+        }
+
+        if show_raw.get() && has_raw {
+            let raw_pretty = req
+                .raw_input
+                .as_ref()
+                .and_then(|v| serde_json::to_string_pretty(v).ok())
+                .unwrap_or_default();
+            card = card.child(
+                scroll()
+                    .max_h(px(220.0))
+                    .border_t_1()
+                    .border_color(rgba(0xffffff12))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .child(
+                        text(raw_pretty)
+                            .font_family(terminals::font_family())
+                            .text_size(px(11.0))
+                            .line_height(px(17.0))
+                            .text_color(muted()),
+                    ),
+            );
+        } else {
+            match vm.body {
+                PermissionBody::None => {}
+                PermissionBody::Diff(rows) => {
+                    card = card.child(
+                        scroll()
+                            .max_h(px(220.0))
+                            .border_t_1()
+                            .border_color(rgba(0xffffff12))
+                            .child(render_diff_rows(&rows)),
+                    );
+                }
+                PermissionBody::DiffWithFields { fields, rows } => {
+                    let mut col = view().w_full();
+                    if !fields.is_empty() {
+                        let mut meta_row = view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .px(px(14.0))
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgba(0xffffff10));
+                        for (k, v) in fields {
+                            meta_row = meta_row.child(
+                                view()
+                                    .flex_row()
+                                    .items_baseline()
+                                    .gap(px(5.0))
+                                    .child(text(k).text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(faint()))
+                                    .child(
+                                        text(v)
+                                            .font_family(terminals::font_family())
+                                            .text_size(px(11.0))
+                                            .text_color(muted()),
+                                    ),
+                            );
+                        }
+                        col = col.child(meta_row);
+                    }
+                    col = col.child(render_diff_rows(&rows));
+                    card = card.child(
+                        scroll()
+                            .max_h(px(240.0))
+                            .border_t_1()
+                            .border_color(rgba(0xffffff12))
+                            .child(col),
+                    );
+                }
+                PermissionBody::Command { command, cwd: cmd_cwd } => {
+                    let mut col = view().w_full().px(px(14.0)).py(px(8.0)).gap_1();
+                    if let Some(dir) = cmd_cwd {
+                        col = col.child(
+                            text(format!("in {dir}"))
+                                .font_family(terminals::font_family())
+                                .text_size(px(10.0))
+                                .text_color(faint()),
+                        );
+                    }
+                    col = col.child(
+                        text(format!("$ {command}"))
+                            .font_family(terminals::font_family())
+                            .text_size(px(11.5))
+                            .line_height(px(17.0))
+                            .text_color(rgb(FG)),
+                    );
+                    card = card.child(
+                        scroll()
+                            .max_h(px(180.0))
+                            .border_t_1()
+                            .border_color(rgba(0xffffff12))
+                            .child(col),
+                    );
+                }
+                PermissionBody::FilePreview { lines, total_lines, is_addition } => {
+                    let mut list = view().w_full().py_1();
+                    let prefix = if is_addition { "+ " } else { "" };
+                    let color = if is_addition { success() } else { muted() };
+                    for line_text in &lines {
+                        let row = view().w_full().px(px(14.0)).py(px(1.0)).child(
+                            text(format!("{prefix}{line_text}"))
+                                .font_family(terminals::font_family())
+                                .text_size(px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(color),
+                        );
+                        list = list.child(if is_addition { row.bg(rgba(0x98c37912)) } else { row });
+                    }
+                    if total_lines > lines.len() {
+                        let extra = total_lines - lines.len();
+                        list = list.child(
+                            view().w_full().px(px(14.0)).py(px(2.0)).child(
+                                text(format!("… {} more {}", extra, if extra == 1 { "line" } else { "lines" }))
+                                    .font_family(terminals::font_family())
+                                    .text_size(px(10.0))
+                                    .text_color(faint()),
+                            ),
+                        );
+                    }
+                    card = card.child(
+                        scroll()
+                            .max_h(px(220.0))
+                            .border_t_1()
+                            .border_color(rgba(0xffffff12))
+                            .child(list),
+                    );
+                }
+                PermissionBody::Fields(pairs) => {
+                    let mut col = view().w_full().px(px(14.0)).py(px(8.0)).gap(px(6.0));
+                    for (k, v) in pairs {
+                        col = col.child(
                             view()
-                                .flex_row()
-                                .items_baseline()
-                                .gap(px(5.0))
+                                .w_full()
+                                .gap(px(1.0))
                                 .child(text(k).text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(faint()))
                                 .child(
                                     text(v)
                                         .font_family(terminals::font_family())
                                         .text_size(px(11.0))
+                                        .line_height(px(16.0))
                                         .text_color(muted()),
                                 ),
                         );
                     }
-                    col = col.child(meta_row);
-                }
-                col = col.child(render_diff_rows(&rows));
-                card = card.child(
-                    scroll()
-                        .max_h(px(240.0))
-                        .border_t_1()
-                        .border_color(line())
-                        .child(col),
-                );
-            }
-            PermissionBody::Command { command, cwd: cmd_cwd } => {
-                let mut col = view().w_full().px_3().py_2().gap_1();
-                if let Some(dir) = cmd_cwd {
-                    col = col.child(
-                        text(format!("in {dir}"))
-                            .font_family(terminals::font_family())
-                            .text_size(px(10.0))
-                            .text_color(faint()),
+                    card = card.child(
+                        scroll()
+                            .max_h(px(200.0))
+                            .border_t_1()
+                            .border_color(rgba(0xffffff12))
+                            .child(col),
                     );
                 }
-                col = col.child(
-                    text(format!("$ {command}"))
-                        .font_family(terminals::font_family())
-                        .text_size(px(11.5))
-                        .line_height(px(17.0))
-                        .text_color(rgb(FG)),
-                );
-                card = card.child(scroll().max_h(px(180.0)).border_t_1().border_color(line()).child(col));
-            }
-            PermissionBody::FilePreview { lines, total_lines, is_addition } => {
-                let mut list = view().w_full().py_1();
-                let prefix = if is_addition { "+ " } else { "" };
-                let color = if is_addition { success() } else { muted() };
-                for line_text in &lines {
-                    let row = view().w_full().px_3().py(px(1.0)).child(
-                        text(format!("{prefix}{line_text}"))
-                            .font_family(terminals::font_family())
-                            .text_size(px(11.0))
-                            .line_height(px(17.0))
-                            .text_color(color),
-                    );
-                    list = list.child(if is_addition { row.bg(rgba(0x98c37912)) } else { row });
-                }
-                if total_lines > lines.len() {
-                    let extra = total_lines - lines.len();
-                    list = list.child(
-                        view().w_full().px_3().py(px(2.0)).child(
-                            text(format!("… {} more {}", extra, if extra == 1 { "line" } else { "lines" }))
-                                .font_family(terminals::font_family())
-                                .text_size(px(10.0))
-                                .text_color(faint()),
-                        ),
-                    );
-                }
-                card = card.child(scroll().max_h(px(220.0)).border_t_1().border_color(line()).child(list));
-            }
-            PermissionBody::Fields(pairs) => {
-                let mut col = view().w_full().px_3().py_2().gap(px(6.0));
-                for (k, v) in pairs {
-                    col = col.child(
-                        view()
-                            .w_full()
-                            .gap(px(1.0))
-                            .child(text(k).text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(faint()))
+                PermissionBody::Text(detail) => {
+                    card = card.child(
+                        scroll()
+                            .max_h(px(200.0))
+                            .border_t_1()
+                            .border_color(rgba(0xffffff12))
+                            .px(px(14.0))
+                            .py(px(8.0))
                             .child(
-                                text(v)
+                                text(detail)
                                     .font_family(terminals::font_family())
                                     .text_size(px(11.0))
-                                    .line_height(px(16.0))
+                                    .line_height(px(17.0))
                                     .text_color(muted()),
                             ),
                     );
                 }
-                card = card.child(scroll().max_h(px(200.0)).border_t_1().border_color(line()).child(col));
-            }
-            PermissionBody::Text(detail) => {
-                card = card.child(
-                    scroll()
-                        .max_h(px(200.0))
-                        .border_t_1()
-                        .border_color(line())
-                        .px_3()
-                        .py_2()
-                        .child(
-                            text(detail)
-                                .font_family(terminals::font_family())
-                                .text_size(px(11.0))
-                                .line_height(px(17.0))
-                                .text_color(muted()),
-                        ),
-                );
             }
         }
+
+        // Codified `question_bar`-style soft rounded option pills with circular radio indicators.
+        let mut options_col = view()
+            .w_full()
+            .border_t_1()
+            .border_color(rgba(0xffffff12))
+            .px(px(10.0))
+            .py(px(8.0))
+            .gap(px(2.0));
 
         for (idx, opt) in req.options.iter().enumerate() {
             let live_opt = live.clone();
             let opt_id = opt.option_id.clone();
-            let tone = if opt.kind.starts_with("allow") {
-                success()
-            } else if opt.kind.starts_with("reject") {
-                error_tone()
-            } else {
-                rgb(0x38bdf8)
-            };
+            let is_allow = opt.kind.starts_with("allow");
+            let is_reject = opt.kind.starts_with("reject");
             let hint = permission_option_hint(opt, &req.options);
+
+            let radio = view()
+                .w(px(15.0))
+                .h(px(15.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_1()
+                .items_center()
+                .justify_center()
+                .border_color(move || {
+                    let is_cur = cursor.get() == idx;
+                    if is_cur {
+                        if is_allow {
+                            Hsla::from(success())
+                        } else if is_reject {
+                            Hsla::from(error_tone())
+                        } else {
+                            Hsla::from(rgb(theme::current().vars.accent))
+                        }
+                    } else {
+                        Hsla::from(rgba(0xffffff33))
+                    }
+                })
+                .child(view().w(px(7.0)).h(px(7.0)).rounded_full().bg(move || {
+                    let is_cur = cursor.get() == idx;
+                    if is_cur {
+                        if is_allow {
+                            Hsla::from(success())
+                        } else if is_reject {
+                            Hsla::from(error_tone())
+                        } else {
+                            Hsla::from(rgb(theme::current().vars.accent))
+                        }
+                    } else {
+                        Hsla::from(rgba(0x00000000))
+                    }
+                }));
+
+            let mut label_row = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_baseline()
+                .gap(px(8.0))
+                .child(
+                    text(opt.name.clone())
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .text_color(move || if cursor.get() == idx { rgb(FG) } else { muted() }),
+                );
+            if let Some(h) = hint {
+                label_row = label_row.child(text(h).text_size(px(11.5)).text_color(faint()));
+            }
+
             let mut row = view()
                 .w_full()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .px_3()
-                .py(px(6.0))
-                .border_t_1()
-                .border_color(line())
+                .gap(px(10.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xffffff1a)))
-                .on_press(move || answer_permission(shell, id, &live_opt, Some(&opt_id)))
-                .child(
-                    view()
-                        .h(px(20.0))
-                        .min_w(px(20.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(line())
-                        .bg(move || panel())
-                        .px_1()
-                        .child(text((idx + 1).to_string()).text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(tone)),
-                )
-                .child(text(opt.name.clone()).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(FG)));
-            if let Some(h) = hint {
-                row = row.child(text(h).text_size(px(11.0)).text_color(faint()));
+                .bg(move || if cursor.get() == idx { rgba(0xffffff1a) } else { rgba(0x00000000) })
+                .on_mouse_enter(move |_: &_| cursor.set(idx))
+                .on_press(move || {
+                    live_opt.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+                    answer_permission(shell, id, &live_opt, Some(&opt_id));
+                })
+                .child(radio)
+                .child(label_row);
+
+            if idx < 9 {
+                row = row.child(
+                    text((idx + 1).to_string())
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.5))
+                        .text_color(faint()),
+                );
             }
-            card = card.child(row);
+            options_col = options_col.child(row);
         }
-        card = card.child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py(px(6.0))
-                .border_t_1()
-                .border_color(line())
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xffffff1a)))
-                .on_press(move || answer_permission(shell, id, &live_cancel, None))
-                .child(
-                    view()
-                        .h(px(20.0))
-                        .min_w(px(20.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(line())
-                        .bg(move || panel())
-                        .px_1()
-                        .child(text("Esc").text_size(px(9.0)).font_weight(FontWeight::MEDIUM).text_color(faint())),
-                )
-                .child(text("Cancel").text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(muted()))
-                .child(text("Abort request").text_size(px(11.0)).text_color(faint())),
-        );
+
+        card = card
+            .child(options_col)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.0))
+                    .pb(px(9.0))
+                    .child(
+                        text("↑↓ move · ↵ confirm · 1–9 pick · esc decline · ⇧esc stop turn")
+                            .text_size(px(10.5))
+                            .text_color(faint()),
+                    ),
+            );
         Some(card)
     })
 }

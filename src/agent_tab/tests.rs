@@ -2157,6 +2157,8 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: owner.run(|| signal(None)),
                 permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
                 pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question: owner.run(|| signal(None)),
                 pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -2630,6 +2632,8 @@ fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
             tool_calls: Rc::new(RefCell::new(HashMap::new())),
             permission: owner.run(|| signal(None)),
             permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
             pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
             question: owner.run(|| signal(None)),
             pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -2841,6 +2845,8 @@ fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
             tool_calls: Rc::new(RefCell::new(HashMap::new())),
             permission: owner.run(|| signal(None)),
             permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
             pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
             question: owner.run(|| signal(None)),
             pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -3037,6 +3043,8 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
             tool_calls: Rc::new(RefCell::new(HashMap::new())),
             permission: owner.run(|| signal(None)),
             permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
             pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
             question: owner.run(|| signal(None)),
             pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -3428,6 +3436,8 @@ fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: owner.run(|| signal(None)),
                 permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
                 pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question: owner.run(|| signal(None)),
                 pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -3538,6 +3548,8 @@ fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() 
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: owner.run(|| signal(None)),
                 permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
                 pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question: owner.run(|| signal(None)),
                 pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -3712,6 +3724,8 @@ fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion(
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: owner.run(|| signal(None)),
                 permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
                 pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question: owner.run(|| signal(None)),
                 pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -3948,6 +3962,8 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: signal(None),
                     permission_queue_len: signal(0),
+                permission_queue: signal(Vec::new()),
+                permission_cursor: signal(0),
                     pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                     question: signal(None),
                     pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -4303,6 +4319,8 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: signal(None),
                     permission_queue_len: signal(0),
+                permission_queue: signal(Vec::new()),
+                permission_cursor: signal(0),
                     pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                     question: signal(None),
                     pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -4539,6 +4557,8 @@ fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: signal(None),
                     permission_queue_len: signal(0),
+                permission_queue: signal(Vec::new()),
+                permission_cursor: signal(0),
                     pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                     question: signal(None),
                     pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -4810,6 +4830,8 @@ fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: signal(None),
                 permission_queue_len: signal(0),
+                permission_queue: signal(Vec::new()),
+                permission_cursor: signal(0),
                 pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question: signal(None),
                 pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -4995,6 +5017,8 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: signal(None),
                 permission_queue_len: signal(0),
+                permission_queue: signal(Vec::new()),
+                permission_cursor: signal(0),
                 pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question: signal(None),
                 pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -5488,6 +5512,8 @@ fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
                 tool_calls: Rc::new(RefCell::new(HashMap::new())),
                 permission: signal(None),
                 permission_queue_len: signal(0),
+                permission_queue: signal(Vec::new()),
+                permission_cursor: signal(0),
                 pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                 question: signal(None),
                 pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -5850,6 +5876,8 @@ fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
                     permission: signal(None),
                     permission_queue_len: signal(0),
+                permission_queue: signal(Vec::new()),
+                permission_cursor: signal(0),
                     pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
                     question: signal(None),
                     pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -6348,6 +6376,8 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
             tool_calls: Rc::new(RefCell::new(HashMap::new())),
             permission: owner.run(|| signal(None)),
             permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
             pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
             question: owner.run(|| signal(None)),
             pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -6819,6 +6849,8 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
             tool_calls: Rc::new(RefCell::new(HashMap::new())),
             permission: owner.run(|| signal(None)),
             permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
             pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
             question: owner.run(|| signal(None)),
             pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -7228,6 +7260,8 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
             tool_calls: Rc::new(RefCell::new(HashMap::new())),
             permission: owner.run(|| signal(None)),
             permission_queue_len: owner.run(|| signal(0)),
+                permission_queue: owner.run(|| signal(Vec::new())),
+                permission_cursor: owner.run(|| signal(0)),
             pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
             question: owner.run(|| signal(None)),
             pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
@@ -7848,6 +7882,168 @@ fn transcript_search_matches_all_entry_kinds_builds_tick_outline_and_expands_tho
                 }
                 _ => panic!("expected Thought"),
             });
+
+            owner.dispose();
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
+
+#[test]
+fn permission_hotkeys_decline_only_active_and_batch_respects_danger_guard() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings};
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let (owner, (shell, live)) = create_root(|| {
+                let shell = Shell {
+                    settings: signal(Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    file_refresh: signal(HashMap::new()),
+                    changes_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                };
+                let live = LiveAgent {
+                    owner: Owner::detached(),
+                    agent_name: signal("Agent".into()),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: signal(Vec::new()),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    permission_queue: signal(Vec::new()),
+                    permission_cursor: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    prompt_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, false)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Running),
+                    model: signal(None),
+                    models: signal(None),
+                    modes: signal(None),
+                    config_options: signal(Vec::new()),
+                    plan: signal(Vec::new()),
+                    activity_status: signal(None),
+                    last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+                    path_cache_rev: signal(0),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(true),
+                    superseded_todos: signal(HashSet::new()),
+                    parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::new(Owner::detached()),
+                };
+                (shell, live)
+            });
+
+            let mk_perm = |id: u64, title: &str, name: &str, raw_input: serde_json::Value| PermissionRequest {
+                request_id: serde_json::json!(id),
+                tool_call_id: Some(format!("tc_{id}")),
+                title: title.into(),
+                name: Some(name.into()),
+                kind: None,
+                locations: Vec::new(),
+                diffs: Vec::new(),
+                raw_input: Some(raw_input),
+                detail: None,
+                options: vec![
+                    PermissionOption { option_id: "allow_once".into(), name: "Allow once".into(), kind: "allow_once".into() },
+                    PermissionOption { option_id: "reject".into(), name: "Reject".into(), kind: "reject_once".into() },
+                ],
+            };
+
+            // Enqueue 3 permissions: 1 safe read, 1 dangerous unsandboxed bash, 1 safe edit.
+            enqueue_permission(shell, 1, &live, mk_perm(1, "Read Cargo.toml", "read_file", serde_json::json!({"path": "Cargo.toml"})));
+            enqueue_permission(shell, 1, &live, mk_perm(2, "Run command", "run_command", serde_json::json!({"command": "rm -rf /tmp/x", "bypass_sandbox": true})));
+            enqueue_permission(shell, 1, &live, mk_perm(3, "Edit src/lib.rs", "edit_file", serde_json::json!({"path": "src/lib.rs", "old_string": "a", "new_string": "b"})));
+            assert_eq!(live.permission_queue_len.get_untracked(), 3);
+            assert_eq!(live.permission_queue.with_untracked(Vec::len), 3);
+
+            // Cursor wraps cleanly with Up/Down.
+            assert_eq!(live.permission_cursor.get_untracked(), 0);
+            move_permission_cursor(&live, 1);
+            assert_eq!(live.permission_cursor.get_untracked(), 1);
+            move_permission_cursor(&live, 1);
+            assert_eq!(live.permission_cursor.get_untracked(), 0);
+
+            // Escape (`decline_active_permission`) declines ONLY the front request (id=1),
+            // leaving 2 queued and stamping debounce without cancelling the turn.
+            decline_active_permission(shell, 1, &live);
+            assert_eq!(live.permission_queue_len.get_untracked(), 2);
+            assert_eq!(live.permission.with_untracked(|p| p.as_ref().map(|r| r.request_id.clone())), Some(serde_json::json!(2)));
+
+            // Batch allow WITHOUT `include_dangerous` approves safe #3 and retains dangerous #2!
+            let approved_safe = answer_all_permissions(shell, 1, &live, true, false);
+            assert_eq!(approved_safe, 1);
+            assert_eq!(live.permission_queue_len.get_untracked(), 1);
+            assert_eq!(live.permission.with_untracked(|p| p.as_ref().map(|r| r.request_id.clone())), Some(serde_json::json!(2)));
+
+            // Direct digit hotkey `1` picks option 0 on the remaining dangerous request.
+            assert!(pick_permission_by_digit(shell, 1, &live, 1));
+            assert_eq!(live.permission_queue_len.get_untracked(), 0);
 
             owner.dispose();
             Ok(Box::new(()) as Box<dyn ToJs>)
