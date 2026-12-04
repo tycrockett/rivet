@@ -250,10 +250,73 @@ pub(super) fn dot_wave_backdrop(play_on_mount: bool) -> ShaderView {
     root
 }
 
+pub(super) const NARROW_LAYOUT_MAX_W: f32 = 720.0;
+pub(super) const WIDE_LAYOUT_MAX_W: f32 = 1280.0;
+pub(super) const NARROW_BUBBLE_MAX_W: f32 = 520.0;
+pub(super) const WIDE_BUBBLE_MAX_W: f32 = 760.0;
+
+pub(super) fn layout_max_w(shell: Shell) -> f32 {
+    if shell.agent_wide_layout_tracked() {
+        WIDE_LAYOUT_MAX_W
+    } else {
+        NARROW_LAYOUT_MAX_W
+    }
+}
+
+pub(super) fn user_bubble_max_w(shell: Shell) -> f32 {
+    if shell.agent_wide_layout_tracked() {
+        WIDE_BUBBLE_MAX_W
+    } else {
+        NARROW_BUBBLE_MAX_W
+    }
+}
+
+/// Resolves a concise live activity label for [`chat_spinner`] from harness
+/// metadata with priority:
+/// 1. Explicit `activity_status` (e.g. `"Compacting context…"`)
+/// 2. Active `InProgress` tool title(s) in the current turn
+/// 3. Active `in_progress` step from native ACP `plan` or parsed `active_todo`
+/// 4. Phase fallback (`"Starting session…"`, `"Thinking…"`, `"Responding…"`)
+pub(super) fn resolve_spinner_activity(
+    status: AgentStatus,
+    activity_status: Option<&str>,
+    running_tools: &[String],
+    plan_step: Option<&str>,
+    todo_step: Option<&str>,
+    tail_phase: Option<&str>,
+) -> Option<String> {
+    if let Some(act) = activity_status.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(act.to_owned());
+    }
+    if let Some(first) = running_tools.first() {
+        let label = first.trim();
+        if !label.is_empty() {
+            return Some(if running_tools.len() > 1 {
+                format!("{label} + {} more", running_tools.len() - 1)
+            } else {
+                label.to_owned()
+            });
+        }
+    }
+    if let Some(step) = plan_step.or(todo_step).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(step.to_owned());
+    }
+    if status == AgentStatus::Starting {
+        return Some("Starting session…".to_owned());
+    }
+    tail_phase.map(str::to_owned).or_else(|| Some("Working…".to_owned()))
+}
+
 /// Spinning ring loader shown beneath the last chat entry while the ACP session
-/// is starting or actively running a turn, with a subtle status hint if the
-/// model is unresponsive or retrying after a provider error.
-pub(super) fn chat_spinner(status: Signal<AgentStatus>, outage: OutageSignals) -> impl IntoElement {
+/// is starting or actively running a turn, showing what the harness is currently
+/// working on (or an outage/stall warning when unresponsive).
+pub(super) fn chat_spinner(live: LiveAgent) -> impl IntoElement {
+    let status = live.status;
+    let outage = live.outage;
+    let activity_status = live.activity_status;
+    let plan = live.plan;
+    let active_todo = live.active_todo;
+    let entries = live.entries;
     when(
         move || matches!(status.get(), AgentStatus::Starting | AgentStatus::Running),
         move || {
@@ -263,21 +326,77 @@ pub(super) fn chat_spinner(status: Signal<AgentStatus>, outage: OutageSignals) -
             cleanup(move || spin.stop());
             let hint = computed(move || {
                 if let Some(sig) = outage.session_notice.get() {
-                    return Some((sig.title, sig.kind.severity()));
+                    return Some((sig.title, Some(sig.kind.severity())));
                 }
-                let secs = outage.unresponsive_secs.get()?;
-                let dur = format_stall_duration(secs);
-                let label = if status.get() == AgentStatus::Starting {
-                    format!("Starting session · {dur}")
-                } else {
-                    format!("Waiting on model · {dur}")
-                };
-                let sev = if secs >= STALL_MAJOR_SECS {
-                    OutageSeverity::Major
-                } else {
-                    OutageSeverity::Degraded
-                };
-                Some((label, sev))
+                if let Some(secs) = outage.unresponsive_secs.get() {
+                    let dur = format_stall_duration(secs);
+                    let label = if status.get() == AgentStatus::Starting {
+                        format!("Starting session · {dur}")
+                    } else {
+                        format!("Waiting on model · {dur}")
+                    };
+                    let sev = if secs >= STALL_MAJOR_SECS {
+                        OutageSeverity::Major
+                    } else {
+                        OutageSeverity::Degraded
+                    };
+                    return Some((label, Some(sev)));
+                }
+                let st = status.get();
+                let act = activity_status.get();
+                // Inspect current turn entries (since the last User bubble) for running tools / tail phase.
+                let (running_tools, tail_phase) = entries.with(|list| {
+                    let mut tools = Vec::new();
+                    let mut phase: Option<&'static str> = None;
+                    for entry in list.iter().rev() {
+                        match entry.kind {
+                            EntryKind::User { .. } => break,
+                            EntryKind::Thought { streaming, .. } => {
+                                if phase.is_none() && streaming.get() {
+                                    phase = Some("Thinking…");
+                                }
+                            }
+                            EntryKind::Assistant { streaming, .. } => {
+                                if phase.is_none() && streaming.get() {
+                                    phase = Some("Responding…");
+                                }
+                            }
+                            EntryKind::ToolGroup(g) => {
+                                g.tools.with(|ts| {
+                                    for t in ts {
+                                        if matches!(t.status.get(), ToolStatus::InProgress | ToolStatus::Pending) {
+                                            let title = t.title.get();
+                                            let trimmed = title.trim();
+                                            if !trimmed.is_empty() {
+                                                tools.push(trimmed.to_owned());
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    (tools, phase)
+                });
+                let plan_step = plan.with(|items| {
+                    items
+                        .iter()
+                        .find(|p| p.status.eq_ignore_ascii_case("in_progress"))
+                        .map(|p| p.content.clone())
+                });
+                let todo_step = active_todo.get().and_then(|tool| {
+                    let snap = parse_todo_snapshot(&tool.output.get(), tool.raw_input.get().as_ref())?;
+                    snap.active_item().map(|(_, item)| item.text.clone())
+                });
+                let label = resolve_spinner_activity(
+                    st,
+                    act.as_deref(),
+                    &running_tools,
+                    plan_step.as_deref(),
+                    todo_step.as_deref(),
+                    tail_phase,
+                )?;
+                Some((label, None))
             });
             view()
                 .w_full()
@@ -294,7 +413,7 @@ pub(super) fn chat_spinner(status: Signal<AgentStatus>, outage: OutageSignals) -
                         .rounded_full()
                         .border_2()
                         .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.16))
-                        .border_t_color(move || match hint.get().map(|(_, s)| s) {
+                        .border_t_color(move || match hint.get().and_then(|(_, s)| s) {
                             Some(OutageSeverity::Major) => Hsla::from(error_tone()),
                             Some(OutageSeverity::Degraded) => Hsla::from(warning()),
                             None => Hsla::from(rgb(theme::current().vars.accent)),
@@ -304,11 +423,15 @@ pub(super) fn chat_spinner(status: Signal<AgentStatus>, outage: OutageSignals) -
                 .child(dynamic(move || {
                     let (label, sev) = hint.get()?;
                     let tone = match sev {
-                        OutageSeverity::Major => error_tone(),
-                        OutageSeverity::Degraded => warning(),
+                        Some(OutageSeverity::Major) => error_tone(),
+                        Some(OutageSeverity::Degraded) => warning(),
+                        None => muted(),
                     };
                     Some(
                         text(label)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tone),
@@ -849,7 +972,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                 .child(
                                     view()
                                         .w_full()
-                                        .max_w(px(720.0))
+                                        .max_w(move || px(layout_max_w(shell)))
                                         .self_center()
                                         .px_4()
                                         .pt_4()
@@ -946,7 +1069,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                     .h(move || px(virtual_window.with(|w| w.bottom_spacer)))
                                             },
                                         ))
-                                        .child(chat_spinner(live.status, live.outage)),
+                                        .child(chat_spinner(live.clone())),
                                 ),
                         )
                         .child(sticky_prompt_overlay(
@@ -997,7 +1120,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                 .child(
                     view()
                         .w_full()
-                        .max_w(px(720.0))
+                        .max_w(move || px(layout_max_w(shell)))
                         .self_center()
                         .mt_1()
                         .gap_2()
@@ -1547,7 +1670,7 @@ pub(super) fn sticky_prompt_overlay(
                 if !has_blocks {
                     return Some(
                         view()
-                            .max_w(px(520.0))
+                            .max_w(move || px(user_bubble_max_w(shell)))
                             .rounded(px(RADIUS))
                             .px(px(14.0))
                             .py_2()
@@ -1564,7 +1687,7 @@ pub(super) fn sticky_prompt_overlay(
                     );
                 }
                 let mut col = view()
-                    .max_w(px(520.0))
+                    .max_w(move || px(user_bubble_max_w(shell)))
                     .items_end()
                     .gap(px(4.0))
                     .cursor_pointer()
@@ -1576,7 +1699,7 @@ pub(super) fn sticky_prompt_overlay(
                             if !trimmed.is_empty() {
                                 col = col.child(
                                     view()
-                                        .max_w(px(520.0))
+                                        .max_w(move || px(user_bubble_max_w(shell)))
                                         .rounded(px(RADIUS))
                                         .px(px(14.0))
                                         .py_2()
@@ -1596,7 +1719,10 @@ pub(super) fn sticky_prompt_overlay(
                             }
                         }
                         ComposerPart::Block { tag, content } => {
-                            col = col.child(semantic_text_card(tag, content, size(), Some(1), &links, None).shadow_lg());
+                            col = col.child(
+                                semantic_text_card(tag, content, size(), Some(1), &links, None, user_bubble_max_w(shell))
+                                    .shadow_lg(),
+                            );
                         }
                     }
                 }
@@ -1621,7 +1747,7 @@ pub(super) fn sticky_prompt_overlay(
                 .child(
                     view()
                         .w_full()
-                        .max_w(px(720.0))
+                        .max_w(move || px(layout_max_w(shell)))
                         .px_4()
                         .items_end()
                         .pointer_events(PointerEvents::BoxNone)

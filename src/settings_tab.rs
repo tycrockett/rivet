@@ -66,6 +66,16 @@ pub fn settings_view(shell: Shell) -> AnyElement {
                         acp::set_default_command(shell, command)
                     }),
                 ))
+                .child(row(
+                    "Wide agent layout",
+                    "Widen the ACP chat transcript and composer from 720pt to 1280pt",
+                    toggle(move || shell.agent_wide_layout_tracked(), move || {
+                        let on = !shell.agent_wide_layout();
+                        shell.update_settings(|s| {
+                            s.extra.insert("agentWideLayout".into(), on.into());
+                        });
+                    }),
+                ))
                 .child(acp_args_editor(shell))
                 .child(acp_modes_editor(shell))
                 .child(acp_mcp_editor(shell))

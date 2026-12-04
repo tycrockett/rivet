@@ -78,6 +78,7 @@ impl AcpClient {
 
     /// Spawns `program` with `args` in `cwd` directly as a child of the current
     /// process (used by `acpd` itself and unit tests).
+    #[cfg(test)]
     pub fn spawn(
         cwd: &str,
         program: &str,
@@ -97,25 +98,6 @@ impl AcpClient {
     ) -> Result<(Arc<Self>, EventReceiver), String> {
         let (local, rx) = LocalClient::spawn_with_mode(cwd, program, args, mcp_servers, start_mode)?;
         Ok((Arc::new(Self { inner: ClientInner::Local(local) }), rx))
-    }
-
-    /// Spawns `program` with `args` inside `acpd` so the session survives Rivet restarts.
-    pub fn spawn_daemon(
-        cwd: &str,
-        program: &str,
-        args: &[String],
-        command: &str,
-        mcp_servers: Vec<McpServerConfig>,
-        resume_session: Option<String>,
-    ) -> Result<(Arc<Self>, EventReceiver), String> {
-        Self::spawn_daemon_with_mode(
-            cwd,
-            program,
-            args,
-            command,
-            mcp_servers,
-            SessionStartMode::from_resume(resume_session),
-        )
     }
 
     pub fn spawn_daemon_with_mode(

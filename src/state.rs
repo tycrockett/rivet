@@ -982,6 +982,17 @@ impl Shell {
         self.settings.with(|s| s.extra.get("openInNewColumn").and_then(|v| v.as_bool()) == Some(true))
     }
 
+    /// `agentWideLayout` (Settings / Agent composer): widens the ACP transcript
+    /// and composer column from 720pt to 1280pt.
+    pub fn agent_wide_layout(&self) -> bool {
+        self.settings.with_untracked(|s| s.extra.get("agentWideLayout").and_then(|v| v.as_bool()) == Some(true))
+    }
+
+    /// [`Self::agent_wide_layout`], for a view that follows it.
+    pub fn agent_wide_layout_tracked(&self) -> bool {
+        self.settings.with(|s| s.extra.get("agentWideLayout").and_then(|v| v.as_bool()) == Some(true))
+    }
+
     /// `fontSize` (⌘+ / ⌘-): the code text size of terminals, files and
     /// diffs, [`DEFAULT_FONT_SIZE`] while unset; for a view that follows it.
     pub fn font_size_tracked(&self) -> f32 {
@@ -1137,7 +1148,18 @@ impl Shell {
 
     /// Opens a native ACP agent tab in `cwd` running `spec` (`/rivet`).
     pub fn open_agent(&self, cwd: String, spec: crate::acp::CommandSpec) -> u64 {
-        let id = self.adopt_agent(cwd.clone(), spec.program, spec.args, spec.label, spec.display, None);
+        self.open_agent_with_mode(cwd, spec, crate::acp::SessionStartMode::New)
+    }
+
+    /// Opens a native ACP agent tab in `cwd` with an explicit start mode
+    /// (`New`, `Load`, `Resume`, or `Fork`).
+    pub fn open_agent_with_mode(
+        &self,
+        cwd: String,
+        spec: crate::acp::CommandSpec,
+        start_mode: crate::acp::SessionStartMode,
+    ) -> u64 {
+        let id = self.adopt_agent_with_mode(cwd.clone(), spec.program, spec.args, spec.label, spec.display, start_mode);
         let new_column = self.opens_new_column();
         let here = cwd == self.directory_untracked();
         self.columns.update(|c| c.entry(cwd).or_default().add(id, new_column));
@@ -1159,7 +1181,30 @@ impl Shell {
         command: String,
         resume_session: Option<String>,
     ) -> u64 {
+        self.adopt_agent_with_mode(
+            cwd,
+            program,
+            args,
+            label,
+            command,
+            crate::acp::SessionStartMode::from_resume(resume_session),
+        )
+    }
+
+    fn adopt_agent_with_mode(
+        &self,
+        cwd: String,
+        program: String,
+        args: Vec<String>,
+        label: String,
+        command: String,
+        start_mode: crate::acp::SessionStartMode,
+    ) -> u64 {
         let id = next_id();
+        let initial_sid = match &start_mode {
+            crate::acp::SessionStartMode::Load(s) | crate::acp::SessionStartMode::Resume(s) => Some(s.clone()),
+            crate::acp::SessionStartMode::New | crate::acp::SessionStartMode::Fork(_) => None,
+        };
         self.agents.update(|a| {
             a.push(AgentTab {
                 id,
@@ -1169,13 +1214,13 @@ impl Shell {
                 label,
                 command: command.clone(),
                 status: AgentStatus::Starting,
-                session_id: resume_session.clone(),
+                session_id: initial_sid,
                 daemon_session_id: None,
                 model: None,
                 prompt: None,
             })
         });
-        crate::agent_tab::start(*self, id, cwd, program, args, command, resume_session);
+        crate::agent_tab::start_with_mode(*self, id, cwd, program, args, command, start_mode);
         id
     }
 

@@ -23,6 +23,40 @@ pub(super) fn tool_tone(status: ToolStatus) -> Rgba {
     }
 }
 
+pub(super) fn format_duration_compact(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let total_secs = ms / 1000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs}s")
+    }
+}
+
+pub(super) fn format_tokens_compact(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+pub(super) fn thought_header_label(streaming: bool, expanded: bool, duration_ms: Option<u64>) -> String {
+    let arrow = if expanded { "▾" } else { "▸" };
+    if streaming {
+        format!("{arrow} Thinking…")
+    } else if let Some(ms) = duration_ms {
+        format!("{arrow} Thought · {}", format_duration_compact(ms))
+    } else {
+        format!("{arrow} Thought")
+    }
+}
+
 pub(super) fn semantic_text_card(
     tag: String,
     content: String,
@@ -30,9 +64,10 @@ pub(super) fn semantic_text_card(
     max_lines: Option<u32>,
     links: &[(String, String)],
     on_open_link: Option<&Rc<dyn Fn(String)>>,
+    max_w: f32,
 ) -> View {
     let mut card = view()
-        .max_w(px(520.0))
+        .max_w(px(max_w))
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(SEMANTIC_CARD_BG))
@@ -65,12 +100,13 @@ pub(super) fn render_user_prompt_body(
     font_size: f32,
     links: &[(String, String)],
     on_open_link: Option<&Rc<dyn Fn(String)>>,
+    max_w: f32,
 ) -> AnyElement {
     let parts = parse_semantic_parts(body, false);
     let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
     if !has_blocks {
         return view()
-            .max_w(px(520.0))
+            .max_w(px(max_w))
             .rounded(px(RADIUS))
             .px(px(14.0))
             .py_2()
@@ -88,7 +124,7 @@ pub(super) fn render_user_prompt_body(
                 if !trimmed.is_empty() {
                     col = col.child(
                         view()
-                            .max_w(px(520.0))
+                            .max_w(px(max_w))
                             .rounded(px(RADIUS))
                             .px(px(14.0))
                             .py_2()
@@ -107,7 +143,7 @@ pub(super) fn render_user_prompt_body(
                 }
             }
             ComposerPart::Block { tag, content } => {
-                col = col.child(semantic_text_card(tag, content, font_size, None, links, on_open_link));
+                col = col.child(semantic_text_card(tag, content, font_size, None, links, on_open_link, max_w));
             }
         }
     }
@@ -171,6 +207,21 @@ pub(super) fn entry_row(
             }
             let animate = should_animate_prompt(submitted_at, nsh_core::time::unix_ms(), reduce_motion());
             let is_sel = move || matches!(prompt_nav.get(), Some(PromptNav::Sent { entry_key: k }) if k == entry_key);
+            let hovered = signal(false);
+            let copied = signal(false);
+            let entries_sig = live.entries;
+            let status_sig = live.status;
+            let is_latest_user_and_idle = computed(move || {
+                if status_sig.get() != AgentStatus::Idle {
+                    return false;
+                }
+                entries_sig.with(|list| {
+                    list.iter()
+                        .rev()
+                        .find(|e| matches!(e.kind, EntryKind::User { .. }))
+                        .is_some_and(|e| e.key == entry_key)
+                })
+            });
 
             let open_link: Rc<dyn Fn(String)> = Rc::new({
                 let cwd = cwd.clone();
@@ -190,7 +241,8 @@ pub(super) fn entry_row(
                                 return None;
                             }
                             let links = attachments.with(|list| link_tags_from_attachments(list));
-                            Some(render_user_prompt_body(&t, size(), &links, Some(&open_link)))
+                            let mw = user_bubble_max_w(shell);
+                            Some(render_user_prompt_body(&t, size(), &links, Some(&open_link), mw))
                         })
                     },
                 ))
@@ -256,7 +308,62 @@ pub(super) fn entry_row(
                                         .text_color(move || rgb(theme::current().xterm.background)),
                                 ),
                         )
-                }));
+                }))
+                .child(when(
+                    move || !is_sel() && (hovered.get() || copied.get()),
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                view()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xffffff0a))
+                                    .hover(|s| s.bg(rgba(0xffffff18)))
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        let txt = body.get_untracked();
+                                        if !txt.is_empty() {
+                                            set_clipboard(txt);
+                                            copied.set(true);
+                                            set_timeout(Duration::from_millis(1200), move || copied.set(false));
+                                        }
+                                    })
+                                    .child(
+                                        text(move || if copied.get() { "Copied" } else { "Copy" })
+                                            .text_size(px(10.0))
+                                            .text_color(move || {
+                                                if copied.get() {
+                                                    Hsla::from(rgb(theme::current().vars.success))
+                                                } else {
+                                                    muted().into()
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(when(
+                                move || is_latest_user_and_idle.get(),
+                                move || {
+                                    view()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgba(0xffffff0a))
+                                        .hover(|s| s.bg(rgba(0xffffff18)))
+                                        .cursor_pointer()
+                                        .on_press(move || {
+                                            let txt = body.get_untracked();
+                                            let atts = attachments.get_untracked();
+                                            let _ = send_prompt_with_attachments(shell, id, &txt, atts);
+                                        })
+                                        .child(text("Retry").text_size(px(10.0)).text_color(muted()))
+                                },
+                            ))
+                    },
+                ));
 
             let bubble = if animate {
                 let progress = animated_value(0.0);
@@ -275,6 +382,8 @@ pub(super) fn entry_row(
             view()
                 .w_full()
                 .items_end()
+                .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                 .opacity(move || {
                     if sticky_prompt.get().is_some_and(|(k, _, _)| k == entry_key) {
                         0.0_f32
@@ -299,9 +408,14 @@ pub(super) fn entry_row(
         }
 
         // Assistant response: streaming Markdown rendered natively via `nsh_base::text_view`,
-        // with Rivet-themed inline code colors and clickable underlined file links.
-        EntryKind::Assistant { text: body, streaming } => {
+        // with Rivet-themed inline code colors, clickable underlined file links,
+        // settled TurnMeta summary footer, and hover per-message actions.
+        EntryKind::Assistant { text: body, streaming, turn_meta } => {
             let path_cache_rev = live.path_cache_rev;
+            let hovered = signal(false);
+            let copied = signal(false);
+            let meta_cwd = cwd.clone();
+            let fork_live = live.clone();
             // Memoize `parse_semantic_parts` ONCE per text update so nested text
             // and semantic block views index into the cached Vec instead of
             // re-parsing 1 + 2N times per streamed chunk.
@@ -337,6 +451,9 @@ pub(super) fn entry_row(
                 .w_full()
                 .px_1()
                 .py(px(2.0))
+                .gap(px(4.0))
+                .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                 .child(dynamic(move || {
                     if !has_blocks.get() {
                         let md_cwd = cwd.clone();
@@ -430,11 +547,155 @@ pub(super) fn entry_row(
                         ))
                         .into_element()
                 }))
+                .child(dynamic(move || {
+                    if streaming.get() {
+                        return None;
+                    }
+                    let meta = turn_meta.get();
+                    let show_actions = hovered.get() || copied.get();
+                    if meta.is_none() && !show_actions {
+                        return None;
+                    }
+                    let mut row = view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .pt(px(2.0));
+
+                    if let Some(m) = meta {
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some(ms) = m.duration_ms {
+                            parts.push(format_duration_compact(ms));
+                        }
+                        match (m.input_tokens, m.output_tokens) {
+                            (Some(inp), Some(out)) => {
+                                parts.push(format!(
+                                    "{} in / {} out",
+                                    format_tokens_compact(inp),
+                                    format_tokens_compact(out)
+                                ));
+                            }
+                            (Some(inp), None) => parts.push(format!("{} in", format_tokens_compact(inp))),
+                            (None, Some(out)) => parts.push(format!("{} out", format_tokens_compact(out))),
+                            (None, None) => {}
+                        }
+                        if let Some(cost) = m.cost_usd {
+                            parts.push(format!("${cost:.3}"));
+                        }
+                        let mut left = view().flex_row().items_center().gap(px(8.0));
+                        if !parts.is_empty() {
+                            left = left.child(
+                                text(parts.join(" · "))
+                                    .font_family(terminals::font_family())
+                                    .text_size(px(10.0))
+                                    .text_color(faint()),
+                            );
+                        }
+                        if !m.edited_files.is_empty() {
+                            let count = m.edited_files.len();
+                            let first_file = m.edited_files.first().cloned();
+                            let cwd_for_changes = meta_cwd.clone();
+                            let label = if count == 1 {
+                                "Edited 1 file".to_owned()
+                            } else {
+                                format!("Edited {count} files")
+                            };
+                            left = left.child(
+                                view()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xffffff0a))
+                                    .hover(|s| s.bg(rgba(0xffffff18)))
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        shell.open_changes_file(cwd_for_changes.clone(), first_file.clone());
+                                    })
+                                    .child(
+                                        text(label)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || Hsla::from(rgb(theme::current().vars.info))),
+                                    ),
+                            );
+                        }
+                        row = row.child(left);
+                    } else {
+                        row = row.child(view());
+                    }
+
+                    if show_actions {
+                        let can_fork = fork_live
+                            .client()
+                            .is_some_and(|c| c.capabilities().fork_session)
+                            && shell.agent(id).and_then(|a| a.session_id).is_some();
+                        let mut actions = view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                view()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xffffff0a))
+                                    .hover(|s| s.bg(rgba(0xffffff18)))
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        let md = body.get_untracked();
+                                        if !md.is_empty() {
+                                            set_clipboard(md);
+                                            copied.set(true);
+                                            set_timeout(Duration::from_millis(1200), move || copied.set(false));
+                                        }
+                                    })
+                                    .child(
+                                        text(move || if copied.get() { "Copied" } else { "Copy" })
+                                            .text_size(px(10.0))
+                                            .text_color(move || {
+                                                if copied.get() {
+                                                    Hsla::from(rgb(theme::current().vars.success))
+                                                } else {
+                                                    muted().into()
+                                                }
+                                            }),
+                                    ),
+                            );
+                        if can_fork {
+                            let live_for_fork = fork_live.clone();
+                            actions = actions.child(
+                                view()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xffffff0a))
+                                    .hover(|s| s.bg(rgba(0xffffff18)))
+                                    .cursor_pointer()
+                                    .on_press(move || fork_session_tab(shell, id, &live_for_fork))
+                                    .child(text("Fork").text_size(px(10.0)).text_color(muted())),
+                            );
+                        }
+                        row = row.child(actions);
+                    }
+
+                    Some(row.into_element())
+                }))
                 .into_element()
         }
 
-        // Thinking card: dark borderless card showing italicized Markdown thought directly.
-        EntryKind::Thought { text: body, streaming } => {
+        // Thinking card: dark borderless card that collapses automatically once
+        // streaming settles (`▸ Thought · 4.2s`) and toggles on click with no
+        // extra UI chrome outside the card itself.
+        EntryKind::Thought {
+            text: body,
+            streaming,
+            expanded,
+            user_toggled,
+            duration_ms,
+            ..
+        } => {
             let path_cache_rev = live.path_cache_rev;
             let md_cwd = cwd.clone();
             let click_cwd = cwd;
@@ -442,11 +703,36 @@ pub(super) fn entry_row(
             let memo = Rc::new(RefCell::new(LinkifyMemo::default()));
             view()
                 .w_full()
-                .p_3()
+                .px_3()
+                .py(px(8.0))
                 .rounded(px(RADIUS))
                 .overflow_hidden()
                 .bg(rgba(0x0000004d))
+                .gap(px(6.0))
                 .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_press(move || {
+                            user_toggled.set(true);
+                            expanded.update(|v| *v = !*v);
+                        })
+                        .child(
+                            text(move || {
+                                thought_header_label(streaming.get(), expanded.get(), duration_ms.get())
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(faint())
+                            .hover(|s| s.text_color(muted())),
+                        ),
+                )
+                .child(when(move || expanded.get(), move || {
+                    let md_cwd = md_cwd.clone();
+                    let click_cwd = click_cwd.clone();
+                    let memo = memo.clone();
                     text_view()
                         .w_full()
                         .markdown(move || {
@@ -464,8 +750,8 @@ pub(super) fn entry_row(
                         .code_block_actions(vec![TextViewCodeAction::new("copy").with_label("Copy")])
                         .on_link_press(move |ev: &TextViewLinkPressEvent| {
                             handle_link_press(shell, &click_cwd, ev.url.as_ref());
-                        }),
-                )
+                        })
+                }))
                 .into_element()
         }
 

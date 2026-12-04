@@ -499,6 +499,9 @@ pub(super) fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, at
     live.turn_had_ask_tool.set(false);
     live.turn_had_elicitation.set(false);
     live.turn_pr_refreshed.set(false);
+    live.turn_started_at_ms.set(Some(nsh_core::time::unix_ms()));
+    live.turn_edited_files.borrow_mut().clear();
+    *live.last_turn_usage.borrow_mut() = None;
     *live.pending_ask_input.borrow_mut() = None;
     live.follow_tail.set(true);
     finish_assistant(&live);

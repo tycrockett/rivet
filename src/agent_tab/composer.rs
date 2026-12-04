@@ -3046,6 +3046,42 @@ pub(super) fn composer(
                             )
                         }))
                         .child(context_usage_chip(usage, model, models))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .rounded_full()
+                                .px_2()
+                                .py(px(4.0))
+                                .bg(move || {
+                                    if shell.agent_wide_layout_tracked() {
+                                        rgba(0xffffff2c)
+                                    } else {
+                                        rgba(0xffffff14)
+                                    }
+                                })
+                                .hover(|s| s.bg(rgba(0xffffff28)))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let next = !shell.agent_wide_layout();
+                                    shell.update_settings(|s| {
+                                        s.extra.insert("agentWideLayout".into(), next.into());
+                                    });
+                                })
+                                .child(
+                                    text(move || if shell.agent_wide_layout_tracked() { "↔ Wide" } else { "↔ 720" })
+                                        .number_of_lines(1)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            if shell.agent_wide_layout_tracked() {
+                                                rgb(FG).into()
+                                            } else {
+                                                muted()
+                                            }
+                                        }),
+                                ),
+                        )
                         .child(dynamic(move || {
                             let count = parked_count.get();
                             if count == 0 {

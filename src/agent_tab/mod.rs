@@ -77,13 +77,12 @@ use self::outage_ui::*;
 use self::permissions::*;
 use self::questions::*;
 use self::queue::*;
-#[cfg(test)]
 use self::scroll::*;
 use self::thread::*;
 use self::todo::*;
 use self::tools::*;
 
-pub use self::events::{attach, attach_note, close, send_prompt, start};
+pub use self::events::{attach, attach_note, close, send_prompt, start_with_mode};
 pub use self::scroll::agent_view;
 pub(crate) use self::autocomplete::RIVET_COMMAND_PREFIX;
 
@@ -199,6 +198,16 @@ struct ToolGroupSignals {
 }
 
 
+/// Compact per-turn metadata attached to the last assistant response of a settled turn.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct TurnMeta {
+    pub(super) duration_ms: Option<u64>,
+    pub(super) input_tokens: Option<u64>,
+    pub(super) output_tokens: Option<u64>,
+    pub(super) cost_usd: Option<f64>,
+    pub(super) edited_files: Vec<String>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum EntryKind {
     User {
@@ -212,10 +221,15 @@ enum EntryKind {
     Assistant {
         text: Signal<String>,
         streaming: Signal<bool>,
+        turn_meta: Signal<Option<TurnMeta>>,
     },
     Thought {
         text: Signal<String>,
         streaming: Signal<bool>,
+        expanded: Signal<bool>,
+        user_toggled: Signal<bool>,
+        started_at_ms: f64,
+        duration_ms: Signal<Option<u64>>,
     },
     ToolGroup(ToolGroupSignals),
 }
@@ -312,6 +326,8 @@ struct LiveAgent {
     plan: Signal<Vec<PlanEntry>>,
     activity_status: Signal<Option<String>>,
     last_turn_usage: Rc<RefCell<Option<TurnUsage>>>,
+    turn_started_at_ms: Rc<Cell<Option<f64>>>,
+    turn_edited_files: Rc<RefCell<Vec<String>>>,
     path_cache_rev: Signal<u64>,
     usage: Signal<Option<ContextUsage>>,
     applied_default_mode: Rc<Cell<bool>>,

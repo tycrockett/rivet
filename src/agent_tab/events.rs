@@ -441,14 +441,32 @@ pub(super) fn spawn_acp_client(
     mcp_servers: Vec<crate::acp::McpServerConfig>,
     resume_session: Option<String>,
 ) -> Result<(Arc<AcpClient>, crate::acp::EventReceiver), String> {
+    spawn_acp_client_with_mode(
+        cwd,
+        program,
+        args,
+        display,
+        mcp_servers,
+        crate::acp::SessionStartMode::from_resume(resume_session),
+    )
+}
+
+pub(super) fn spawn_acp_client_with_mode(
+    cwd: &str,
+    program: &str,
+    args: &[String],
+    display: &str,
+    mcp_servers: Vec<crate::acp::McpServerConfig>,
+    start_mode: crate::acp::SessionStartMode,
+) -> Result<(Arc<AcpClient>, crate::acp::EventReceiver), String> {
     if cfg!(test) {
-        AcpClient::spawn(cwd, program, args, mcp_servers, resume_session)
+        AcpClient::spawn_with_mode(cwd, program, args, mcp_servers, start_mode)
     } else {
-        match AcpClient::spawn_daemon(cwd, program, args, display, mcp_servers.clone(), resume_session.clone()) {
+        match AcpClient::spawn_daemon_with_mode(cwd, program, args, display, mcp_servers.clone(), start_mode.clone()) {
             Ok(pair) => Ok(pair),
             Err(e) => {
                 eprintln!("rivet: acpd spawn failed ({e}); falling back to direct ACP subprocess");
-                AcpClient::spawn(cwd, program, args, mcp_servers, resume_session)
+                AcpClient::spawn_with_mode(cwd, program, args, mcp_servers, start_mode)
             }
         }
     }
@@ -462,10 +480,8 @@ pub(super) fn next_key() -> u64 {
     })
 }
 
-/// Starts an ACP subprocess for tab `id` (hosted in `acpd` so it persists
-/// across Rivet restarts, falling back to a direct subprocess if the daemon is
-/// unavailable) and wires its event stream into the tab's reactive state.
-pub fn start(
+#[cfg(test)]
+pub(super) fn start(
     shell: Shell,
     id: u64,
     cwd: String,
@@ -473,6 +489,29 @@ pub fn start(
     args: Vec<String>,
     display: String,
     resume_session: Option<String>,
+) {
+    start_with_mode(
+        shell,
+        id,
+        cwd,
+        program,
+        args,
+        display,
+        crate::acp::SessionStartMode::from_resume(resume_session),
+    );
+}
+
+/// Starts an ACP subprocess for tab `id` (hosted in `acpd` so it persists
+/// across Rivet restarts, falling back to a direct subprocess if the daemon is
+/// unavailable) and wires its event stream into the tab's reactive state.
+pub fn start_with_mode(
+    shell: Shell,
+    id: u64,
+    cwd: String,
+    program: String,
+    args: Vec<String>,
+    display: String,
+    start_mode: crate::acp::SessionStartMode,
 ) {
     let (
         owner,
@@ -528,7 +567,7 @@ pub fn start(
     let started_at_ms = nsh_core::time::unix_ms();
 
     let mcp_servers = mcp_servers_for_tab(id, &program);
-    let spawned = spawn_acp_client(&cwd, &program, &args, &display, mcp_servers, resume_session);
+    let spawned = spawn_acp_client_with_mode(&cwd, &program, &args, &display, mcp_servers, start_mode);
 
     match spawned {
         Ok((client, rx)) => {
@@ -579,6 +618,8 @@ pub fn start(
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                turn_started_at_ms: Rc::new(Cell::new(None)),
+                turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                 path_cache_rev: owner.run(|| signal(0)),
                 usage,
                 applied_default_mode,
@@ -651,6 +692,8 @@ pub fn start(
                         plan: owner.run(|| signal(Vec::new())),
                         activity_status: owner.run(|| signal(None)),
                         last_turn_usage: Rc::new(RefCell::new(None)),
+                        turn_started_at_ms: Rc::new(Cell::new(None)),
+                        turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                         path_cache_rev: owner.run(|| signal(0)),
                         usage,
                         applied_default_mode,
@@ -769,6 +812,8 @@ pub fn attach(
         plan: owner.run(|| signal(Vec::new())),
         activity_status: owner.run(|| signal(None)),
         last_turn_usage: Rc::new(RefCell::new(None)),
+        turn_started_at_ms: Rc::new(Cell::new(None)),
+        turn_edited_files: Rc::new(RefCell::new(Vec::new())),
         path_cache_rev: owner.run(|| signal(0)),
         usage,
         // Don't override whatever mode the live session is already running in.
@@ -1387,6 +1432,42 @@ pub(super) fn update_tool_status(tool: ToolSignals, next: ToolStatus) {
     }
 }
 
+pub(super) fn record_turn_edited_file(live: &LiveAgent, raw_path: &str) {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let rel = Path::new(trimmed)
+        .strip_prefix(&live.cwd)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.trim_start_matches("./").to_owned());
+    if rel.is_empty() {
+        return;
+    }
+    let mut list = live.turn_edited_files.borrow_mut();
+    if !list.iter().any(|p| p == &rel) {
+        list.push(rel);
+    }
+}
+
+/// Opens a new agent tab forked from tab `id`'s active ACP session when supported.
+pub(super) fn fork_session_tab(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(tab) = shell.agent(id) else {
+        return;
+    };
+    let Some(sid) = tab.session_id.filter(|s| !s.is_empty()) else {
+        live.error.set(Some("Cannot fork before the session is ready".into()));
+        return;
+    };
+    let spec = crate::acp::CommandSpec {
+        program: tab.program,
+        args: tab.args,
+        label: format!("{} (fork)", tab.label),
+        display: tab.command,
+    };
+    shell.open_agent_with_mode(tab.cwd, spec, crate::acp::SessionStartMode::Fork(sid));
+}
+
 pub(super) fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reason: Option<String>, error: Option<String>) {
     finish_assistant(live);
     clear_pending_permissions(live);
@@ -1415,6 +1496,45 @@ pub(super) fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reas
         }
     }
     live.turn_pr_refreshed.set(false);
+    live.activity_status.set(None);
+
+    // Stamp TurnMeta onto the turn's last settled Assistant row (duration, tokens/cost, edited files).
+    let started = live.turn_started_at_ms.take();
+    let turn_usage = live.last_turn_usage.borrow_mut().take();
+    let edited_files = std::mem::take(&mut *live.turn_edited_files.borrow_mut());
+    if !was_replaying {
+        let wall_ms = started.map(|s| (nsh_core::time::unix_ms() - s).max(0.0) as u64);
+        let duration_ms = turn_usage.and_then(|u| u.duration_ms).or(wall_ms).filter(|&ms| ms >= 100);
+        let input_tokens = turn_usage.and_then(|u| u.input_tokens);
+        let output_tokens = turn_usage.and_then(|u| u.output_tokens);
+        let cost_usd = turn_usage.and_then(|u| u.cost_usd).filter(|&c| c > 0.0);
+        if duration_ms.is_some()
+            || input_tokens.is_some()
+            || output_tokens.is_some()
+            || cost_usd.is_some()
+            || !edited_files.is_empty()
+        {
+            let target_meta = live.entries.with_untracked(|list| {
+                for entry in list.iter().rev() {
+                    match entry.kind {
+                        EntryKind::Assistant { turn_meta, .. } => return Some(turn_meta),
+                        EntryKind::User { .. } => return None,
+                        _ => {}
+                    }
+                }
+                None
+            });
+            if let Some(meta_sig) = target_meta {
+                meta_sig.set(Some(TurnMeta {
+                    duration_ms,
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    edited_files,
+                }));
+            }
+        }
+    }
     let has_queued = !live.queued_prompts.with_untracked(Vec::is_empty);
     touch_model_activity(live, error.is_none());
     if let Some(msg) = error {
@@ -1451,14 +1571,35 @@ pub(super) fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reas
 }
 
 pub(super) fn finish_assistant(live: &LiveAgent) {
-    let active = live.entries.with_untracked(|list| match list.last().map(|e| e.kind) {
-        Some(EntryKind::Assistant { streaming, .. }) | Some(EntryKind::Thought { streaming, .. }) => Some(streaming),
-        _ => None,
-    });
-    if let Some(streaming) = active {
-        if streaming.get_untracked() {
-            streaming.set(false);
+    let last_kind = live.entries.with_untracked(|list| list.last().map(|e| e.kind));
+    match last_kind {
+        Some(EntryKind::Assistant { streaming, .. }) => {
+            if streaming.get_untracked() {
+                streaming.set(false);
+            }
         }
+        Some(EntryKind::Thought {
+            streaming,
+            expanded,
+            user_toggled,
+            started_at_ms,
+            duration_ms,
+            ..
+        }) => {
+            if streaming.get_untracked() {
+                streaming.set(false);
+            }
+            if duration_ms.get_untracked().is_none() && started_at_ms > 0.0 {
+                let elapsed = (nsh_core::time::unix_ms() - started_at_ms).max(0.0) as u64;
+                if elapsed >= 100 {
+                    duration_ms.set(Some(elapsed));
+                }
+            }
+            if !user_toggled.get_untracked() && expanded.get_untracked() {
+                expanded.set(false);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1480,7 +1621,7 @@ pub(super) fn append_user(live: &LiveAgent, chunk: String) {
 
 pub(super) fn append_assistant(live: &LiveAgent, chunk: String) {
     let existing = live.entries.with_untracked(|list| match list.last().map(|e| e.kind) {
-        Some(EntryKind::Assistant { text, streaming }) => Some((text, streaming)),
+        Some(EntryKind::Assistant { text, streaming, .. }) => Some((text, streaming)),
         _ => None,
     });
     if let Some((text, streaming)) = existing {
@@ -1490,9 +1631,12 @@ pub(super) fn append_assistant(live: &LiveAgent, chunk: String) {
         text.update(|s| s.push_str(&chunk));
     } else {
         finish_assistant(live);
-        let (text, streaming) = live.owner.run(|| (signal(chunk), signal(true)));
+        let (text, streaming, turn_meta) = live.owner.run(|| (signal(chunk), signal(true), signal(None)));
         live.entries.update(|list| {
-            list.push(ThreadEntry { key: next_key(), kind: EntryKind::Assistant { text, streaming } });
+            list.push(ThreadEntry {
+                key: next_key(),
+                kind: EntryKind::Assistant { text, streaming, turn_meta },
+            });
         });
     }
 }
@@ -1509,11 +1653,21 @@ pub(super) fn append_thought(live: &LiveAgent, chunk: String) {
         text.update(|s| s.push_str(&chunk));
     } else {
         finish_assistant(live);
-        let (text, streaming) = live.owner.run(|| (signal(chunk), signal(true)));
+        let started_at_ms = nsh_core::time::unix_ms();
+        let (text, streaming, expanded, user_toggled, duration_ms) = live
+            .owner
+            .run(|| (signal(chunk), signal(true), signal(true), signal(false), signal(None)));
         live.entries.update(|list| {
             list.push(ThreadEntry {
                 key: next_key(),
-                kind: EntryKind::Thought { text, streaming },
+                kind: EntryKind::Thought {
+                    text,
+                    streaming,
+                    expanded,
+                    user_toggled,
+                    started_at_ms,
+                    duration_ms,
+                },
             });
         });
     }
@@ -1553,6 +1707,9 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             live.turn_had_ask_tool.set(false);
             live.turn_had_elicitation.set(false);
             live.turn_pr_refreshed.set(false);
+            live.turn_started_at_ms.set(Some(nsh_core::time::unix_ms()));
+            live.turn_edited_files.borrow_mut().clear();
+            *live.last_turn_usage.borrow_mut() = None;
             *live.pending_ask_input.borrow_mut() = None;
             touch_model_activity(live, true);
             live.status.set(AgentStatus::Idle);
@@ -1864,6 +2021,16 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 if let Some(tool) = live.tool_calls.borrow().get(&patch.id).copied() {
                     if matches!(tool_icon_untracked(tool), ToolIcon::Edit | ToolIcon::Write) {
                         invalidate_workspace_paths(&live.cwd, live.path_cache_rev);
+                        if tool.status.get_untracked() == ToolStatus::Completed {
+                            let locs = tool.locations.get_untracked();
+                            let diffs = tool.diffs.get_untracked();
+                            let title = tool.title.get_untracked();
+                            if let Some((path, _, _)) = tool.raw_input.with_untracked(|raw| {
+                                resolve_tool_file_target(&locs, &diffs, raw.as_ref(), &title, &live.cwd)
+                            }) {
+                                record_turn_edited_file(live, &path.to_string_lossy());
+                            }
+                        }
                     }
                 }
             }
@@ -1918,6 +2085,9 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             live.turn_had_ask_tool.set(false);
             live.turn_had_elicitation.set(false);
             live.turn_pr_refreshed.set(false);
+            live.turn_started_at_ms.set(Some(nsh_core::time::unix_ms()));
+            live.turn_edited_files.borrow_mut().clear();
+            *live.last_turn_usage.borrow_mut() = None;
             *live.pending_ask_input.borrow_mut() = None;
             live.follow_tail.set(true);
             finish_assistant(live);
@@ -1991,6 +2161,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             }
         }
         AcpEvent::FileModified { path } => {
+            record_turn_edited_file(live, &path);
             invalidate_workspace_paths(&live.cwd, live.path_cache_rev);
             if let Some(cwd) = shell.agents.with_untracked(|list| {
                 list.iter().find(|a| a.id == id).map(|a| a.cwd.clone())

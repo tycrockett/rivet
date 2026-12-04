@@ -1416,14 +1416,15 @@ fn thread_entries_survive_view_unmount_and_remount_across_workspace_switches() {
                     _ => panic!("expected first entry to be user prompt"),
                 }
                 match entries[1].kind {
-                    EntryKind::Thought { text, streaming } => {
+                    EntryKind::Thought { text, streaming, expanded, .. } => {
                         assert_eq!(text.get(), "thinking...");
                         assert!(!streaming.get());
+                        assert!(!expanded.get(), "settled thought should auto-collapse by default");
                     }
                     _ => panic!("expected second entry to be thought"),
                 }
                 match entries[2].kind {
-                    EntryKind::Assistant { text, streaming } => {
+                    EntryKind::Assistant { text, streaming, .. } => {
                         assert_eq!(text.get(), "first answer");
                         assert!(!streaming.get());
                     }
@@ -2185,6 +2186,8 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
@@ -2605,6 +2608,7 @@ fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
                     kind: EntryKind::Assistant {
                         text: signal("First reply with `alpha`".into()),
                         streaming: signal(false),
+                            turn_meta: signal(None),
                     },
                 }];
                 (
@@ -2655,6 +2659,8 @@ fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
@@ -2864,6 +2870,8 @@ fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
@@ -3058,6 +3066,8 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
@@ -3447,6 +3457,8 @@ fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
@@ -3555,6 +3567,8 @@ fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() 
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
@@ -3727,6 +3741,8 @@ fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion(
                 plan: owner.run(|| signal(Vec::new())),
                 activity_status: owner.run(|| signal(None)),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                 usage: owner.run(|| signal(None)),
                 applied_default_mode: Rc::new(Cell::new(false)),
@@ -3961,6 +3977,8 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                     plan: signal(Vec::new()),
                     activity_status: signal(None),
                     last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -4105,6 +4123,7 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                         kind: EntryKind::Assistant {
                             text: signal("assistant reply".into()),
                             streaming: signal(false),
+                            turn_meta: signal(None),
                         },
                     },
                     ThreadEntry {
@@ -4278,6 +4297,7 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                         kind: EntryKind::Assistant {
                             text: assistant_text,
                             streaming: signal(false),
+                            turn_meta: signal(None),
                         },
                     }]),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
@@ -4312,6 +4332,8 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                     plan: signal(Vec::new()),
                     activity_status: signal(None),
                     last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -4511,6 +4533,7 @@ fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
                                 "- Fix retry in `src/retry.rs:42`\n- Drop stale flag\n- Clean up old cache".into(),
                             ),
                             streaming: signal(false),
+                            turn_meta: signal(None),
                         },
                     }]),
                     tool_calls: Rc::new(RefCell::new(HashMap::new())),
@@ -4545,6 +4568,8 @@ fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
                     plan: signal(Vec::new()),
                     activity_status: signal(None),
                     last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -4814,6 +4839,8 @@ fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
                 plan: signal(Vec::new()),
                 activity_status: signal(None),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                 usage: signal(None),
                 applied_default_mode: Rc::new(Cell::new(false)),
@@ -4997,6 +5024,8 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
                 plan: signal(Vec::new()),
                 activity_status: signal(None),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                 usage: signal(None),
                 applied_default_mode: Rc::new(Cell::new(false)),
@@ -5488,6 +5517,8 @@ fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
                 plan: signal(Vec::new()),
                 activity_status: signal(None),
                 last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                 usage: signal(Some(ContextUsage { used: 1200, size: Some(10000) })),
                 applied_default_mode: Rc::new(Cell::new(true)),
@@ -5848,6 +5879,8 @@ fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
                     plan: signal(Vec::new()),
                     activity_status: signal(None),
                     last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
                     usage: signal(None),
                     applied_default_mode: Rc::new(Cell::new(false)),
@@ -6292,6 +6325,7 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
                                 "[{tag}] Assistant reply {i}.\n\n[{tag}] Line two for turn {i} with enough prose to wrap across multiple lines in the transcript viewport so estimated culled text height differs meaningfully from real measured text height.\n\n[{tag}] Line three for turn {i} confirming the conclusion and final details."
                             )),
                             streaming: signal(false),
+                            turn_meta: signal(None),
                         },
                     });
                 }
@@ -6343,6 +6377,8 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
@@ -6812,6 +6848,8 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
@@ -7219,6 +7257,8 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
             plan: owner.run(|| signal(Vec::new())),
             activity_status: owner.run(|| signal(None)),
             last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
                     path_cache_rev: owner.run(|| signal(0)),
             usage: owner.run(|| signal(None)),
             applied_default_mode: Rc::new(Cell::new(false)),
@@ -7631,4 +7671,79 @@ fn tool_drawer_resolves_structured_diffs_write_previews_and_locations() {
     let target = resolve_tool_file_target(&locs, &[], None, "Edit", "/repo").expect("file target");
     assert_eq!(target.0, PathBuf::from("/repo/src/lib.rs"));
     assert_eq!(target.1, Some(42));
+}
+
+
+#[test]
+fn spinner_activity_prioritizes_harness_status_then_running_tools_then_plan_then_phase() {
+    // 1. Explicit harness activity status wins over everything.
+    assert_eq!(
+        resolve_spinner_activity(
+            AgentStatus::Running,
+            Some("Compacting context…"),
+            &["Read src/acp.rs".into()],
+            Some("Update plan"),
+            Some("Check tests"),
+            Some("Thinking…"),
+        ),
+        Some("Compacting context…".into())
+    );
+
+    // 2. Active running tools beat plan/todo/phase, summarizing multiple concurrent tools.
+    assert_eq!(
+        resolve_spinner_activity(
+            AgentStatus::Running,
+            None,
+            &["Reading src/acp.rs".into(), "Reading src/acpd.rs".into(), "Reading Cargo.toml".into()],
+            Some("Update plan"),
+            None,
+            Some("Thinking…"),
+        ),
+        Some("Reading src/acp.rs + 2 more".into())
+    );
+
+    // 3. Active plan or todo step beats generic phase fallback.
+    assert_eq!(
+        resolve_spinner_activity(
+            AgentStatus::Running,
+            None,
+            &[],
+            Some("Refactor transport"),
+            Some("Todo step"),
+            Some("Responding…"),
+        ),
+        Some("Refactor transport".into())
+    );
+    assert_eq!(
+        resolve_spinner_activity(
+            AgentStatus::Running,
+            None,
+            &[],
+            None,
+            Some("Run cargo test"),
+            Some("Thinking…"),
+        ),
+        Some("Run cargo test".into())
+    );
+
+    // 4. Phase fallbacks when no status/tool/plan/todo is active.
+    assert_eq!(
+        resolve_spinner_activity(AgentStatus::Starting, None, &[], None, None, None),
+        Some("Starting session…".into())
+    );
+    assert_eq!(
+        resolve_spinner_activity(AgentStatus::Running, None, &[], None, None, Some("Thinking…")),
+        Some("Thinking…".into())
+    );
+}
+
+#[test]
+fn thought_header_and_compact_formatters_render_cleanly() {
+    assert_eq!(thought_header_label(true, true, None), "▾ Thinking…");
+    assert_eq!(thought_header_label(false, false, Some(4200)), "▸ Thought · 4.2s");
+    assert_eq!(thought_header_label(false, true, Some(65_000)), "▾ Thought · 1m 5s");
+    assert_eq!(thought_header_label(false, false, None), "▸ Thought");
+    assert_eq!(format_tokens_compact(480), "480");
+    assert_eq!(format_tokens_compact(1_250), "1.2k");
+    assert_eq!(format_tokens_compact(1_500_000), "1.5M");
 }
