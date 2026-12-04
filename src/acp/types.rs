@@ -486,11 +486,63 @@ pub(super) enum PendingMethod {
     Initialize,
     SessionNew,
     SessionLoad(String),
+    SessionResume(String),
+    SessionFork(String),
+    SessionList,
     SessionPrompt,
     SessionSteering,
     SessionSetMode(String),
     SessionSetModel { model_id: String, allow_fallback: bool },
     SessionSetConfigOption { config_id: String, value: String, allow_fallback: bool },
+}
+
+/// Capabilities advertised by the connected harness during `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HarnessCapabilities {
+    #[serde(default)]
+    pub images: bool,
+    #[serde(default)]
+    pub embedded_context: bool,
+    #[serde(default)]
+    pub steering: bool,
+    #[serde(default)]
+    pub load_session: bool,
+    #[serde(default)]
+    pub list_sessions: bool,
+    #[serde(default)]
+    pub fork_session: bool,
+    #[serde(default)]
+    pub resume_session: bool,
+}
+
+/// How a spawned ACP/Claude/Rho session should initialize its history.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "session_id", rename_all = "snake_case")]
+pub enum SessionStartMode {
+    #[default]
+    New,
+    /// Load an existing session and replay history (`session/load` or `--resume`).
+    Load(String),
+    /// Resume an existing session without replaying history (`session/resume`, falling back to `session/load`).
+    Resume(String),
+    /// Branch an existing session into a new session id (`session/fork` or `--resume <sid> --fork-session`).
+    Fork(String),
+}
+
+impl SessionStartMode {
+    pub fn from_resume(resume_session: Option<String>) -> Self {
+        match resume_session.filter(|s| !s.is_empty()) {
+            Some(sid) => Self::Load(sid),
+            None => Self::New,
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::New => None,
+            Self::Load(sid) | Self::Resume(sid) | Self::Fork(sid) => Some(sid.as_str()),
+        }
+    }
 }
 
 /// Parsed command for `/rivet` (or `/r`) `[agent [args...]]`.
@@ -616,6 +668,51 @@ pub enum QueueForceMode {
 pub enum PromptBlock {
     Text(String),
     Image { mime_type: String, data: String },
+    ResourceLink {
+        uri: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+    Resource {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob: Option<String>,
+    },
+}
+
+impl PromptBlock {
+    /// Renders a `Resource` or `ResourceLink` block as structured text for
+    /// harnesses that do not advertise `promptCapabilities.embeddedContext`.
+    pub fn to_fallback_text(&self) -> Option<String> {
+        match self {
+            Self::Text(t) => (!t.is_empty()).then(|| t.clone()),
+            Self::Image { .. } => None,
+            Self::ResourceLink { uri, name, title, .. } => {
+                let label = title.as_deref().unwrap_or(name);
+                Some(format!("<resource-link name=\"{label}\" uri=\"{uri}\" />"))
+            }
+            Self::Resource { uri, mime_type, text, .. } => {
+                if let Some(body) = text.as_deref().filter(|s| !s.is_empty()) {
+                    let mime_attr = mime_type
+                        .as_deref()
+                        .map(|m| format!(" mime=\"{m}\""))
+                        .unwrap_or_default();
+                    Some(format!("<resource uri=\"{uri}\"{mime_attr}>\n{body}\n</resource>"))
+                } else {
+                    Some(format!("<resource uri=\"{uri}\" />"))
+                }
+            }
+        }
+    }
 }
 
 

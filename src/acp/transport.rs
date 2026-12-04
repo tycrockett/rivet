@@ -7,6 +7,7 @@ pub(super) struct LocalClient {
     pub(super) session_id: Arc<Mutex<Option<String>>>,
     pub(super) supports_images: AtomicBool,
     pub(super) supports_steering: AtomicBool,
+    pub(super) capabilities: Mutex<HarnessCapabilities>,
     pub(super) resolved_harness: String,
     pub(super) cancel_requested: AtomicBool,
     pub(super) child: Arc<Mutex<Option<Child>>>,
@@ -15,31 +16,56 @@ pub(super) struct LocalClient {
 }
 
 impl LocalClient {
-    pub(super) fn spawn(
+    pub(super) fn spawn_with_mode(
         cwd: &str,
         program: &str,
         args: &[String],
         mcp_servers: Vec<McpServerConfig>,
-        resume_session: Option<String>,
+        start_mode: SessionStartMode,
     ) -> Result<(Arc<Self>, EventReceiver), String> {
         let resolved = resolve_invocation(program, args);
         let resolved_harness = harness_key(&resolved.bin.to_string_lossy());
         let protocol = protocol_of(&resolved.args);
+        let initial_caps = match protocol {
+            Protocol::ClaudeStreamJson => HarnessCapabilities {
+                images: true,
+                embedded_context: false,
+                steering: false,
+                load_session: true,
+                list_sessions: true,
+                fork_session: true,
+                resume_session: true,
+            },
+            Protocol::RhoRpc => HarnessCapabilities {
+                steering: true,
+                load_session: true,
+                resume_session: true,
+                ..Default::default()
+            },
+            Protocol::Acp => HarnessCapabilities::default(),
+        };
         let (spawn_args, adapter): (Vec<String>, Arc<dyn HarnessAdapter>) = match protocol {
             Protocol::ClaudeStreamJson => {
-                let (spawn_args, initial_sid, requested_model) = prepare_claude_spawn_args(
+                let is_fork = matches!(start_mode, SessionStartMode::Fork(_));
+                let (mut spawn_args, initial_sid, requested_model) = prepare_claude_spawn_args(
                     &resolved.bin,
                     &resolved.args,
                     cwd,
                     &mcp_servers,
-                    resume_session.as_deref(),
+                    start_mode.session_id(),
                 );
+                if is_fork && !spawn_args.iter().any(|a| a == "--fork-session") {
+                    spawn_args.push("--fork-session".to_owned());
+                }
                 (spawn_args, Arc::new(ClaudeAdapter::new(initial_sid, requested_model)))
             }
-            Protocol::RhoRpc => (resolved.args.clone(), Arc::new(RhoAdapter::new(resume_session))),
+            Protocol::RhoRpc => (
+                resolved.args.clone(),
+                Arc::new(RhoAdapter::new(start_mode.session_id().map(str::to_owned))),
+            ),
             Protocol::Acp => (
                 resolved.args.clone(),
-                Arc::new(AcpAdapter::new(cwd.to_owned(), mcp_servers, resume_session)),
+                Arc::new(AcpAdapter::new(cwd.to_owned(), mcp_servers, start_mode)),
             ),
         };
         let mut cmd = harness_command(&resolved, &spawn_args, cwd, protocol);
@@ -56,8 +82,9 @@ impl LocalClient {
             writer: Mutex::new(Some(write_tx)),
             next_id: AtomicU64::new(1),
             session_id: Arc::new(Mutex::new(None)),
-            supports_images: AtomicBool::new(protocol == Protocol::ClaudeStreamJson),
-            supports_steering: AtomicBool::new(protocol == Protocol::RhoRpc),
+            supports_images: AtomicBool::new(initial_caps.images),
+            supports_steering: AtomicBool::new(initial_caps.steering),
+            capabilities: Mutex::new(initial_caps),
             resolved_harness,
             cancel_requested: AtomicBool::new(false),
             child: Arc::new(Mutex::new(Some(child))),
@@ -114,6 +141,18 @@ impl LocalClient {
 
     pub(super) fn supports_steering(&self) -> bool {
         self.supports_steering.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn capabilities(&self) -> HarnessCapabilities {
+        *self.capabilities.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn list_sessions(
+        &self,
+        cwd: &str,
+        cursor: Option<&str>,
+    ) -> Result<crate::acp_sessions::SessionListPage, String> {
+        self.adapter.list_sessions(self, cwd, cursor)
     }
 
     pub(super) fn steer_prompt_blocks(&self, blocks: &[PromptBlock]) -> Result<(), String> {

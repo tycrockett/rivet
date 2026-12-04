@@ -94,7 +94,7 @@ use self::transport::*;
 use self::usage::*;
 
 pub use self::client::AcpClient;
-pub(crate) use self::discovery::spawn_acp_probe;
+pub(crate) use self::discovery::{is_claude_harness, spawn_acp_probe};
 pub(crate) use self::pr_detect::{contains_github_pr_url, tool_indicates_pr_change, tool_raw_input_cwd};
 pub use self::settings::{
     default_args_of, default_command_setting, default_mode_for, default_modes_of, harness_key,
@@ -103,9 +103,9 @@ pub use self::settings::{
 pub(crate) use self::types::{MAX_TOOL_OUTPUT_BYTES, cap_tool_output};
 pub use self::types::{
     AcpEvent, CommandSpec, ContextUsage, ElicitationField, ElicitationFieldKind, ElicitationOption,
-    ElicitationRequest, McpServerConfig, PermissionDiff, PermissionOption, PermissionRequest, PlanEntry,
-    PromptBlock, QueueForceMode, SessionConfigChoice, SessionConfigOption, SessionMode, SessionModel,
-    SessionModels, SessionModes, SlashCommand, ToolCallData, ToolCallPatch, ToolDiff, ToolLocation, ToolStatus,
-    TurnUsage,
+    ElicitationRequest, HarnessCapabilities, McpServerConfig, PermissionDiff, PermissionOption, PermissionRequest,
+    PlanEntry, PromptBlock, QueueForceMode, SessionConfigChoice, SessionConfigOption, SessionMode, SessionModel,
+    SessionModels, SessionModes, SessionStartMode, SlashCommand, ToolCallData, ToolCallPatch, ToolDiff,
+    ToolLocation, ToolStatus, TurnUsage,
 };
 use self::types::{PendingMethod, extract_input_diffs_and_locations};

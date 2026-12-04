@@ -26,10 +26,7 @@ impl HarnessAdapter for RhoAdapter {
         }
         let text = blocks
             .iter()
-            .filter_map(|b| match b {
-                PromptBlock::Text(t) if !t.is_empty() => Some(t.as_str()),
-                _ => None,
-            })
+            .filter_map(PromptBlock::to_fallback_text)
             .collect::<Vec<_>>()
             .join("\n\n");
         if text.is_empty() {
@@ -50,10 +47,7 @@ impl HarnessAdapter for RhoAdapter {
         }
         let text = blocks
             .iter()
-            .filter_map(|b| match b {
-                PromptBlock::Text(t) if !t.is_empty() => Some(t.as_str()),
-                _ => None,
-            })
+            .filter_map(PromptBlock::to_fallback_text)
             .collect::<Vec<_>>()
             .join("\n\n");
         if text.is_empty() {
@@ -119,6 +113,15 @@ impl HarnessAdapter for RhoAdapter {
             "id": request_id,
             "result": Value::Object(result),
         }));
+    }
+
+    fn list_sessions(
+        &self,
+        _client: &LocalClient,
+        _cwd: &str,
+        _cursor: Option<&str>,
+    ) -> Result<crate::acp_sessions::SessionListPage, String> {
+        Err("This agent does not support listing sessions in rho RPC mode".into())
     }
 
     fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender) {

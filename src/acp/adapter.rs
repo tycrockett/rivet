@@ -21,5 +21,11 @@ pub(super) trait HarnessAdapter: Send + Sync {
         action: &str,
         content: Option<Value>,
     );
+    fn list_sessions(
+        &self,
+        client: &LocalClient,
+        cwd: &str,
+        cursor: Option<&str>,
+    ) -> Result<crate::acp_sessions::SessionListPage, String>;
     fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender);
 }

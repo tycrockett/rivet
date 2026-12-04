@@ -60,6 +60,9 @@ impl HarnessAdapter for ClaudeAdapter {
                         "data": data,
                     }
                 })),
+                PromptBlock::ResourceLink { .. } | PromptBlock::Resource { .. } => {
+                    b.to_fallback_text().map(|t| json!({ "type": "text", "text": t }))
+                }
             })
             .collect();
         if content.is_empty() {
@@ -217,6 +220,15 @@ impl HarnessAdapter for ClaudeAdapter {
                 }
             }));
         }
+    }
+
+    fn list_sessions(
+        &self,
+        _client: &LocalClient,
+        cwd: &str,
+        cursor: Option<&str>,
+    ) -> Result<crate::acp_sessions::SessionListPage, String> {
+        crate::acp_sessions::list_claude_sessions(cwd, cursor)
     }
 
     fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender) {

@@ -37,10 +37,10 @@ use serde_json::{Value, json};
 
 use crate::{
     acp::{
-        AcpClient, AcpEvent, ContextUsage, ElicitationRequest, EventReceiver, EventSender,
+        AcpClient, AcpEvent, ContextUsage, ElicitationRequest, EventReceiver, EventSender, HarnessCapabilities,
         MAX_TOOL_OUTPUT_BYTES, McpServerConfig, PermissionRequest, PlanEntry, PromptBlock, QueueForceMode,
-        SessionConfigOption, SessionModels, SessionModes, SlashCommand, ToolCallData, ToolCallPatch,
-        cap_tool_output, event_channel,
+        SessionConfigOption, SessionModels, SessionModes, SessionStartMode, SlashCommand, ToolCallData,
+        ToolCallPatch, cap_tool_output, event_channel,
     },
     ptyd::{encode, read_frame, unix_ms},
     settings::data_dir,
@@ -981,12 +981,17 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                     mcp_servers.push(single);
                 }
             }
-            let resume_session = text("resume_session").map(str::to_owned);
+            let start_mode: SessionStartMode = msg
+                .get("start_mode")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_else(|| SessionStartMode::from_resume(text("resume_session").map(str::to_owned)));
 
             let seq = shared.next_session.fetch_add(1, Ordering::Relaxed) + 1;
             let daemon_id = format!("acp-{}-{}", unix_ms() as u64, seq);
             let enriched_mcp = enrich_mcp_servers(mcp_servers, &daemon_id);
-            match AcpClient::spawn(&cwd, &program, &args, enriched_mcp, resume_session.clone()) {
+            let initial_sid = start_mode.session_id().map(str::to_owned);
+            match AcpClient::spawn_with_mode(&cwd, &program, &args, enriched_mcp, start_mode) {
                 Ok((acp_client, rx)) => {
                     let resolved_harness = acp_client.resolved_harness().to_owned();
                     let supports_steering = acp_client.supports_steering();
@@ -1001,7 +1006,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         args,
                         command,
                         resolved_harness: resolved_harness.clone(),
-                        acp_session_id: resume_session,
+                        acp_session_id: initial_sid,
                         agent_name: None,
                         title: None,
                         model: None,
@@ -1238,7 +1243,28 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
         "session_caps" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let res = match shared.get_session(daemon_id) {
-                Some(slot) => Ok(json!({ "supports_steering": slot.lock().client.supports_steering() })),
+                Some(slot) => {
+                    let c = slot.lock().client.clone();
+                    let caps = c.capabilities();
+                    Ok(json!({
+                        "supports_steering": c.supports_steering(),
+                        "capabilities": caps,
+                    }))
+                }
+                None => Err("Agent session is closed".into()),
+            };
+            shared.reply(client, id, res);
+        }
+        "list_sessions" => {
+            let daemon_id = text("daemon_id").unwrap_or_default();
+            let cwd = text("cwd").unwrap_or_default();
+            let cursor = text("cursor");
+            let acp_client = shared.get_session(daemon_id).map(|slot| slot.lock().client.clone());
+            let res = match acp_client {
+                Some(c) => c
+                    .list_sessions(cwd, cursor)
+                    .and_then(|page| serde_json::to_value(page).map_err(|e| e.to_string()))
+                    .map(|page| json!({ "page": page })),
                 None => Err("Agent session is closed".into()),
             };
             shared.reply(client, id, res);
@@ -2100,10 +2126,29 @@ impl DaemonHandle {
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Self, EventReceiver), String> {
-        let conn = conn().map_err(|e| format!("Could not reach acp daemon: {e}"))?;
-        Self::spawn_on(conn, cwd, program, args, command, mcp_servers, resume_session)
+        Self::spawn_with_mode(
+            cwd,
+            program,
+            args,
+            command,
+            mcp_servers,
+            SessionStartMode::from_resume(resume_session),
+        )
     }
 
+    pub fn spawn_with_mode(
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        mcp_servers: Vec<McpServerConfig>,
+        start_mode: SessionStartMode,
+    ) -> Result<(Self, EventReceiver), String> {
+        let conn = conn().map_err(|e| format!("Could not reach acp daemon: {e}"))?;
+        Self::spawn_on_with_mode(conn, cwd, program, args, command, mcp_servers, start_mode)
+    }
+
+    #[cfg(test)]
     fn spawn_on(
         conn: Arc<Conn>,
         cwd: &str,
@@ -2112,6 +2157,26 @@ impl DaemonHandle {
         command: &str,
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
+    ) -> Result<(Self, EventReceiver), String> {
+        Self::spawn_on_with_mode(
+            conn,
+            cwd,
+            program,
+            args,
+            command,
+            mcp_servers,
+            SessionStartMode::from_resume(resume_session),
+        )
+    }
+
+    fn spawn_on_with_mode(
+        conn: Arc<Conn>,
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        mcp_servers: Vec<McpServerConfig>,
+        start_mode: SessionStartMode,
     ) -> Result<(Self, EventReceiver), String> {
         let (tx, rx) = event_channel();
         let reply = conn.request(
@@ -2122,7 +2187,8 @@ impl DaemonHandle {
                 "args": args,
                 "command": command,
                 "mcp_servers": mcp_servers,
-                "resume_session": resume_session,
+                "resume_session": start_mode.session_id(),
+                "start_mode": start_mode,
             }),
             Some(tx),
         )?;
@@ -2189,6 +2255,39 @@ impl DaemonHandle {
             return v;
         }
         self.supports_steering.load(Ordering::Relaxed)
+    }
+
+    pub fn capabilities(&self) -> HarnessCapabilities {
+        if let Ok(reply) = self.conn.request(
+            json!({
+                "type": "session_caps",
+                "daemon_id": self.daemon_id,
+            }),
+            None,
+        ) {
+            if let Ok(caps) = serde_json::from_value::<HarnessCapabilities>(reply["capabilities"].clone()) {
+                self.supports_steering.store(caps.steering, Ordering::Relaxed);
+                return caps;
+            }
+        }
+        HarnessCapabilities { steering: self.supports_steering(), ..Default::default() }
+    }
+
+    pub fn list_sessions(
+        &self,
+        cwd: &str,
+        cursor: Option<&str>,
+    ) -> Result<crate::acp_sessions::SessionListPage, String> {
+        let mut msg = json!({
+            "type": "list_sessions",
+            "daemon_id": self.daemon_id,
+            "cwd": cwd,
+        });
+        if let Some(c) = cursor.filter(|s| !s.is_empty()) {
+            msg["cursor"] = Value::String(c.to_owned());
+        }
+        let reply = self.conn.request(msg, None)?;
+        serde_json::from_value(reply["page"].clone()).map_err(|e| format!("bad session list: {e}"))
     }
 
     pub fn send_prompt(

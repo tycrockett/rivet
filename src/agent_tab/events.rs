@@ -2181,7 +2181,12 @@ pub(super) fn pick_session(shell: Shell, id: u64, live: &LiveAgent, latest: bool
     live.owner.run(|| {
         spawn(async move {
             let (cwd, program, args) = (tab.cwd, tab.program, tab.args);
-            let listed = git::off_thread(move || crate::acp_sessions::list_sessions(&cwd, &program, &args)).await;
+            let live_client = task_live.client();
+            let listed = git::off_thread(move || {
+                crate::acp_sessions::list_sessions_page(live_client.as_deref(), &cwd, &program, &args, None)
+                    .map(|page| page.sessions)
+            })
+            .await;
             // Dismissing the loading notice cancels the pick.
             let waiting = task_live
                 .parked_overlay

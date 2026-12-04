@@ -3,18 +3,20 @@ use crate::acp::*;
 pub(in crate::acp) struct AcpAdapter {
     cwd: String,
     mcp_servers: Vec<McpServerConfig>,
-    resume_session: Mutex<Option<String>>,
+    start_mode: Mutex<SessionStartMode>,
     pending: Mutex<HashMap<u64, PendingMethod>>,
+    list_waiters: Mutex<HashMap<u64, std_mpsc::Sender<Result<crate::acp_sessions::SessionListPage, String>>>>,
     read_state: Mutex<ReadState>,
 }
 
 impl AcpAdapter {
-    pub(in crate::acp) fn new(cwd: String, mcp_servers: Vec<McpServerConfig>, resume_session: Option<String>) -> Self {
+    pub(in crate::acp) fn new(cwd: String, mcp_servers: Vec<McpServerConfig>, start_mode: SessionStartMode) -> Self {
         Self {
             cwd,
             mcp_servers,
-            resume_session: Mutex::new(resume_session),
+            start_mode: Mutex::new(start_mode),
             pending: Mutex::new(HashMap::new()),
+            list_waiters: Mutex::new(HashMap::new()),
             read_state: Mutex::new(ReadState::new()),
         }
     }
@@ -26,6 +28,16 @@ impl AcpAdapter {
         method: &str,
         params: Value,
     ) -> Result<(), String> {
+        self.send_request_id(client, kind, method, params).map(|_| ())
+    }
+
+    fn send_request_id(
+        &self,
+        client: &LocalClient,
+        kind: PendingMethod,
+        method: &str,
+        params: Value,
+    ) -> Result<u64, String> {
         let id = client.next_id.fetch_add(1, Ordering::Relaxed);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, kind);
         let res = client.send_json(&json!({
@@ -37,7 +49,7 @@ impl AcpAdapter {
         if res.is_err() {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         }
-        res
+        res.map(|()| id)
     }
 
     fn send_initialize(&self, client: &LocalClient) -> Result<(), String> {
@@ -91,6 +103,46 @@ impl AcpAdapter {
             client,
             PendingMethod::SessionLoad(session_id.clone()),
             "session/load",
+            json!({
+                "sessionId": session_id,
+                "cwd": cwd,
+                "mcpServers": mcp_servers,
+            }),
+        )
+    }
+
+    pub(in crate::acp) fn send_session_resume(
+        &self,
+        client: &LocalClient,
+        cwd: &str,
+        session_id: String,
+        mcp_servers: &[&McpServerConfig],
+    ) -> Result<(), String> {
+        let mcp_servers: Vec<Value> = mcp_servers.iter().map(|s| s.to_json()).collect();
+        self.send_request(
+            client,
+            PendingMethod::SessionResume(session_id.clone()),
+            "session/resume",
+            json!({
+                "sessionId": session_id,
+                "cwd": cwd,
+                "mcpServers": mcp_servers,
+            }),
+        )
+    }
+
+    pub(in crate::acp) fn send_session_fork(
+        &self,
+        client: &LocalClient,
+        cwd: &str,
+        session_id: String,
+        mcp_servers: &[&McpServerConfig],
+    ) -> Result<(), String> {
+        let mcp_servers: Vec<Value> = mcp_servers.iter().map(|s| s.to_json()).collect();
+        self.send_request(
+            client,
+            PendingMethod::SessionFork(session_id.clone()),
+            "session/fork",
             json!({
                 "sessionId": session_id,
                 "cwd": cwd,
@@ -177,6 +229,54 @@ impl AcpAdapter {
     }
 }
 
+fn encode_acp_prompt_blocks(blocks: &[PromptBlock], caps: HarnessCapabilities) -> Vec<Value> {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            PromptBlock::Text(t) => (!t.is_empty()).then(|| json!({ "type": "text", "text": t })),
+            PromptBlock::Image { mime_type, data } if caps.images => Some(json!({
+                "type": "image",
+                "mimeType": mime_type,
+                "data": data,
+            })),
+            PromptBlock::Image { .. } => None,
+            PromptBlock::ResourceLink { uri, name, title, description, mime_type } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), json!("resource_link"));
+                obj.insert("uri".into(), json!(uri));
+                obj.insert("name".into(), json!(name));
+                if let Some(t) = title {
+                    obj.insert("title".into(), json!(t));
+                }
+                if let Some(d) = description {
+                    obj.insert("description".into(), json!(d));
+                }
+                if let Some(m) = mime_type {
+                    obj.insert("mimeType".into(), json!(m));
+                }
+                Some(Value::Object(obj))
+            }
+            PromptBlock::Resource { uri, mime_type, text, blob } if caps.embedded_context => {
+                let mut res = serde_json::Map::new();
+                res.insert("uri".into(), json!(uri));
+                if let Some(m) = mime_type {
+                    res.insert("mimeType".into(), json!(m));
+                }
+                if let Some(t) = text {
+                    res.insert("text".into(), json!(t));
+                }
+                if let Some(b) = blob {
+                    res.insert("blob".into(), json!(b));
+                }
+                Some(json!({ "type": "resource", "resource": Value::Object(res) }))
+            }
+            PromptBlock::Resource { .. } => b
+                .to_fallback_text()
+                .map(|t| json!({ "type": "text", "text": t })),
+        })
+        .collect()
+}
+
 impl HarnessAdapter for AcpAdapter {
     fn on_spawn(&self, client: &LocalClient) -> Result<(), String> {
         self.send_initialize(client)
@@ -189,19 +289,7 @@ impl HarnessAdapter for AcpAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| "Session is not ready yet".to_owned())?;
-        let allow_images = client.supports_images.load(Ordering::Relaxed);
-        let prompt: Vec<Value> = blocks
-            .iter()
-            .filter_map(|b| match b {
-                PromptBlock::Text(t) => (!t.is_empty()).then(|| json!({ "type": "text", "text": t })),
-                PromptBlock::Image { mime_type, data } if allow_images => Some(json!({
-                    "type": "image",
-                    "mimeType": mime_type,
-                    "data": data,
-                })),
-                PromptBlock::Image { .. } => None,
-            })
-            .collect();
+        let prompt = encode_acp_prompt_blocks(blocks, client.capabilities());
         if prompt.is_empty() {
             return Err("Prompt has no sendable content".into());
         }
@@ -227,19 +315,7 @@ impl HarnessAdapter for AcpAdapter {
         if !client.supports_steering.load(Ordering::Relaxed) {
             return Err("Agent does not support mid-turn steering".into());
         }
-        let allow_images = client.supports_images.load(Ordering::Relaxed);
-        let prompt: Vec<Value> = blocks
-            .iter()
-            .filter_map(|b| match b {
-                PromptBlock::Text(t) => (!t.is_empty()).then(|| json!({ "type": "text", "text": t })),
-                PromptBlock::Image { mime_type, data } if allow_images => Some(json!({
-                    "type": "image",
-                    "mimeType": mime_type,
-                    "data": data,
-                })),
-                PromptBlock::Image { .. } => None,
-            })
-            .collect();
+        let prompt = encode_acp_prompt_blocks(blocks, client.capabilities());
         if prompt.is_empty() {
             return Err("Prompt has no sendable content".into());
         }
@@ -337,10 +413,55 @@ impl HarnessAdapter for AcpAdapter {
         }));
     }
 
+    fn list_sessions(
+        &self,
+        client: &LocalClient,
+        cwd: &str,
+        cursor: Option<&str>,
+    ) -> Result<crate::acp_sessions::SessionListPage, String> {
+        let caps = client.capabilities();
+        if !caps.list_sessions {
+            return Err("This agent does not support listing sessions".into());
+        }
+        let mut params = json!({ "cwd": cwd });
+        if let Some(c) = cursor.filter(|s| !s.is_empty()) {
+            params["cursor"] = Value::String(c.to_owned());
+        }
+        let (tx, rx) = std_mpsc::channel();
+        let req_id = client.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id, PendingMethod::SessionList);
+        self.list_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id, tx);
+        let send_res = client.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/list",
+            "params": params,
+        }));
+        if let Err(e) = send_res {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+            self.list_waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+            return Err(e);
+        }
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+                self.list_waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+                Err("session/list timed out".into())
+            }
+        }
+    }
+
     fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender) {
-        let mut resume = self.resume_session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut start_mode = self.start_mode.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.read_state.lock().unwrap_or_else(|e| e.into_inner());
-        handle_message(self, client, &self.cwd, &self.mcp_servers, &mut resume, msg, &mut state, tx);
+        handle_message(self, client, &self.cwd, &self.mcp_servers, &mut start_mode, msg, &mut state, tx);
     }
 }
 
@@ -477,7 +598,7 @@ pub(in crate::acp) fn handle_message(
     client: &LocalClient,
     cwd: &str,
     mcp_servers: &[McpServerConfig],
-    resume_session: &mut Option<String>,
+    start_mode: &mut SessionStartMode,
     msg: &Value,
     state: &mut ReadState,
     tx: &EventSender,
@@ -555,12 +676,17 @@ pub(in crate::acp) fn handle_message(
                     error: Some(message),
                 });
             }
-            PendingMethod::SessionLoad(_) => {
-                // Stored session may no longer exist on disk; fall back to a fresh session.
+            PendingMethod::SessionLoad(_) | PendingMethod::SessionResume(_) | PendingMethod::SessionFork(_) => {
+                // Stored/forked session may no longer exist on disk; fall back to a fresh session.
                 state.reset_session_usage();
                 let servers = state.filter_mcp_servers(mcp_servers);
                 if let Err(e) = adapter.send_session_new(client, cwd, &servers) {
                     let _ = tx.send(AcpEvent::Error(e));
+                }
+            }
+            PendingMethod::SessionList => {
+                if let Some(waiter) = adapter.list_waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+                    let _ = waiter.send(Err(message));
                 }
             }
             PendingMethod::SessionSetMode(mode_id) if code == Some(-32601) => {
@@ -615,6 +741,11 @@ pub(in crate::acp) fn handle_message(
                 .and_then(|p| p.get("image"))
                 .and_then(Value::as_bool)
                 == Some(true);
+            let supports_embedded_context = caps
+                .and_then(|c| c.get("promptCapabilities"))
+                .and_then(|p| p.get("embeddedContext"))
+                .and_then(Value::as_bool)
+                == Some(true);
             client.supports_images.store(supports_images, Ordering::Relaxed);
             let supports_steering = result
                 .get("_meta")
@@ -625,15 +756,32 @@ pub(in crate::acp) fn handle_message(
                 == Some(true);
             client.supports_steering.store(supports_steering, Ordering::Relaxed);
             let supports_load = caps.and_then(|c| c.get("loadSession")).and_then(Value::as_bool) == Some(true);
+            let session_caps = caps.and_then(|c| c.get("sessionCapabilities"));
+            let supports_list = session_caps.and_then(|s| s.get("list")).is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+            let supports_fork = session_caps.and_then(|s| s.get("fork")).is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+            let supports_resume = session_caps.and_then(|s| s.get("resume")).is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+            *client.capabilities.lock().unwrap_or_else(|e| e.into_inner()) = HarnessCapabilities {
+                images: supports_images,
+                embedded_context: supports_embedded_context,
+                steering: supports_steering,
+                load_session: supports_load,
+                list_sessions: supports_list,
+                fork_session: supports_fork,
+                resume_session: supports_resume,
+            };
             let servers = state.filter_mcp_servers(mcp_servers);
-            let start = if supports_load {
-                if let Some(sid) = resume_session.take().filter(|s| !s.is_empty()) {
-                    adapter.send_session_load(client, cwd, sid, &servers)
-                } else {
-                    adapter.send_session_new(client, cwd, &servers)
+            let mode = std::mem::take(start_mode);
+            let start = match mode {
+                SessionStartMode::Fork(sid) if supports_fork && !sid.is_empty() => {
+                    adapter.send_session_fork(client, cwd, sid, &servers)
                 }
-            } else {
-                adapter.send_session_new(client, cwd, &servers)
+                SessionStartMode::Resume(sid) if supports_resume && !sid.is_empty() => {
+                    adapter.send_session_resume(client, cwd, sid, &servers)
+                }
+                SessionStartMode::Resume(sid) | SessionStartMode::Load(sid) if supports_load && !sid.is_empty() => {
+                    adapter.send_session_load(client, cwd, sid, &servers)
+                }
+                _ => adapter.send_session_new(client, cwd, &servers),
             };
             if let Err(e) = start {
                 let _ = tx.send(AcpEvent::Error(e));
@@ -670,8 +818,14 @@ pub(in crate::acp) fn handle_message(
                 let _ = tx.send(AcpEvent::Error("session/new returned no sessionId".into()));
             }
         }
-        PendingMethod::SessionLoad(sid) => {
-            *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
+        PendingMethod::SessionLoad(sid) | PendingMethod::SessionResume(sid) | PendingMethod::SessionFork(sid) => {
+            let resolved_sid = result
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(sid);
+            *client.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolved_sid.clone());
             let models = extract_models(result);
             let model = extract_model_from_config_options(result.get("configOptions"))
                 .or_else(|| models.as_ref().and_then(|m| m.current_name().map(str::to_owned)));
@@ -683,7 +837,7 @@ pub(in crate::acp) fn handle_message(
                 }
             }
             let _ = tx.send(AcpEvent::Ready {
-                session_id: sid,
+                session_id: resolved_sid,
                 agent_name: state.agent_name.clone(),
                 model,
                 models,
@@ -695,6 +849,12 @@ pub(in crate::acp) fn handle_message(
                 .collect();
             if !cfg_opts.is_empty() {
                 let _ = tx.send(AcpEvent::ConfigOptions(cfg_opts));
+            }
+        }
+        PendingMethod::SessionList => {
+            let page = crate::acp_sessions::parse_session_list_page(result);
+            if let Some(waiter) = adapter.list_waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+                let _ = waiter.send(Ok(page));
             }
         }
         PendingMethod::SessionPrompt => {

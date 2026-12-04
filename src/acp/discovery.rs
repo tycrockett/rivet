@@ -94,6 +94,11 @@ pub(super) fn protocol_of(args: &[String]) -> Protocol {
     }
 }
 
+pub(crate) fn is_claude_harness(program: &str, args: &[String]) -> bool {
+    let resolved = resolve_invocation(program, args);
+    protocol_of(&resolved.args) == Protocol::ClaudeStreamJson || harness_key(program) == "claude"
+}
+
 /// `resolved.bin` + `args` in `cwd` with piped stdio, the user's login-shell
 /// environment, and its own process group.
 pub(super) fn harness_command(resolved: &ResolvedInvocation, args: &[String], cwd: &str, protocol: Protocol) -> Command {

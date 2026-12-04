@@ -2046,3 +2046,72 @@ fn parses_acp_plan_generic_config_options_and_activity_status() {
         Some(AcpEvent::ActivityStatus(Some("Indexing workspace…".into())))
     );
 }
+
+#[test]
+fn supports_session_fork_live_list_sessions_and_resource_prompt_blocks() {
+    let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-fork"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"sessionCapabilities":{"list":{},"fork":{},"resume":{}}}}}' ;;
+    *'"method":"session/fork"'*'"sessionId":"orig_1"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"forked_2"}}' ;;
+    *'"method":"session/list"'*'"cursor":"c1"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessions":[{"sessionId":"s2","title":"Page 2","updatedAt":"2026-12-03T17:29:36.462Z"}]}}' ;;
+    *'"method":"session/prompt"'*'"type":"resource_link"'*'"type":"resource"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"got resources"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}' ;;
+  esac
+done
+"#;
+    let (client, mut rx) = AcpClient::spawn_with_mode(
+        "/tmp",
+        "/bin/sh",
+        &["-c".into(), script.into()],
+        Vec::new(),
+        SessionStartMode::Fork("orig_1".into()),
+    )
+    .expect("spawn fork");
+    match next_steer_event(&mut rx) {
+        AcpEvent::Ready { session_id, .. } => assert_eq!(session_id, "forked_2"),
+        other => panic!("expected Ready with forked_2, got {other:?}"),
+    }
+    let caps = client.capabilities();
+    assert!(caps.fork_session && caps.resume_session && caps.list_sessions && caps.embedded_context);
+
+    // Live session/list with cursor without spawning a second subprocess!
+    let page = client.list_sessions("/tmp", Some("c1")).expect("live list_sessions");
+    assert_eq!(page.sessions.len(), 1);
+    assert_eq!(page.sessions[0].session_id, "s2");
+    assert_eq!(page.next_cursor, None);
+
+    // Send ResourceLink + Resource blocks natively.
+    client
+        .send_prompt(
+            "check",
+            None,
+            &[
+                PromptBlock::Text("check".into()),
+                PromptBlock::ResourceLink {
+                    uri: "file:///tmp/a.rs".into(),
+                    name: "a.rs".into(),
+                    title: None,
+                    description: None,
+                    mime_type: Some("text/x-rust".into()),
+                },
+                PromptBlock::Resource {
+                    uri: "rivet://diff".into(),
+                    mime_type: Some("text/x-diff".into()),
+                    text: Some("+let x = 1;".into()),
+                    blob: None,
+                },
+            ],
+        )
+        .expect("send resource prompt");
+    assert_eq!(next_steer_event(&mut rx), AcpEvent::TextChunk("got resources".into()));
+    assert_eq!(
+        next_steer_event(&mut rx),
+        AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None }
+    );
+    client.close();
+}

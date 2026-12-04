@@ -56,6 +56,26 @@ impl AcpClient {
         }
     }
 
+    /// Returns the full set of capabilities advertised by the harness.
+    pub fn capabilities(&self) -> HarnessCapabilities {
+        match &self.inner {
+            ClientInner::Local(c) => c.capabilities(),
+            ClientInner::Daemon(d) => d.capabilities(),
+        }
+    }
+
+    /// Lists saved sessions for `cwd` over the live connection (with optional `cursor`).
+    pub fn list_sessions(
+        &self,
+        cwd: &str,
+        cursor: Option<&str>,
+    ) -> Result<crate::acp_sessions::SessionListPage, String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.list_sessions(cwd, cursor),
+            ClientInner::Daemon(d) => d.list_sessions(cwd, cursor),
+        }
+    }
+
     /// Spawns `program` with `args` in `cwd` directly as a child of the current
     /// process (used by `acpd` itself and unit tests).
     pub fn spawn(
@@ -65,7 +85,17 @@ impl AcpClient {
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Arc<Self>, EventReceiver), String> {
-        let (local, rx) = LocalClient::spawn(cwd, program, args, mcp_servers, resume_session)?;
+        Self::spawn_with_mode(cwd, program, args, mcp_servers, SessionStartMode::from_resume(resume_session))
+    }
+
+    pub fn spawn_with_mode(
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        mcp_servers: Vec<McpServerConfig>,
+        start_mode: SessionStartMode,
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
+        let (local, rx) = LocalClient::spawn_with_mode(cwd, program, args, mcp_servers, start_mode)?;
         Ok((Arc::new(Self { inner: ClientInner::Local(local) }), rx))
     }
 
@@ -78,7 +108,26 @@ impl AcpClient {
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Arc<Self>, EventReceiver), String> {
-        let (handle, rx) = crate::acpd::DaemonHandle::spawn(cwd, program, args, command, mcp_servers, resume_session)?;
+        Self::spawn_daemon_with_mode(
+            cwd,
+            program,
+            args,
+            command,
+            mcp_servers,
+            SessionStartMode::from_resume(resume_session),
+        )
+    }
+
+    pub fn spawn_daemon_with_mode(
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        mcp_servers: Vec<McpServerConfig>,
+        start_mode: SessionStartMode,
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
+        let (handle, rx) =
+            crate::acpd::DaemonHandle::spawn_with_mode(cwd, program, args, command, mcp_servers, start_mode)?;
         Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), rx))
     }
 
