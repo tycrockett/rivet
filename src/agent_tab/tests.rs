@@ -8152,3 +8152,37 @@ fn rich_mentions_and_non_image_file_attachments_build_resource_blocks() {
             if uri == "rivet://changes" && text.as_deref() == Some("+fn ok() {}")
     ));
 }
+
+
+#[test]
+fn session_picker_filters_by_title_prompt_and_id_and_formats_meta() {
+    let now = 1_700_000_000_000_u64;
+    let items = vec![
+        SessionSummary {
+            session_id: "sess_alpha_1".into(),
+            title: Some("Refactor acpd locking".into()),
+            updated_at_ms: Some(now - 120_000),
+            message_count: Some(6),
+            last_prompt: Some("Switch to RwLock".into()),
+        },
+        SessionSummary {
+            session_id: "sess_beta_2".into(),
+            title: None,
+            updated_at_ms: Some(now - 3_600_000),
+            message_count: Some(1),
+            last_prompt: Some("Add Cmd+F transcript search".into()),
+        },
+    ];
+    assert_eq!(filter_sessions(&items, "").len(), 2);
+    assert_eq!(filter_sessions(&items, "rwlock").len(), 1);
+    assert_eq!(filter_sessions(&items, "rwlock")[0].session_id, "sess_alpha_1");
+    assert_eq!(filter_sessions(&items, "cmd+f").len(), 1);
+    assert_eq!(filter_sessions(&items, "cmd+f")[0].session_id, "sess_beta_2");
+    assert_eq!(filter_sessions(&items, "beta_2").len(), 1);
+    assert_eq!(filter_sessions(&items, "nonexistent").len(), 0);
+
+    let meta1 = format_session_meta(&items[0], now);
+    assert!(meta1.contains("6 turns") && meta1.contains("ago"), "got: {meta1}");
+    let meta2 = format_session_meta(&items[1], now);
+    assert!(meta2.contains("1 turn") && meta2.contains("ago"), "got: {meta2}");
+}

@@ -2362,7 +2362,41 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
 
 /// Lists the harness's saved sessions for this tab's directory other than the
 /// current one, then shows them as a picker (`@rivet/resume`) or, with
-/// `latest`, resumes the newest (`@rivet/continue`).
+/// Filters saved sessions case-insensitively across title, last prompt, and session id.
+pub(super) fn filter_sessions<'a>(items: &'a [SessionSummary], query: &str) -> Vec<&'a SessionSummary> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return items.iter().collect();
+    }
+    items
+        .iter()
+        .filter(|s| {
+            s.title.as_deref().is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                || s.last_prompt.as_deref().is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+                || s.session_id.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Formats compact session metadata (`"8 turns · 2h ago"`, `"1 turn · 5m ago"`, etc.).
+pub(super) fn format_session_meta(session: &SessionSummary, now_ms: u64) -> String {
+    let mut parts = Vec::new();
+    if let Some(count) = session.message_count.filter(|&c| c > 0) {
+        parts.push(if count == 1 {
+            "1 turn".to_owned()
+        } else {
+            format!("{count} turns")
+        });
+    }
+    if let Some(t) = session.updated_at_ms {
+        parts.push(format!("{} ago", crate::sidebar::format_age(now_ms.saturating_sub(t))));
+    }
+    parts.join(" · ")
+}
+
+/// Lists saved sessions in this tab's directory and either opens a searchable
+/// picker overlay (`@rivet/resume` / History chip) or, when `latest`, resumes
+/// the newest (`@rivet/continue`).
 pub(super) fn pick_session(shell: Shell, id: u64, live: &LiveAgent, latest: bool) {
     let Some(tab) = shell.agent(id) else {
         live.error.set(Some("Agent session metadata unavailable".into()));
@@ -2377,7 +2411,6 @@ pub(super) fn pick_session(shell: Shell, id: u64, live: &LiveAgent, latest: bool
             let live_client = task_live.client();
             let listed = git::off_thread(move || {
                 crate::acp_sessions::list_sessions_page(live_client.as_deref(), &cwd, &program, &args, None)
-                    .map(|page| page.sessions)
             })
             .await;
             // Dismissing the loading notice cancels the pick.
@@ -2391,17 +2424,72 @@ pub(super) fn pick_session(shell: Shell, id: u64, live: &LiveAgent, latest: bool
             let notice = |msg: String| task_live.parked_overlay.set(Some(ParkedOverlay::Notice(msg)));
             match listed {
                 Err(e) => notice(e),
-                Ok(mut items) => {
-                    items.retain(|s| current.as_deref() != Some(s.session_id.as_str()));
-                    if items.is_empty() {
+                Ok(mut page) => {
+                    page.sessions.retain(|s| current.as_deref() != Some(s.session_id.as_str()));
+                    if page.sessions.is_empty() {
                         notice("No other saved sessions in this directory.".into());
                     } else if latest {
-                        reload_session(shell, id, &task_live, Some(items.swap_remove(0).session_id));
+                        reload_session(shell, id, &task_live, Some(page.sessions.swap_remove(0).session_id));
                     } else {
-                        task_live.parked_overlay.set(Some(ParkedOverlay::Sessions { items }));
+                        task_live.parked_overlay.set(Some(ParkedOverlay::Sessions {
+                            items: page.sessions,
+                            next_cursor: page.next_cursor,
+                            loading_more: false,
+                        }));
                     }
                 }
             }
+        });
+    });
+}
+
+/// Fetches the next page of saved sessions using `cursor` and appends it to the
+/// active `ParkedOverlay::Sessions` picker.
+pub(super) fn load_more_sessions(shell: Shell, id: u64, live: &LiveAgent, cursor: String) {
+    let Some(tab) = shell.agent(id) else {
+        return;
+    };
+    live.parked_overlay.update(|o| {
+        if let Some(ParkedOverlay::Sessions { loading_more, .. }) = o {
+            *loading_more = true;
+        }
+    });
+    let task_live = live.clone();
+    live.owner.run(|| {
+        spawn(async move {
+            let (cwd, program, args) = (tab.cwd, tab.program, tab.args);
+            let live_client = task_live.client();
+            let listed = git::off_thread(move || {
+                crate::acp_sessions::list_sessions_page(
+                    live_client.as_deref(),
+                    &cwd,
+                    &program,
+                    &args,
+                    Some(&cursor),
+                )
+            })
+            .await;
+            let current = shell.agent(id).and_then(|a| a.session_id);
+            task_live.parked_overlay.update(|o| {
+                if let Some(ParkedOverlay::Sessions { items, next_cursor, loading_more }) = o {
+                    *loading_more = false;
+                    match listed {
+                        Ok(page) => {
+                            for s in page.sessions {
+                                if current.as_deref() != Some(s.session_id.as_str())
+                                    && !items.iter().any(|existing| existing.session_id == s.session_id)
+                                {
+                                    items.push(s);
+                                }
+                            }
+                            *next_cursor = page.next_cursor;
+                        }
+                        Err(_) => {
+                            *next_cursor = None;
+                        }
+                    }
+                }
+            });
         });
     });
 }

@@ -242,8 +242,12 @@ enum ParkedOverlay {
     List { items: Vec<ParkedItem> },
     ConfirmClear { count: usize },
     Notice(String),
-    /// `@rivet/resume` picker: the harness's other saved sessions in this directory.
-    Sessions { items: Vec<SessionSummary> },
+    /// `@rivet/resume` / History picker: the harness's other saved sessions in this directory.
+    Sessions {
+        items: Vec<SessionSummary>,
+        next_cursor: Option<String>,
+        loading_more: bool,
+    },
 }
 
 #[derive(Debug, Clone)]

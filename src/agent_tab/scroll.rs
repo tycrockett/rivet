@@ -693,6 +693,44 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     }
 
 
+    // Empty-state "Recent sessions" panel (#12): lazily fetches saved sessions
+    // once when an idle tab has an empty transcript.
+    let recent_sessions: Signal<Option<Vec<SessionSummary>>> = signal(None);
+    let recent_loaded = Rc::new(Cell::new(false));
+    {
+        let entries_empty = live.entries;
+        let status_empty = live.status;
+        let live_recent = live.clone();
+        let loaded = recent_loaded.clone();
+        effect(move || {
+            if cfg!(test) || loaded.get() {
+                return;
+            }
+            if status_empty.get() != AgentStatus::Idle || !entries_empty.with(Vec::is_empty) {
+                return;
+            }
+            let Some(tab) = shell.agent(id) else {
+                return;
+            };
+            loaded.set(true);
+            let live_client = live_recent.client();
+            let current_sid = tab.session_id.clone();
+            let (cwd, program, args) = (tab.cwd, tab.program, tab.args);
+            spawn(async move {
+                let res = git::off_thread(move || {
+                    crate::acp_sessions::list_sessions_page(live_client.as_deref(), &cwd, &program, &args, None)
+                })
+                .await;
+                if let Ok(mut page) = res {
+                    page.sessions.retain(|s| current_sid.as_deref() != Some(s.session_id.as_str()));
+                    if !page.sessions.is_empty() {
+                        recent_sessions.set(Some(page.sessions.into_iter().take(5).collect()));
+                    }
+                }
+            });
+        });
+    }
+
     let scroll_ref = element_ref();
     let scroll_y = signal(0.0_f32);
     let content_h = signal(0.0_f32);
@@ -1189,6 +1227,112 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                 view()
                                                     .w_full()
                                                     .h(move || px(virtual_window.with(|w| w.bottom_spacer)))
+                                            },
+                                        ))
+                                        .child(when(
+                                            {
+                                                let entries_sig = live.entries;
+                                                let status_sig = live.status;
+                                                move || {
+                                                    status_sig.get() == AgentStatus::Idle
+                                                        && entries_sig.with(Vec::is_empty)
+                                                        && recent_sessions.with(|r| r.as_ref().is_some_and(|v| !v.is_empty()))
+                                                }
+                                            },
+                                            {
+                                                let live_empty = live.clone();
+                                                move || {
+                                                    let live_all = live_empty.clone();
+                                                    let live_rows = live_empty.clone();
+                                                    let items = recent_sessions.get().unwrap_or_default();
+                                                    let now = nsh_core::time::unix_ms() as u64;
+                                                    let mut card = view()
+                                                        .w_full()
+                                                        .mt(px(24.0))
+                                                        .rounded(px(RADIUS))
+                                                        .bg(rgba(0x00000040))
+                                                        .border_1()
+                                                        .border_color(rgba(0xffffff12))
+                                                        .px(px(14.0))
+                                                        .py(px(12.0))
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            view()
+                                                                .w_full()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .child(
+                                                                    text("Recent sessions")
+                                                                        .text_size(px(11.5))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(faint()),
+                                                                )
+                                                                .child(
+                                                                    text("View all…")
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(muted())
+                                                                        .hover(|s| s.text_color(rgb(FG)))
+                                                                        .cursor_pointer()
+                                                                        .on_press(move || pick_session(shell, id, &live_all, false)),
+                                                                ),
+                                                        );
+                                                    for session in items {
+                                                        let live_pick = live_rows.clone();
+                                                        let sid = session.session_id.clone();
+                                                        let title = session.title.clone().unwrap_or_else(|| {
+                                                            format!(
+                                                                "Untitled · {}",
+                                                                session.session_id.get(..8).unwrap_or(&session.session_id)
+                                                            )
+                                                        });
+                                                        let meta = format_session_meta(&session, now);
+                                                        let mut row = view()
+                                                            .w_full()
+                                                            .px(px(8.0))
+                                                            .py(px(6.0))
+                                                            .rounded(px(7.0))
+                                                            .gap(px(2.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(rgba(0xffffff12)))
+                                                            .on_press(move || {
+                                                                reload_session(shell, id, &live_pick, Some(sid.clone()));
+                                                            })
+                                                            .child(
+                                                                view()
+                                                                    .w_full()
+                                                                    .flex_row()
+                                                                    .items_baseline()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        text(title)
+                                                                            .flex_1()
+                                                                            .min_w(px(0.0))
+                                                                            .number_of_lines(1)
+                                                                            .text_size(px(12.5))
+                                                                            .text_color(rgb(FG)),
+                                                                    )
+                                                                    .child(
+                                                                        text(meta)
+                                                                            .flex_shrink_0()
+                                                                            .font_family(terminals::font_family())
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(faint()),
+                                                                    ),
+                                                            );
+                                                        if let Some(p) = session.last_prompt {
+                                                            row = row.child(
+                                                                text(p)
+                                                                    .w_full()
+                                                                    .number_of_lines(1)
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(faint()),
+                                                            );
+                                                        }
+                                                        card = card.child(row);
+                                                    }
+                                                    card
+                                                }
                                             },
                                         ))
                                         .child(chat_spinner(live.clone())),

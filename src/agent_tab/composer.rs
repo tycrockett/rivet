@@ -2560,6 +2560,7 @@ pub(super) fn composer(
     };
     let config_pick_live = live.clone();
     let cycle_mode_live = live.clone();
+    let history_chip_live = live.clone();
     let seg_ctx = ComposerCtx {
         shell,
         id,
@@ -3689,6 +3690,40 @@ pub(super) fn composer(
                             },
                         ))
                         .child(context_usage_chip(usage, model, models))
+                        .child({
+                            let live_hist = history_chip_live.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .rounded_full()
+                                .px_2()
+                                .py(px(4.0))
+                                .bg(move || {
+                                    if parked_overlay.with(|o| matches!(o, Some(ParkedOverlay::Sessions { .. }))) {
+                                        rgba(0xffffff38)
+                                    } else {
+                                        rgba(0xffffff14)
+                                    }
+                                })
+                                .hover(|s| s.bg(rgba(0xffffff28)))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let is_open = parked_overlay
+                                        .with_untracked(|o| matches!(o, Some(ParkedOverlay::Sessions { .. })));
+                                    if is_open {
+                                        parked_overlay.set(None);
+                                    } else {
+                                        pick_session(shell, id, &live_hist, false);
+                                    }
+                                })
+                                .child(
+                                    text("↺ History")
+                                        .number_of_lines(1)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted()),
+                                )
+                        })
                         .child(
                             view()
                                 .flex_row()

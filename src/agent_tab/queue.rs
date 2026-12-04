@@ -1658,68 +1658,222 @@ pub(super) fn parked_queue_header(
                     }
                     scroll().w_full().max_h(px(260.0)).child(list).into_element()
                 }
-                ParkedOverlay::Sessions { items } => {
-                    let now = nsh_core::time::unix_ms() as u64;
-                    let mut list = view().w_full().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).gap(px(2.0));
-                    list = list.child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .pb(px(4.0))
-                            .child(
-                                text("Resume a session")
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(faint()),
-                            )
-                            .child(
-                                view()
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .on_press(move || overlay_sig.set(None))
-                                    .child(text("×").text_size(px(13.0)).text_color(faint())),
-                            ),
-                    );
-                    for session in items {
-                        let live_pick = live.clone();
-                        let title = session
-                            .title
-                            .unwrap_or_else(|| format!("Untitled · {}", session.session_id.get(..8).unwrap_or(&session.session_id)));
-                        let age = session
-                            .updated_at_ms
-                            .map(|t| format!("{} ago", crate::sidebar::format_age(now.saturating_sub(t))))
-                            .unwrap_or_default();
-                        let sid = session.session_id;
-                        list = list.child(
+                ParkedOverlay::Sessions { items, next_cursor, loading_more } => {
+                    let filter_q = signal(String::new());
+                    let cursor = signal(0_usize);
+                    let iref = element_ref();
+                    spawn(async move {
+                        next_frame().await;
+                        iref.focus();
+                    });
+
+                    let items_for_keys = items.clone();
+                    let live_enter = live.clone();
+                    effect(move || {
+                        let items_down = items_for_keys.clone();
+                        on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                            let q = filter_q.get_untracked();
+                            let n = filter_sessions(&items_down, &q).len();
+                            if n > 0 {
+                                cursor.update(|c| *c = (*c + 1) % n);
+                            }
+                        });
+                        let items_up = items_for_keys.clone();
+                        on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                            let q = filter_q.get_untracked();
+                            let n = filter_sessions(&items_up, &q).len();
+                            if n > 0 {
+                                cursor.update(|c| *c = (*c + n - 1) % n);
+                            }
+                        });
+                        on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                            overlay_sig.set(None);
+                        });
+                    });
+
+                    let items_submit = items.clone();
+                    let items_list = items.clone();
+                    let live_list = live.clone();
+                    let live_more = live.clone();
+                    let next_cur_btn = next_cursor.clone();
+
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .pt(px(8.0))
+                        .pb(px(6.0))
+                        .gap(px(6.0))
+                        .child(
                             view()
                                 .w_full()
                                 .flex_row()
-                                .items_baseline()
+                                .items_center()
+                                .justify_between()
                                 .gap_2()
-                                .py(px(3.0))
-                                .cursor_pointer()
-                                .on_press(move || reload_session(shell, id, &live_pick, Some(sid.clone())))
                                 .child(
-                                    text(title)
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .number_of_lines(1)
-                                        .text_size(px(12.5))
-                                        .line_height(px(18.0))
-                                        .text_color(rgb(FG)),
+                                    text("Resume a session")
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(faint()),
                                 )
                                 .child(
-                                    text(age)
+                                    view()
                                         .flex_shrink_0()
-                                        .text_size(px(11.5))
-                                        .text_color(faint()),
+                                        .cursor_pointer()
+                                        .on_press(move || overlay_sig.set(None))
+                                        .child(text("×").text_size(px(13.0)).text_color(faint())),
                                 ),
-                        );
-                    }
-                    scroll().w_full().max_h(px(260.0)).child(list).into_element()
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .rounded(px(7.0))
+                                .bg(rgba(0x00000038))
+                                .border_1()
+                                .border_color(rgba(0xffffff14))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .child(
+                                    nsh_base::input()
+                                        .element_ref(&iref)
+                                        .w_full()
+                                        .value(move || filter_q.get())
+                                        .placeholder("Filter sessions…")
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(FG))
+                                        .on_change(move |next: &str| {
+                                            filter_q.set(next.to_owned());
+                                            cursor.set(0);
+                                        })
+                                        .on_submit(move |_: &str| {
+                                            let q = filter_q.get_untracked();
+                                            let filtered = filter_sessions(&items_submit, &q);
+                                            if let Some(pick) = filtered.get(cursor.get_untracked().min(filtered.len().saturating_sub(1))) {
+                                                let sid = pick.session_id.clone();
+                                                reload_session(shell, id, &live_enter, Some(sid));
+                                            }
+                                        })
+                                        .on_key_press(move |key: &str| {
+                                            if key == "Escape" {
+                                                overlay_sig.set(None);
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
+                            scroll().w_full().max_h(px(260.0)).child(dynamic(move || {
+                                let now = nsh_core::time::unix_ms() as u64;
+                                let q = filter_q.get();
+                                let filtered = filter_sessions(&items_list, &q);
+                                let mut col = view().w_full().gap(px(2.0));
+                                if filtered.is_empty() {
+                                    col = col.child(
+                                        text("No matching sessions")
+                                            .px(px(6.0))
+                                            .py(px(6.0))
+                                            .text_size(px(11.5))
+                                            .text_color(faint()),
+                                    );
+                                    return col;
+                                }
+                                for (idx, session) in filtered.into_iter().enumerate() {
+                                    let live_pick = live_list.clone();
+                                    let title = session.title.clone().unwrap_or_else(|| {
+                                        format!(
+                                            "Untitled · {}",
+                                            session.session_id.get(..8).unwrap_or(&session.session_id)
+                                        )
+                                    });
+                                    let meta = format_session_meta(session, now);
+                                    let preview = session.last_prompt.clone();
+                                    let sid = session.session_id.clone();
+                                    let mut row = view()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .gap(px(2.0))
+                                        .cursor_pointer()
+                                        .bg(move || {
+                                            if cursor.get() == idx {
+                                                rgba(0xffffff1a)
+                                            } else {
+                                                rgba(0x00000000)
+                                            }
+                                        })
+                                        .on_mouse_enter(move |_: &_| cursor.set(idx))
+                                        .on_press(move || reload_session(shell, id, &live_pick, Some(sid.clone())))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .items_baseline()
+                                                .gap_2()
+                                                .child(
+                                                    text(title)
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .number_of_lines(1)
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || {
+                                                            if cursor.get() == idx { rgb(FG) } else { muted() }
+                                                        }),
+                                                )
+                                                .child(
+                                                    text(meta)
+                                                        .flex_shrink_0()
+                                                        .font_family(terminals::font_family())
+                                                        .text_size(px(10.5))
+                                                        .text_color(faint()),
+                                                ),
+                                        );
+                                    if let Some(p) = preview {
+                                        row = row.child(
+                                            text(p)
+                                                .w_full()
+                                                .number_of_lines(1)
+                                                .text_size(px(11.0))
+                                                .text_color(faint()),
+                                        );
+                                    }
+                                    col = col.child(row);
+                                }
+                                col
+                            })),
+                        )
+                        .child(when(
+                            move || next_cur_btn.is_some(),
+                            move || {
+                                let cur = next_cursor.clone().unwrap_or_default();
+                                let live_btn = live_more.clone();
+                                view()
+                                    .w_full()
+                                    .items_center()
+                                    .pt(px(2.0))
+                                    .child(
+                                        view()
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgba(0xffffff0f))
+                                            .hover(|s| s.bg(rgba(0xffffff1c)))
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                if !loading_more && !cur.is_empty() {
+                                                    load_more_sessions(shell, id, &live_btn, cur.clone());
+                                                }
+                                            })
+                                            .child(
+                                                text(if loading_more { "Loading more…" } else { "Load more…" })
+                                                    .text_size(px(10.5))
+                                                    .text_color(muted()),
+                                            ),
+                                    )
+                            },
+                        ))
+                        .into_element()
                 }
             };
             return Some(el);
