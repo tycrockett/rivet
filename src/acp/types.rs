@@ -253,6 +253,47 @@ pub enum AcpEvent {
         code: Option<i32>,
         stderr: String,
     },
+    /// Synthesized client-side when the Unix socket to `acpd` drops so open UI
+    /// tabs can show a reconnecting indicator and auto-reattach instead of freezing.
+    DaemonDisconnected,
+}
+
+/// Maximum byte size retained for any single tool call's output across all
+/// protocols so one giant log dump cannot exceed `ptyd::FRAME_MAX` (64 MiB) or
+/// evict the daemon's 16 MiB replay buffer.
+pub(crate) const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Head+tail truncates an oversized tool output on UTF-8 char boundaries.
+pub(crate) fn cap_tool_output(output: String, max_bytes: usize) -> String {
+    if output.len() <= max_bytes {
+        return output;
+    }
+    let marker_budget = 64usize;
+    if max_bytes <= marker_budget {
+        let mut end = max_bytes.min(output.len());
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        return output[..end].to_owned();
+    }
+    let keep = max_bytes - marker_budget;
+    let head_budget = keep * 2 / 3;
+    let tail_budget = keep - head_budget;
+
+    let mut head_end = head_budget.min(output.len());
+    while head_end > 0 && !output.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = output.len().saturating_sub(tail_budget).max(head_end);
+    while tail_start < output.len() && !output.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    let mut out = String::with_capacity(head_end + (output.len() - tail_start) + marker_budget);
+    out.push_str(&output[..head_end]);
+    out.push_str(&format!("\n… [truncated {omitted} bytes] …\n"));
+    out.push_str(&output[tail_start..]);
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

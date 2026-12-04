@@ -23,7 +23,39 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
+
+/// Bounded channel capacity between an agent subprocess reader and its consumer
+/// (`acpd` or direct UI), applying natural OS stdout pipe backpressure under load.
+pub(crate) const EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Bounded event receiver returned by [`AcpClient::spawn*`] and [`AcpClient::attach_daemon`].
+pub type EventReceiver = Receiver<AcpEvent>;
+
+/// Bounded event sender wrapper: `.send()` blocks on backpressure (used by
+/// subprocess reader threads) while `.try_send()` is non-blocking (used by
+/// stderr watchers and multiplexed socket dispatchers).
+#[derive(Clone)]
+pub(crate) struct EventSender(Sender<AcpEvent>);
+
+impl EventSender {
+    pub(crate) fn new(tx: Sender<AcpEvent>) -> Self {
+        Self(tx)
+    }
+
+    pub(crate) fn send(&self, event: AcpEvent) -> Result<(), tokio::sync::mpsc::error::SendError<AcpEvent>> {
+        self.0.blocking_send(event)
+    }
+
+    pub(crate) fn try_send(&self, event: AcpEvent) -> Result<(), tokio::sync::mpsc::error::TrySendError<AcpEvent>> {
+        self.0.try_send(event)
+    }
+}
+
+pub(crate) fn event_channel() -> (EventSender, EventReceiver) {
+    let (tx, rx) = channel(EVENT_CHANNEL_CAPACITY);
+    (EventSender::new(tx), rx)
+}
 
 use crate::{settings::Settings, state::Shell};
 
@@ -68,6 +100,7 @@ pub use self::settings::{
     default_args_of, default_command_setting, default_mode_for, default_modes_of, harness_key,
     parse_command_with_settings, set_default_args, set_default_command, set_default_mode, split_shell_words,
 };
+pub(crate) use self::types::{MAX_TOOL_OUTPUT_BYTES, cap_tool_output};
 pub use self::types::{
     AcpEvent, CommandSpec, ContextUsage, ElicitationField, ElicitationFieldKind, ElicitationOption,
     ElicitationRequest, McpServerConfig, PermissionDiff, PermissionOption, PermissionRequest, PromptBlock,

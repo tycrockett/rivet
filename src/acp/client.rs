@@ -64,7 +64,7 @@ impl AcpClient {
         args: &[String],
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
-    ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
         let (local, rx) = LocalClient::spawn(cwd, program, args, mcp_servers, resume_session)?;
         Ok((Arc::new(Self { inner: ClientInner::Local(local) }), rx))
     }
@@ -77,7 +77,7 @@ impl AcpClient {
         command: &str,
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
-    ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
         let (handle, rx) = crate::acpd::DaemonHandle::spawn(cwd, program, args, command, mcp_servers, resume_session)?;
         Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), rx))
     }
@@ -85,7 +85,7 @@ impl AcpClient {
     /// Reattaches to a live session already hosted inside `acpd`.
     pub fn attach_daemon(
         daemon_id: &str,
-    ) -> Result<(Arc<Self>, crate::acpd::AttachedSession, UnboundedReceiver<AcpEvent>), String> {
+    ) -> Result<(Arc<Self>, crate::acpd::AttachedSession, EventReceiver), String> {
         let (handle, snapshot, rx) = crate::acpd::DaemonHandle::attach(daemon_id)?;
         Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), snapshot, rx))
     }

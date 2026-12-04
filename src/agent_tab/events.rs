@@ -438,7 +438,7 @@ pub(super) fn spawn_acp_client(
     display: &str,
     mcp_servers: Vec<crate::acp::McpServerConfig>,
     resume_session: Option<String>,
-) -> Result<(Arc<AcpClient>, tokio::sync::mpsc::UnboundedReceiver<AcpEvent>), String> {
+) -> Result<(Arc<AcpClient>, crate::acp::EventReceiver), String> {
     if cfg!(test) {
         AcpClient::spawn(cwd, program, args, mcp_servers, resume_session)
     } else {
@@ -673,7 +673,7 @@ pub fn attach(
     id: u64,
     client: Arc<AcpClient>,
     snapshot: AttachedSession,
-    rx: tokio::sync::mpsc::UnboundedReceiver<AcpEvent>,
+    rx: crate::acp::EventReceiver,
 ) {
     let (
         owner,
@@ -775,6 +775,32 @@ pub fn attach(
     restore_persisted_walk(shell, id, &live, false);
     refresh_parked_count_async(live.clone());
 
+    reconcile_daemon_snapshot(shell, id, &live, snapshot, false);
+
+    SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
+    spawn_event_loop(shell, id, live, 1, rx);
+}
+
+/// Applies an authoritative `acpd` [`AttachedSession`] snapshot to `live`
+/// (used both on initial tab attach and after automatic daemon reconnect).
+pub(super) fn reconcile_daemon_snapshot(
+    shell: Shell,
+    id: u64,
+    live: &LiveAgent,
+    snapshot: AttachedSession,
+    clear_existing: bool,
+) {
+    if clear_existing {
+        live.entries.set(Vec::new());
+        live.tool_calls.borrow_mut().clear();
+        live.answered_ask_tools.borrow_mut().clear();
+        live.active_todo.set(None);
+        live.superseded_todos.set(HashSet::new());
+        clear_pending_permissions(live);
+        clear_pending_elicitations(live, true);
+        live.error.set(None);
+    }
+
     live.model.set(snapshot.model.clone());
     live.models.set(snapshot.models.clone());
     live.modes.set(snapshot.modes.clone());
@@ -782,25 +808,23 @@ pub fn attach(
     let pending_permissions = snapshot.all_pending_permissions();
     let pending_elicitations = snapshot.all_pending_elicitations();
     live.usage.set(snapshot.usage);
-    if !snapshot.queued_prompts.is_empty() {
-        let restored_queue: Vec<QueuedPrompt> = snapshot
-            .queued_prompts
-            .into_iter()
-            .map(|q| QueuedPrompt {
-                id: q.id,
-                text: q.text,
-                attachments: deserialize_attachments(q.attachments),
-                queued_at_ms: q.queued_at_ms,
-            })
-            .collect();
-        live.queued_prompts.set(restored_queue);
-    }
+    let restored_queue: Vec<QueuedPrompt> = snapshot
+        .queued_prompts
+        .into_iter()
+        .map(|q| QueuedPrompt {
+            id: q.id,
+            text: q.text,
+            attachments: deserialize_attachments(q.attachments),
+            queued_at_ms: q.queued_at_ms,
+        })
+        .collect();
+    live.queued_prompts.set(restored_queue);
 
     // Replay buffered conversation entries synchronously with no entrance animations.
     for item in snapshot.replay {
         match item {
             ReplayItem::UserPrompt { text, attachments } => {
-                finish_assistant(&live);
+                finish_assistant(live);
                 live.turn_had_ask_tool.set(false);
                 live.turn_had_elicitation.set(false);
                 *live.pending_ask_input.borrow_mut() = None;
@@ -813,9 +837,9 @@ pub fn attach(
                     });
                 });
             }
-            ReplayItem::UserChunk { text } => append_user(&live, text),
-            ReplayItem::Thought { text } => append_thought(&live, text),
-            ReplayItem::Assistant { text } => append_assistant(&live, text),
+            ReplayItem::UserChunk { text } => append_user(live, text),
+            ReplayItem::Thought { text } => append_thought(live, text),
+            ReplayItem::Assistant { text } => append_assistant(live, text),
             ReplayItem::ToolCall { data: tc } => {
                 if snapshot.status == DaemonStatus::Running
                     && tc.status == ToolStatus::Completed
@@ -823,10 +847,10 @@ pub fn attach(
                 {
                     live.answered_ask_tools.borrow_mut().insert(tc.id.clone());
                 }
-                apply_event(shell, id, &live, AcpEvent::ToolCall(tc));
+                apply_event(shell, id, live, AcpEvent::ToolCall(tc));
             }
             ReplayItem::TurnDone { stop_reason, error } => {
-                finish_assistant(&live);
+                finish_assistant(live);
                 let cancelled = is_cancelled_stop_reason(stop_reason.as_deref());
                 let terminal = if cancelled {
                     ToolStatus::Cancelled
@@ -835,7 +859,7 @@ pub fn attach(
                 } else {
                     ToolStatus::Completed
                 };
-                settle_running_tools(&live, terminal);
+                settle_running_tools(live, terminal);
                 live.turn_had_ask_tool.set(false);
                 live.turn_had_elicitation.set(false);
                 *live.pending_ask_input.borrow_mut() = None;
@@ -846,15 +870,15 @@ pub fn attach(
     let final_status = match snapshot.status {
         DaemonStatus::Starting => AgentStatus::Starting,
         DaemonStatus::Idle => {
-            finish_assistant(&live);
-            settle_running_tools(&live, ToolStatus::Completed);
+            finish_assistant(live);
+            settle_running_tools(live, ToolStatus::Completed);
             AgentStatus::Idle
         }
         DaemonStatus::Running => AgentStatus::Running,
         DaemonStatus::Permission => AgentStatus::Permission,
         DaemonStatus::Exited => {
-            finish_assistant(&live);
-            settle_running_tools(&live, ToolStatus::Failed);
+            finish_assistant(live);
+            settle_running_tools(live, ToolStatus::Failed);
             AgentStatus::Exited
         }
     };
@@ -876,10 +900,10 @@ pub fn attach(
         }
     }
     for perm in pending_permissions {
-        apply_event(shell, id, &live, AcpEvent::PermissionRequest(perm));
+        apply_event(shell, id, live, AcpEvent::PermissionRequest(perm));
     }
     for elic in pending_elicitations {
-        apply_event(shell, id, &live, AcpEvent::ElicitationRequest(elic));
+        apply_event(shell, id, live, AcpEvent::ElicitationRequest(elic));
     }
 
     let last_prompt = live.entries.with_untracked(|list| {
@@ -909,9 +933,6 @@ pub fn attach(
             a.prompt = last_prompt;
         }
     });
-
-    SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
-    spawn_event_loop(shell, id, live, 1, rx);
 }
 
 pub(super) fn spawn_event_loop(
@@ -919,7 +940,7 @@ pub(super) fn spawn_event_loop(
     id: u64,
     live: LiveAgent,
     generation: u64,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<AcpEvent>,
+    mut rx: crate::acp::EventReceiver,
 ) {
     let batcher = StreamBatcher::new(shell, id, live.clone(), generation);
     let owner = live.owner;
@@ -940,6 +961,62 @@ pub(super) fn spawn_event_loop(
             }
             if batcher.is_current() {
                 batcher.flush_all();
+            }
+        });
+    });
+}
+
+/// Attempts to automatically reattach a daemon-backed tab after `acpd.sock` drops,
+/// using exponential backoff before surfacing a reload notice if the session is gone.
+pub(super) fn start_daemon_reconnect(shell: Shell, id: u64, live: &LiveAgent) {
+    if live.status.get_untracked() == AgentStatus::Exited {
+        return;
+    }
+    let Some(daemon_id) = live.client().and_then(|c| c.daemon_session_id().map(str::to_owned)) else {
+        return;
+    };
+    let expected_gen = live.generation.get();
+    live.parked_overlay
+        .set(Some(ParkedOverlay::Notice("Reconnecting to agent daemon…".into())));
+    let task_live = live.clone();
+    live.owner.run(|| {
+        spawn(async move {
+            let delays_ms = [200u64, 400, 800, 1500, 2000];
+            for delay in delays_ms {
+                git::off_thread(move || std::thread::sleep(Duration::from_millis(delay))).await;
+                if task_live.generation.get() != expected_gen
+                    || task_live.status.get_untracked() == AgentStatus::Exited
+                {
+                    return;
+                }
+                let did = daemon_id.clone();
+                let res = git::off_thread(move || AcpClient::attach_daemon(&did)).await;
+                if task_live.generation.get() != expected_gen {
+                    return;
+                }
+                match res {
+                    Ok((new_client, snapshot, new_rx)) => {
+                        let next_gen = expected_gen + 1;
+                        task_live.generation.set(next_gen);
+                        *task_live.client.borrow_mut() = Some(new_client);
+                        task_live.parked_overlay.set(None);
+                        reconcile_daemon_snapshot(shell, id, &task_live, snapshot, true);
+                        spawn_event_loop(shell, id, task_live, next_gen, new_rx);
+                        return;
+                    }
+                    Err(e) if e.contains("no session") => {
+                        task_live.parked_overlay.set(Some(ParkedOverlay::Notice(
+                            "Agent daemon restarted — run @rivet/reload to resume this session.".into(),
+                        )));
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if task_live.generation.get() == expected_gen {
+                task_live.parked_overlay.set(Some(ParkedOverlay::Notice(
+                    "Could not reconnect to agent daemon — run @rivet/reload to resume.".into(),
+                )));
             }
         });
     });
@@ -1095,6 +1172,7 @@ pub(super) fn ingest_event(shell: Shell, id: u64, live: &LiveAgent, batcher: &St
         AcpEvent::TurnDone { stop_reason, error } => batcher.push_turn_done(stop_reason, error),
         other @ (AcpEvent::Ready { .. }
         | AcpEvent::Exited { .. }
+        | AcpEvent::DaemonDisconnected
         | AcpEvent::QueuedPromptDispatched { .. }
         | AcpEvent::SteerCompleted { .. }) => {
             batcher.flush_all();
@@ -1857,6 +1935,9 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                     }
                 }
             }
+        }
+        AcpEvent::DaemonDisconnected => {
+            start_daemon_reconnect(shell, id, live);
         }
         AcpEvent::Exited { code, stderr } => {
             if live.pending_reload.borrow_mut().take().is_some()

@@ -215,7 +215,7 @@ impl HarnessAdapter for ClaudeAdapter {
         }
     }
 
-    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &UnboundedSender<AcpEvent>) {
+    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender) {
         let mut state = self.read_state.lock().unwrap_or_else(|e| e.into_inner());
         handle_claude_stream_message(self, client, msg, &mut state, tx);
     }
@@ -634,6 +634,11 @@ pub(in crate::acp) fn extract_claude_context_window(msg: &Value) -> Option<u64> 
 }
 
 pub(in crate::acp) fn extract_claude_tool_result_text(block: &Value, tool_use_result: Option<&Value>) -> String {
+    let raw = extract_claude_tool_result_text_raw(block, tool_use_result);
+    cap_tool_output(raw, MAX_TOOL_OUTPUT_BYTES)
+}
+
+fn extract_claude_tool_result_text_raw(block: &Value, tool_use_result: Option<&Value>) -> String {
     if let Some(content) = block.get("content") {
         if let Some(s) = content.as_str() {
             if !s.is_empty() {
@@ -853,7 +858,7 @@ pub(in crate::acp) fn handle_claude_stream_message(
     client: &LocalClient,
     msg: &Value,
     state: &mut ClaudeReadState,
-    tx: &UnboundedSender<AcpEvent>,
+    tx: &EventSender,
 ) {
     if let Some(sid) = msg.get("session_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         if state.session_id.as_deref() != Some(sid) {

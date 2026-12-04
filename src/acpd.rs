@@ -34,20 +34,30 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{
     acp::{
-        AcpClient, AcpEvent, ContextUsage, ElicitationRequest, McpServerConfig, PermissionRequest,
-        PromptBlock, QueueForceMode, SessionModels, SessionModes, SlashCommand, ToolCallData, ToolCallPatch,
+        AcpClient, AcpEvent, ContextUsage, ElicitationRequest, EventReceiver, EventSender,
+        MAX_TOOL_OUTPUT_BYTES, McpServerConfig, PermissionRequest, PromptBlock, QueueForceMode, SessionModels,
+        SessionModes, SlashCommand, ToolCallData, ToolCallPatch, cap_tool_output, event_channel,
     },
     ptyd::{encode, read_frame, unix_ms},
     settings::data_dir,
 };
 
-/// Bumped when the wire changes: a client that finds another version replaces
-/// the daemon, which ends its sessions.
+/// Bumped when the wire changes. Clients accept daemons within
+/// `[MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION]` and never `SIGTERM` a
+/// daemon that still has live sessions.
 pub const PROTOCOL_VERSION: u32 = 6;
+pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u32 = 6;
+
+/// Per-client outbox queue bound in `acpd`: if a UI client stalls and fills this
+/// many pending frames, `acpd` drops that client's socket so the daemon never
+/// stalls or OOMs (and the UI's auto-reconnect reattaches with a fresh snapshot).
+const OUTBOX_CAPACITY: usize = 512;
+
+/// Maximum raw events drained and coalesced per `acpd-pump` batch.
+const PUMP_COALESCE_MAX_BATCH: usize = 64;
 
 /// Idle shutdown: no live session and no client for this long.
 /// `RIVET_ACPD_IDLE_MS` shortens it, for tests.
@@ -59,10 +69,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum approximate byte budget for a session's replay buffer.
 const REPLAY_MAX_BYTES: usize = 16 * 1024 * 1024;
-
-/// Maximum byte size retained for any single tool call's output in [`ReplayLog`]
-/// so one huge command dump cannot evict the rest of the 16 MiB replay buffer.
-const MAX_REPLAY_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// The log grows to this before the next daemon starts it over.
 const LOG_MAX: u64 = 1024 * 1024;
@@ -142,40 +148,6 @@ fn tool_call_approx_bytes(tc: &ToolCallData) -> usize {
         + tc.output.len()
         + tc.raw_input.as_ref().map_or(0, json_approx_bytes)
         + 64
-}
-
-/// Head+tail truncates an oversized tool output on UTF-8 char boundaries so a
-/// single command output cannot blow out the replay ring buffer or IPC frame cap.
-fn cap_tool_output(output: String, max_bytes: usize) -> String {
-    if output.len() <= max_bytes {
-        return output;
-    }
-    let marker_budget = 64usize;
-    if max_bytes <= marker_budget {
-        let mut end = max_bytes.min(output.len());
-        while end > 0 && !output.is_char_boundary(end) {
-            end -= 1;
-        }
-        return output[..end].to_owned();
-    }
-    let keep = max_bytes - marker_budget;
-    let head_budget = keep * 2 / 3;
-    let tail_budget = keep - head_budget;
-
-    let mut head_end = head_budget.min(output.len());
-    while head_end > 0 && !output.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = output.len().saturating_sub(tail_budget).max(head_end);
-    while tail_start < output.len() && !output.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let omitted = tail_start.saturating_sub(head_end);
-    let mut out = String::with_capacity(head_end + (output.len() - tail_start) + marker_budget);
-    out.push_str(&output[..head_end]);
-    out.push_str(&format!("\n… [truncated {omitted} bytes] …\n"));
-    out.push_str(&output[tail_start..]);
-    out
 }
 
 impl ReplayItem {
@@ -321,7 +293,7 @@ impl ReplayLog {
     }
 
     fn push_tool_call(&mut self, mut tc: ToolCallData) {
-        tc.output = cap_tool_output(tc.output, MAX_REPLAY_TOOL_OUTPUT_BYTES);
+        tc.output = cap_tool_output(tc.output, MAX_TOOL_OUTPUT_BYTES);
         if let Some(entry) = self.tool_entry_mut(&tc.id) {
             let before = entry.bytes;
             let after = if let ReplayItem::ToolCall { data: existing } = &mut entry.item {
@@ -376,7 +348,7 @@ impl ReplayLog {
                     }
                 }
                 if let Some(out) = &patch.output {
-                    existing.output = cap_tool_output(out.clone(), MAX_REPLAY_TOOL_OUTPUT_BYTES);
+                    existing.output = cap_tool_output(out.clone(), MAX_TOOL_OUTPUT_BYTES);
                 }
                 if patch.raw_input.is_some() {
                     existing.raw_input = patch.raw_input.clone();
@@ -631,21 +603,43 @@ impl DaemonSession {
     }
 }
 
-type Outbox = mpsc::Sender<Arc<Vec<u8>>>;
+/// Bounded per-client outbox. If a stalled client fills `OUTBOX_CAPACITY`,
+/// `try_send` shuts down its socket cleanly so `acpd` never blocks or OOMs.
+#[derive(Clone)]
+struct Outbox {
+    tx: mpsc::SyncSender<Arc<Vec<u8>>>,
+    stream: Arc<UnixStream>,
+}
+
+impl Outbox {
+    fn try_send(&self, frame: Arc<Vec<u8>>) -> bool {
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                false
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+}
 
 /// Per-session lock wrapper so operations on one session never stall unrelated
 /// sessions or client replies.
 struct SessionSlot {
     session: Mutex<DaemonSession>,
     has_subscribers: AtomicBool,
+    alive: AtomicBool,
 }
 
 impl SessionSlot {
     fn new(session: DaemonSession) -> Self {
         let has_subs = !session.subscribers.is_empty();
+        let is_alive = session.status != DaemonStatus::Exited;
         Self {
             session: Mutex::new(session),
             has_subscribers: AtomicBool::new(has_subs),
+            alive: AtomicBool::new(is_alive),
         }
     }
 
@@ -655,6 +649,10 @@ impl SessionSlot {
 
     fn sync_subscribers(&self, s: &DaemonSession) {
         self.has_subscribers.store(!s.subscribers.is_empty(), Ordering::Relaxed);
+    }
+
+    fn sync_alive(&self, s: &DaemonSession) {
+        self.alive.store(s.status != DaemonStatus::Exited, Ordering::Relaxed);
     }
 }
 
@@ -668,6 +666,9 @@ struct DaemonState {
     clients: RwLock<HashMap<u64, Outbox>>,
     next_session: AtomicU64,
     next_client: AtomicU64,
+    /// Set by `"drain"` during a safe upgrade: daemon stops accepting new
+    /// connections on the main socket and exits as soon as all live sessions finish.
+    draining: AtomicBool,
 }
 
 type Shared = Arc<DaemonState>;
@@ -704,7 +705,7 @@ fn encode_event_frame(daemon_id: &str, event: &AcpEvent) -> Option<Arc<Vec<u8>>>
 }
 
 fn broadcast_to_subscribers(subscribers: &mut HashMap<u64, Outbox>, frame: &Arc<Vec<u8>>) {
-    subscribers.retain(|_, tx| tx.send(frame.clone()).is_ok());
+    subscribers.retain(|_, outbox| outbox.try_send(frame.clone()));
 }
 
 impl DaemonState {
@@ -721,8 +722,8 @@ impl DaemonState {
     }
 
     fn send(&self, client: u64, frame: &Arc<Vec<u8>>) {
-        if let Some(tx) = self.client_outbox(client) {
-            let _ = tx.send(frame.clone());
+        if let Some(outbox) = self.client_outbox(client) {
+            let _ = outbox.try_send(frame.clone());
         }
     }
 
@@ -751,9 +752,9 @@ impl DaemonState {
     }
 
     fn alive(&self) -> usize {
-        self.all_sessions()
-            .into_iter()
-            .filter(|slot| slot.lock().status != DaemonStatus::Exited)
+        read_lock(&self.sessions)
+            .values()
+            .filter(|slot| slot.alive.load(Ordering::Relaxed))
             .count()
     }
 }
@@ -821,8 +822,16 @@ fn idle_watch(shared: &Shared, idle: Duration) {
     let mut since: Option<Instant> = None;
     loop {
         thread::sleep(tick);
+        let alive = shared.alive();
+        if shared.draining.load(Ordering::SeqCst) {
+            if alive == 0 {
+                log("draining daemon exiting cleanly (0 live sessions)");
+                std::process::exit(0);
+            }
+            continue;
+        }
         let has_clients = !read_lock(&shared.clients).is_empty();
-        let busy = has_clients || shared.alive() > 0;
+        let busy = has_clients || alive > 0;
         if busy {
             since = None;
         } else if since.get_or_insert_with(Instant::now).elapsed() >= idle {
@@ -835,9 +844,11 @@ fn idle_watch(shared: &Shared, idle: Duration) {
 
 fn serve(mut stream: UnixStream, shared: &Shared) {
     let Ok(mut out) = stream.try_clone() else { return };
-    let (tx, rx) = mpsc::channel::<Arc<Vec<u8>>>();
+    let Ok(shutdown_handle) = stream.try_clone() else { return };
+    let (tx, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(OUTBOX_CAPACITY);
+    let outbox = Outbox { tx, stream: Arc::new(shutdown_handle) };
     let client = shared.next_client.fetch_add(1, Ordering::Relaxed) + 1;
-    write_lock(&shared.clients).insert(client, tx);
+    write_lock(&shared.clients).insert(client, outbox);
     let writer = thread::Builder::new().name("acpd-write".into()).spawn(move || {
         while let Ok(frame) = rx.recv() {
             if out.write_all(&frame).is_err() {
@@ -880,7 +891,29 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
     let text = |k: &str| msg.get(k).and_then(Value::as_str);
     match text("type").unwrap_or_default() {
         "hello" => {
-            shared.reply(client, id, Ok(json!({ "version": PROTOCOL_VERSION, "pid": std::process::id() })));
+            shared.reply(
+                client,
+                id,
+                Ok(json!({
+                    "version": PROTOCOL_VERSION,
+                    "min_version": MIN_COMPATIBLE_PROTOCOL_VERSION,
+                    "pid": std::process::id(),
+                    "alive": shared.alive(),
+                    "draining": shared.draining.load(Ordering::Relaxed),
+                })),
+            );
+        }
+        "drain" => {
+            let alive = shared.alive();
+            let already = shared.draining.swap(true, Ordering::SeqCst);
+            if !already {
+                // Release the main socket/pid so a newer daemon can take over for new
+                // sessions while any live sessions here continue undisturbed until exit.
+                let _ = std::fs::remove_file(socket_path());
+                let _ = std::fs::remove_file(pid_path());
+                log(&format!("client {client} initiated drain (alive={alive})"));
+            }
+            shared.reply(client, id, Ok(json!({ "draining": true, "alive": alive })));
         }
         "list" => {
             let mut sessions: Vec<SessionSummary> =
@@ -1006,7 +1039,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                     }) {
                         Ok(frame) => {
                             if let Some(tx) = &outbox {
-                                let _ = tx.send(Arc::new(frame));
+                                let _ = tx.try_send(Arc::new(frame));
                             }
                             None
                         }
@@ -1056,7 +1089,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                     let exit_ev = AcpEvent::Exited { code: None, stderr: String::new() };
                     if let Some(frame) = encode_event_frame(&daemon_id, &exit_ev) {
                         for tx in other_subs {
-                            let _ = tx.send(frame.clone());
+                            let _ = tx.try_send(frame.clone());
                         }
                     }
                 }
@@ -1376,36 +1409,71 @@ enum PumpAction {
     DispatchSteerFallback(DaemonQueuedPrompt),
 }
 
+/// Merges adjacent high-frequency streaming events (`TextChunk`, `ThoughtChunk`,
+/// `UserChunk`, and consecutive `Usage` snapshots) while preserving strict
+/// ordering around all control, tool, permission, and turn-boundary events.
+fn coalesce_events(events: Vec<AcpEvent>) -> Vec<AcpEvent> {
+    let mut out: Vec<AcpEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        match (out.last_mut(), ev) {
+            (Some(AcpEvent::TextChunk(prev)), AcpEvent::TextChunk(next)) => prev.push_str(&next),
+            (Some(AcpEvent::ThoughtChunk(prev)), AcpEvent::ThoughtChunk(next)) => prev.push_str(&next),
+            (Some(AcpEvent::UserChunk(prev)), AcpEvent::UserChunk(next)) => prev.push_str(&next),
+            (Some(AcpEvent::Usage(prev)), AcpEvent::Usage(next)) => {
+                prev.used = next.used;
+                if next.size.is_some() {
+                    prev.size = next.size;
+                }
+            }
+            (_, ev) => out.push(ev),
+        }
+    }
+    out
+}
+
 fn spawn_event_pump(
     shared: Shared,
     daemon_id: String,
     slot: Arc<SessionSlot>,
-    mut rx: UnboundedReceiver<AcpEvent>,
+    mut rx: EventReceiver,
 ) {
     let _ = thread::Builder::new().name("acpd-pump".into()).spawn(move || {
-        while let Some(event) = rx.blocking_recv() {
-            // Pre-encode outside the session lock whenever subscribers exist so
-            // JSON serialization never extends lock hold time.
-            let pre_encoded = if slot.has_subscribers.load(Ordering::Relaxed) {
-                encode_event_frame(&daemon_id, &event)
-            } else {
-                None
-            };
-            let action = {
-                let mut s = slot.lock();
-                let action = apply_daemon_event(&mut s, &event);
-                if !s.subscribers.is_empty() {
-                    if let Some(frame) = pre_encoded.or_else(|| encode_event_frame(&daemon_id, &event)) {
-                        broadcast_to_subscribers(&mut s.subscribers, &frame);
-                        slot.sync_subscribers(&s);
+        while let Some(first) = rx.blocking_recv() {
+            let mut batch = vec![first];
+            while batch.len() < PUMP_COALESCE_MAX_BATCH {
+                match rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(_) => break,
+                }
+            }
+            let coalesced = coalesce_events(batch);
+            for event in coalesced {
+                // Pre-encode outside the session lock whenever subscribers exist so
+                // JSON serialization never extends lock hold time.
+                let pre_encoded = if slot.has_subscribers.load(Ordering::Relaxed) {
+                    encode_event_frame(&daemon_id, &event)
+                } else {
+                    None
+                };
+                let action = {
+                    let mut s = slot.lock();
+                    let action = apply_daemon_event(&mut s, &event);
+                    slot.sync_alive(&s);
+                    if !s.subscribers.is_empty() {
+                        if let Some(frame) = pre_encoded.or_else(|| encode_event_frame(&daemon_id, &event)) {
+                            broadcast_to_subscribers(&mut s.subscribers, &frame);
+                            slot.sync_subscribers(&s);
+                        }
+                    }
+                    action
+                };
+                match action {
+                    PumpAction::None => {}
+                    PumpAction::DispatchNextQueued => dispatch_next_queued(&shared, &daemon_id, &slot),
+                    PumpAction::DispatchSteerFallback(item) => {
+                        dispatch_steer_fallback(&shared, &daemon_id, &slot, item)
                     }
                 }
-                action
-            };
-            match action {
-                PumpAction::None => {}
-                PumpAction::DispatchNextQueued => dispatch_next_queued(&shared, &daemon_id, &slot),
-                PumpAction::DispatchSteerFallback(item) => dispatch_steer_fallback(&shared, &daemon_id, &slot, item),
             }
         }
     });
@@ -1637,7 +1705,7 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             s.pending_steer_fallback = None;
             PumpAction::None
         }
-        AcpEvent::QueuedPromptDispatched { .. } => PumpAction::None,
+        AcpEvent::QueuedPromptDispatched { .. } | AcpEvent::DaemonDisconnected => PumpAction::None,
     }
 }
 
@@ -1707,14 +1775,14 @@ fn dispatch_next_queued(shared: &Shared, daemon_id: &str, slot: &SessionSlot) {
 
 struct Waiting {
     reply: mpsc::Sender<Value>,
-    output: Option<UnboundedSender<AcpEvent>>,
+    output: Option<EventSender>,
 }
 
 struct Conn {
     writer: Mutex<UnixStream>,
     next_id: AtomicU64,
     waiting: Mutex<HashMap<u64, Waiting>>,
-    sessions: Mutex<HashMap<String, Vec<UnboundedSender<AcpEvent>>>>,
+    sessions: Mutex<HashMap<String, Vec<EventSender>>>,
     dead: AtomicBool,
 }
 
@@ -1737,9 +1805,15 @@ impl Conn {
             while let Ok(msg) = read_frame(&mut reader) {
                 c.dispatch(msg);
             }
-            eprintln!("rivet: lost the acp daemon; agent tabs stop updating until the next launch");
+            eprintln!("rivet: lost the acp daemon; notifying open agent tabs to reconnect");
             c.dead.store(true, Ordering::SeqCst);
             locked(&c.waiting).clear();
+            let drained: Vec<Vec<EventSender>> = locked(&c.sessions).drain().map(|(_, v)| v).collect();
+            for views in drained {
+                for tx in views {
+                    let _ = tx.try_send(AcpEvent::DaemonDisconnected);
+                }
+            }
         })?;
         Ok(conn)
     }
@@ -1764,7 +1838,7 @@ impl Conn {
         let mut sessions = locked(&self.sessions);
         if is_exit {
             for tx in sessions.remove(daemon_id).into_iter().flatten() {
-                let _ = tx.send(event.clone());
+                let _ = tx.try_send(event.clone());
             }
         } else if let Some(views) = sessions.get_mut(daemon_id) {
             let mut ev = Some(event);
@@ -1772,7 +1846,7 @@ impl Conn {
             views.retain(|tx| {
                 left -= 1;
                 let item = if left == 0 { ev.take().unwrap() } else { ev.as_ref().unwrap().clone() };
-                tx.send(item).is_ok()
+                !matches!(tx.try_send(item), Err(tokio::sync::mpsc::error::TrySendError::Closed(_)))
             });
             if views.is_empty() {
                 sessions.remove(daemon_id);
@@ -1787,7 +1861,7 @@ impl Conn {
         let _ = locked(&self.writer).write_all(&encode(msg));
     }
 
-    fn request(&self, mut msg: Value, output: Option<UnboundedSender<AcpEvent>>) -> Result<Value, String> {
+    fn request(&self, mut msg: Value, output: Option<EventSender>) -> Result<Value, String> {
         if self.dead.load(Ordering::SeqCst) {
             return Err("the acp daemon is gone".into());
         }
@@ -1820,16 +1894,60 @@ fn conn() -> io::Result<Arc<Conn>> {
     Ok(c)
 }
 
+/// Evaluates a daemon `"hello"` response against this client's supported protocol
+/// range, deciding whether to reuse, drain, replace, or keep the live daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelloDecision {
+    /// Compatible protocol version — reuse this daemon connection directly.
+    Compatible,
+    /// Incompatible version with 0 live sessions — safe to drain or SIGTERM.
+    ReplaceIdle { pid: Option<i32> },
+    /// Incompatible version with live sessions — NEVER SIGTERM; ask it to drain
+    /// (unlink main socket so a fresh daemon can start while old sessions finish).
+    DrainLive,
+}
+
+fn decide_hello(hello: &Value) -> HelloDecision {
+    let server_ver = hello["version"].as_u64().unwrap_or(0) as u32;
+    let server_min = hello["min_version"].as_u64().map_or(server_ver, |v| v as u32);
+    let compatible = server_ver >= MIN_COMPATIBLE_PROTOCOL_VERSION && PROTOCOL_VERSION >= server_min;
+    if compatible {
+        return HelloDecision::Compatible;
+    }
+    let alive = hello["alive"].as_u64().unwrap_or(0);
+    if alive > 0 {
+        HelloDecision::DrainLive
+    } else {
+        HelloDecision::ReplaceIdle { pid: hello["pid"].as_u64().map(|p| p as i32) }
+    }
+}
+
 fn connect() -> io::Result<Arc<Conn>> {
     for _ in 0..3 {
         let conn = Conn::open(dial()?)?;
         match conn.request(json!({ "type": "hello", "version": PROTOCOL_VERSION }), None) {
-            Ok(hello) if hello["version"] == PROTOCOL_VERSION => return Ok(conn),
-            Ok(hello) => {
-                if let Some(pid) = hello["pid"].as_u64() {
-                    stop_daemon(pid as i32);
+            Ok(hello) => match decide_hello(&hello) {
+                HelloDecision::Compatible => return Ok(conn),
+                HelloDecision::ReplaceIdle { pid } => {
+                    if conn.request(json!({ "type": "drain" }), None).is_err() {
+                        if let Some(pid) = pid {
+                            stop_daemon(pid);
+                        }
+                    }
                 }
-            }
+                HelloDecision::DrainLive => {
+                    // Never SIGTERM a daemon that still hosts active agent turns.
+                    // Ask it to drain (unlink main socket) so a new daemon can serve
+                    // future tabs while existing sessions finish cleanly; if it predates
+                    // `drain`, keep the connection rather than killing live sessions.
+                    if conn.request(json!({ "type": "drain" }), None).is_err() {
+                        eprintln!(
+                            "rivet: older acp daemon has live sessions and predates drain; reusing without killing sessions"
+                        );
+                        return Ok(conn);
+                    }
+                }
+            },
             Err(_) => {}
         }
     }
@@ -1921,7 +2039,7 @@ impl DaemonHandle {
         command: &str,
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
-    ) -> Result<(Self, UnboundedReceiver<AcpEvent>), String> {
+    ) -> Result<(Self, EventReceiver), String> {
         let conn = conn().map_err(|e| format!("Could not reach acp daemon: {e}"))?;
         Self::spawn_on(conn, cwd, program, args, command, mcp_servers, resume_session)
     }
@@ -1934,8 +2052,8 @@ impl DaemonHandle {
         command: &str,
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
-    ) -> Result<(Self, UnboundedReceiver<AcpEvent>), String> {
-        let (tx, rx) = unbounded_channel();
+    ) -> Result<(Self, EventReceiver), String> {
+        let (tx, rx) = event_channel();
         let reply = conn.request(
             json!({
                 "type": "spawn",
@@ -1963,7 +2081,7 @@ impl DaemonHandle {
         ))
     }
 
-    pub fn attach(daemon_id: &str) -> Result<(Self, AttachedSession, UnboundedReceiver<AcpEvent>), String> {
+    pub fn attach(daemon_id: &str) -> Result<(Self, AttachedSession, EventReceiver), String> {
         let conn = conn().map_err(|e| format!("Could not reach acp daemon: {e}"))?;
         Self::attach_on(conn, daemon_id)
     }
@@ -1971,8 +2089,8 @@ impl DaemonHandle {
     fn attach_on(
         conn: Arc<Conn>,
         daemon_id: &str,
-    ) -> Result<(Self, AttachedSession, UnboundedReceiver<AcpEvent>), String> {
-        let (tx, rx) = unbounded_channel();
+    ) -> Result<(Self, AttachedSession, EventReceiver), String> {
+        let (tx, rx) = event_channel();
         let reply = conn.request(json!({ "type": "attach", "daemon_id": daemon_id }), Some(tx))?;
         let snapshot: AttachedSession =
             serde_json::from_value(reply["snapshot"].clone()).map_err(|e| format!("Invalid attach snapshot: {e}"))?;
@@ -2173,7 +2291,7 @@ mod tests {
     use super::*;
     use tokio::sync::mpsc::error::TryRecvError;
 
-    fn next_ev(rx: &mut UnboundedReceiver<AcpEvent>) -> AcpEvent {
+    fn next_ev(rx: &mut EventReceiver) -> AcpEvent {
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             match rx.try_recv() {
@@ -3189,7 +3307,7 @@ mod tests {
         assert!(matches!(&snap[0], ReplayItem::UserPrompt { text, .. } if text == "keep this prompt"));
         match &snap[1] {
             ReplayItem::ToolCall { data } => {
-                assert!(data.output.len() <= MAX_REPLAY_TOOL_OUTPUT_BYTES + 64);
+                assert!(data.output.len() <= MAX_TOOL_OUTPUT_BYTES + 64);
                 assert!(data.output.contains("[truncated "));
             }
             other => panic!("expected ToolCall, got {other:?}"),
@@ -3231,5 +3349,98 @@ mod tests {
         assert_eq!(reply["ok"], true);
         drop(_guard_a);
         handle_a.kill();
+    }
+
+    #[test]
+    fn coalesce_events_merges_adjacent_chunks_and_preserves_boundaries() {
+        let tc = ToolCallData {
+            id: "tc1".into(),
+            title: "Run".into(),
+            name: None,
+            kind: None,
+            status: crate::acp::ToolStatus::InProgress,
+            output: String::new(),
+            raw_input: None,
+        };
+        let events = vec![
+            AcpEvent::ThoughtChunk("a".into()),
+            AcpEvent::ThoughtChunk("b".into()),
+            AcpEvent::TextChunk("hel".into()),
+            AcpEvent::TextChunk("lo".into()),
+            AcpEvent::Usage(ContextUsage { used: 100, size: Some(1000) }),
+            AcpEvent::Usage(ContextUsage { used: 200, size: None }),
+            AcpEvent::ToolCall(tc.clone()),
+            AcpEvent::TextChunk("after".into()),
+        ];
+        let out = coalesce_events(events);
+        assert_eq!(
+            out,
+            vec![
+                AcpEvent::ThoughtChunk("ab".into()),
+                AcpEvent::TextChunk("hello".into()),
+                AcpEvent::Usage(ContextUsage { used: 200, size: Some(1000) }),
+                AcpEvent::ToolCall(tc),
+                AcpEvent::TextChunk("after".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn decide_hello_never_replaces_incompatible_daemon_with_live_sessions() {
+        assert_eq!(
+            decide_hello(&json!({ "version": PROTOCOL_VERSION, "min_version": MIN_COMPATIBLE_PROTOCOL_VERSION, "alive": 2 })),
+            HelloDecision::Compatible
+        );
+        assert_eq!(
+            decide_hello(&json!({ "version": PROTOCOL_VERSION + 5, "min_version": PROTOCOL_VERSION + 5, "alive": 3, "pid": 1234 })),
+            HelloDecision::DrainLive
+        );
+        assert_eq!(
+            decide_hello(&json!({ "version": PROTOCOL_VERSION + 5, "min_version": PROTOCOL_VERSION + 5, "alive": 0, "pid": 1234 })),
+            HelloDecision::ReplaceIdle { pid: Some(1234) }
+        );
+    }
+
+    #[test]
+    fn conn_eof_notifies_subscribed_sessions_with_daemon_disconnected() {
+        let shared: Shared = Arc::new(DaemonState::default());
+        let (a, b) = UnixStream::pair().expect("unix stream pair");
+        let server_shared = shared.clone();
+        let server = thread::spawn(move || serve(b, &server_shared));
+        let conn = Conn::open(a).expect("open conn");
+
+        let mock_script = r#"
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp"}}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_disc"}}'
+                        ;;
+                esac
+            done
+        "#;
+        let (handle, mut rx) = DaemonHandle::spawn_on(
+            conn.clone(),
+            "/tmp",
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "mock",
+            Vec::new(),
+            None,
+        )
+        .expect("spawn");
+        assert!(matches!(next_ev(&mut rx), AcpEvent::Ready { .. }));
+
+        // Force socket EOF on the client side; subscriber must immediately see DaemonDisconnected.
+        let _ = locked(&conn.writer).shutdown(std::net::Shutdown::Both);
+        assert_eq!(next_ev(&mut rx), AcpEvent::DaemonDisconnected);
+
+        // Clean up daemon session.
+        if let Some(slot) = shared.get_session(handle.daemon_id()) {
+            slot.lock().client.close();
+        }
+        let _ = server.join();
     }
 }

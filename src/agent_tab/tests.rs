@@ -1706,7 +1706,7 @@ fn reattach_restores_transcript_pending_permission_queue_and_streams_live() {
     let app_owner_cell: Rc<Cell<Owner>> = Rc::new(Cell::new(Owner::detached()));
     let shell_cell: Rc<Cell<Option<Shell>>> = Rc::new(Cell::new(None));
 
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AcpEvent>();
+    let (tx, rx) = tokio::sync::mpsc::channel::<AcpEvent>(64);
     let mock_script = "while IFS= read -r _; do :; done";
     let (client, _local_rx) =
         AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), mock_script.into()], Vec::new(), None).unwrap();
@@ -1849,9 +1849,9 @@ fn reattach_restores_transcript_pending_permission_queue_and_streams_live() {
     }
 
     // Stream a live completion + daemon-dispatched queued prompt after reattach.
-    tx.send(AcpEvent::TextChunk(" — all done!".into())).unwrap();
-    tx.send(AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None }).unwrap();
-    tx.send(AcpEvent::QueuedPromptDispatched {
+    tx.try_send(AcpEvent::TextChunk(" — all done!".into())).unwrap();
+    tx.try_send(AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None }).unwrap();
+    tx.try_send(AcpEvent::QueuedPromptDispatched {
         queued_id: 501,
         text: "follow up".into(),
         attachments: None,

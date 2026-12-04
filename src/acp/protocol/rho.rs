@@ -117,7 +117,7 @@ impl HarnessAdapter for RhoAdapter {
         }));
     }
 
-    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &UnboundedSender<AcpEvent>) {
+    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender) {
         let mut resume = self.resume_session.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.read_state.lock().unwrap_or_else(|e| e.into_inner());
         handle_rho_rpc_message(client, &mut resume, msg, &mut state, tx);
@@ -219,7 +219,7 @@ pub(in crate::acp) fn handle_rho_rpc_message(
     resume_session: &mut Option<String>,
     msg: &Value,
     state: &mut RhoReadState,
-    tx: &UnboundedSender<AcpEvent>,
+    tx: &EventSender,
 ) {
     let Some(kind) = msg.get("type").and_then(Value::as_str) else {
         return;
@@ -436,7 +436,10 @@ pub(in crate::acp) fn handle_rho_rpc_message(
         "tool_call_result" => {
             let raw_call_id = msg.get("call_id").and_then(Value::as_str).unwrap_or("");
             let tool = msg.get("tool").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("tool").to_owned();
-            let output = msg.get("output").and_then(Value::as_str).unwrap_or("").to_owned();
+            let output = cap_tool_output(
+                msg.get("output").and_then(Value::as_str).unwrap_or("").to_owned(),
+                MAX_TOOL_OUTPUT_BYTES,
+            );
             let is_error = msg.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             let status = if is_error { ToolStatus::Failed } else { ToolStatus::Completed };
             if let Some(id) = state.take_tool_id(raw_call_id, &tool) {

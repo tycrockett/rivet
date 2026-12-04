@@ -330,7 +330,7 @@ impl HarnessAdapter for AcpAdapter {
         }));
     }
 
-    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &UnboundedSender<AcpEvent>) {
+    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender) {
         let mut resume = self.resume_session.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.read_state.lock().unwrap_or_else(|e| e.into_inner());
         handle_message(self, client, &self.cwd, &self.mcp_servers, &mut resume, msg, &mut state, tx);
@@ -473,7 +473,7 @@ pub(in crate::acp) fn handle_message(
     resume_session: &mut Option<String>,
     msg: &Value,
     state: &mut ReadState,
-    tx: &UnboundedSender<AcpEvent>,
+    tx: &EventSender,
 ) {
     let has_method = msg.get("method").and_then(Value::as_str);
     let has_id = msg.get("id").filter(|v| !v.is_null());
@@ -1186,7 +1186,7 @@ pub(in crate::acp) fn format_tool_content(content: Option<&Value>, raw_output: O
             }
         }
     }
-    parts.join("\n")
+    cap_tool_output(parts.join("\n"), MAX_TOOL_OUTPUT_BYTES)
 }
 
 pub(in crate::acp) fn extract_model_from_config_options(options: Option<&Value>) -> Option<String> {

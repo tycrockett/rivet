@@ -21,7 +21,7 @@ impl LocalClient {
         args: &[String],
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
-    ) -> Result<(Arc<Self>, UnboundedReceiver<AcpEvent>), String> {
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
         let resolved = resolve_invocation(program, args);
         let resolved_harness = harness_key(&resolved.bin.to_string_lossy());
         let protocol = protocol_of(&resolved.args);
@@ -50,7 +50,7 @@ impl LocalClient {
         let stderr = child.stderr.take().ok_or_else(|| "ACP child stderr unavailable".to_owned())?;
 
         let (write_tx, write_rx) = std_mpsc::channel::<String>();
-        let (event_tx, event_rx) = unbounded_channel::<AcpEvent>();
+        let (event_tx, event_rx) = event_channel();
 
         let client = Arc::new(Self {
             writer: Mutex::new(Some(write_tx)),
@@ -87,7 +87,7 @@ impl LocalClient {
                 if let Some(sig) = crate::outage::classify_stderr_line(&line) {
                     if last_notice.as_ref() != Some(&sig) {
                         last_notice = Some(sig.clone());
-                        let _ = stderr_tx.send(AcpEvent::OutageNotice(sig));
+                        let _ = stderr_tx.try_send(AcpEvent::OutageNotice(sig));
                     }
                 }
                 let mut q = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
@@ -185,7 +185,7 @@ impl LocalClient {
 fn read_loop(
     client: Arc<LocalClient>,
     stdout: std::process::ChildStdout,
-    tx: UnboundedSender<AcpEvent>,
+    tx: EventSender,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 ) {
     let reader = BufReader::new(stdout);

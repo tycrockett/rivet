@@ -256,7 +256,7 @@ done
         headers: vec![("X-Rivet-Tab".into(), "7".into())],
     };
     let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], vec![mcp], None).unwrap();
-    let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+    let next = |rx: &mut EventReceiver| {
         for _ in 0..200 {
             if let Ok(ev) = rx.try_recv() {
                 return ev;
@@ -315,7 +315,7 @@ done
 
 #[test]
 fn loads_existing_session_replays_history_and_falls_back_on_error() {
-    let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+    let next = |rx: &mut EventReceiver| {
         for _ in 0..200 {
             if let Ok(ev) = rx.try_recv() {
                 return ev;
@@ -486,7 +486,7 @@ fn extracts_modes_from_modes_or_config_options_and_updates() {
 
 #[test]
 fn switches_mode_and_falls_back_to_set_config_option() {
-    let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+    let next = |rx: &mut EventReceiver| {
         for _ in 0..200 {
             if let Ok(ev) = rx.try_recv() {
                 return ev;
@@ -765,7 +765,7 @@ done
     )
     .expect("spawn mock usage ACP");
 
-    let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+    let next = |rx: &mut EventReceiver| {
         let start = std::time::Instant::now();
         loop {
             if let Ok(ev) = rx.try_recv() {
@@ -950,7 +950,7 @@ done
     )
     .expect("spawn mock elicitation ACP");
 
-    let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+    let next = |rx: &mut EventReceiver| {
         let start = std::time::Instant::now();
         loop {
             if let Ok(ev) = rx.try_recv() {
@@ -1048,7 +1048,7 @@ done
         std::fs::set_permissions(&script, perms).unwrap();
     }
 
-    let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+    let next = |rx: &mut EventReceiver| {
         let start = std::time::Instant::now();
         loop {
             if let Ok(ev) = rx.try_recv() {
@@ -1220,7 +1220,7 @@ done
     let (client, mut rx) = AcpClient::spawn(dir.to_str().unwrap(), script.to_str().unwrap(), &[], Vec::new(), None)
         .expect("spawn mock acp cancel");
 
-    let next = |rx: &mut UnboundedReceiver<AcpEvent>| {
+    let next = |rx: &mut EventReceiver| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(ev) = rx.try_recv() {
@@ -1368,7 +1368,7 @@ fn detects_pr_tool_names_and_completed_tool_calls() {
     ));
 }
 
-fn next_steer_event(rx: &mut UnboundedReceiver<AcpEvent>) -> AcpEvent {
+fn next_steer_event(rx: &mut EventReceiver) -> AcpEvent {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match rx.try_recv() {

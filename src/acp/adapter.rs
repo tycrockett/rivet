@@ -20,5 +20,5 @@ pub(super) trait HarnessAdapter: Send + Sync {
         action: &str,
         content: Option<Value>,
     );
-    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &UnboundedSender<AcpEvent>);
+    fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender);
 }
