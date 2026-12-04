@@ -1,0 +1,1862 @@
+use super::*;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct QueuedPrompt {
+    pub(super) id: u64,
+    pub(super) text: String,
+    pub(super) attachments: Vec<Attachment>,
+    pub(super) queued_at_ms: f64,
+}
+
+
+/// Action selectable on a queued prompt row (via click or Left/Right + Enter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueAction {
+    /// Pull the queued prompt back into the composer to edit (default on Up).
+    Edit,
+    /// Non-destructive mid-turn steer (`_session/steering` or `rho` `steer`).
+    Steer,
+    /// Cancel/interrupt the running turn and dispatch this queued prompt immediately.
+    Force,
+    /// Dispatch immediately while Idle.
+    Send,
+    /// Remove the queued prompt from the queue.
+    Cancel,
+}
+
+/// Highlighted prompt target when navigating upward from the composer with arrow keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromptNav {
+    /// A queued prompt card above the composer (`action` defaults to `QueueAction::Edit`).
+    Queued { queued_id: u64, action: QueueAction },
+    /// A sent user prompt bubble in the chat transcript.
+    Sent { entry_key: u64 },
+}
+
+pub(super) fn queue_actions_for(status: AgentStatus, supports_steering: bool) -> &'static [QueueAction] {
+    match status {
+        AgentStatus::Idle => &[QueueAction::Edit, QueueAction::Send, QueueAction::Cancel],
+        AgentStatus::Running if supports_steering => {
+            &[QueueAction::Edit, QueueAction::Steer, QueueAction::Force, QueueAction::Cancel]
+        }
+        AgentStatus::Running | AgentStatus::Permission => {
+            &[QueueAction::Edit, QueueAction::Force, QueueAction::Cancel]
+        }
+        AgentStatus::Starting | AgentStatus::Exited => &[QueueAction::Edit, QueueAction::Cancel],
+    }
+}
+
+pub(super) fn resolve_queue_action(action: QueueAction, status: AgentStatus, supports_steering: bool) -> QueueAction {
+    let actions = queue_actions_for(status, supports_steering);
+    if actions.contains(&action) {
+        action
+    } else {
+        actions.first().copied().unwrap_or(QueueAction::Edit)
+    }
+}
+
+pub(super) fn selected_queue_action(
+    nav: Option<PromptNav>,
+    queued_id: u64,
+    status: AgentStatus,
+    supports_steering: bool,
+) -> Option<QueueAction> {
+    match nav {
+        Some(PromptNav::Queued { queued_id: qid, action }) if qid == queued_id => {
+            Some(resolve_queue_action(action, status, supports_steering))
+        }
+        _ => None,
+    }
+}
+
+/// Ordered list of selectable prompts from top (oldest sent prompt) to bottom
+/// (newest queued prompt immediately above the composer).
+pub(super) fn navigable_prompt_targets(live: &LiveAgent) -> Vec<PromptNav> {
+    let mut targets = live.entries.with_untracked(|entries| {
+        entries
+            .iter()
+            .filter_map(|e| match e.kind {
+                EntryKind::User { text, attachments, .. }
+                    if !text.with_untracked(String::is_empty)
+                        || !attachments.with_untracked(Vec::is_empty) =>
+                {
+                    Some(PromptNav::Sent { entry_key: e.key })
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    live.queued_prompts.with_untracked(|queued| {
+        for item in queued {
+            targets.push(PromptNav::Queued {
+                queued_id: item.id,
+                action: QueueAction::Edit,
+            });
+        }
+    });
+    targets
+}
+
+pub(super) fn has_sent_prompts_tracked(entries: Signal<Vec<ThreadEntry>>) -> bool {
+    entries.with(|list| {
+        list.iter().any(|e| match e.kind {
+            EntryKind::User { text, attachments, .. } => {
+                !text.with(String::is_empty) || !attachments.with(Vec::is_empty)
+            }
+            _ => false,
+        })
+    })
+}
+
+pub(super) fn prompt_nav_same_item(a: PromptNav, b: PromptNav) -> bool {
+    match (a, b) {
+        (PromptNav::Queued { queued_id: x, .. }, PromptNav::Queued { queued_id: y, .. }) => x == y,
+        (PromptNav::Sent { entry_key: x }, PromptNav::Sent { entry_key: y }) => x == y,
+        _ => false,
+    }
+}
+
+/// Moves prompt selection up (`delta < 0`) or down (`delta > 0`) through the
+/// vertical stack `[sent prompts (oldest..newest), queued prompts (front..back)]`.
+/// Returns `true` if a prompt remains highlighted, or `false` if navigation exited
+/// downward back into the composer.
+pub(super) fn move_prompt_nav_vertical(live: &LiveAgent, delta: isize) -> bool {
+    let targets = navigable_prompt_targets(live);
+    if targets.is_empty() {
+        live.prompt_nav.set(None);
+        return false;
+    }
+    let Some(cur) = live.prompt_nav.get_untracked() else {
+        if delta < 0 {
+            if let Some(&last) = targets.last() {
+                live.prompt_nav.set(Some(last));
+                return true;
+            }
+        }
+        return false;
+    };
+    let Some(pos) = targets.iter().position(|&t| prompt_nav_same_item(t, cur)) else {
+        if delta < 0 {
+            if let Some(&last) = targets.last() {
+                live.prompt_nav.set(Some(last));
+                return true;
+            }
+        }
+        live.prompt_nav.set(None);
+        return false;
+    };
+    if delta < 0 {
+        let next_pos = pos.saturating_sub((-delta) as usize);
+        if next_pos != pos {
+            live.prompt_nav.set(Some(targets[next_pos]));
+        }
+        true
+    } else if delta > 0 {
+        let next_pos = pos.saturating_add(delta as usize);
+        if next_pos < targets.len() {
+            live.prompt_nav.set(Some(targets[next_pos]));
+            true
+        } else {
+            live.prompt_nav.set(None);
+            false
+        }
+    } else {
+        true
+    }
+}
+
+pub(super) fn move_queue_action(live: &LiveAgent, delta: isize) {
+    let Some(PromptNav::Queued { queued_id, action }) = live.prompt_nav.get_untracked() else {
+        return;
+    };
+    if !live.queued_prompts.with_untracked(|q| q.iter().any(|i| i.id == queued_id)) {
+        live.prompt_nav.set(None);
+        return;
+    }
+    let actions = queue_actions_for(live.status.get_untracked(), live.supports_steering.get_untracked());
+    if actions.is_empty() {
+        return;
+    }
+    let resolved = resolve_queue_action(action, live.status.get_untracked(), live.supports_steering.get_untracked());
+    let cur = actions.iter().position(|&a| a == resolved).unwrap_or(0);
+    let n = actions.len();
+    let next = if delta >= 0 {
+        (cur + delta as usize) % n
+    } else {
+        (cur + n - ((-delta) as usize % n)) % n
+    };
+    live.prompt_nav.set(Some(PromptNav::Queued {
+        queued_id,
+        action: actions[next],
+    }));
+}
+
+pub(super) fn activate_prompt_nav(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(nav) = live.prompt_nav.get_untracked() else {
+        return;
+    };
+    match nav {
+        PromptNav::Sent { entry_key } => {
+            live.prompt_nav.set(None);
+            pull_sent_prompt_to_draft(shell, id, live, entry_key);
+        }
+        PromptNav::Queued { queued_id, action } => {
+            if !live.queued_prompts.with_untracked(|q| q.iter().any(|item| item.id == queued_id)) {
+                live.prompt_nav.set(None);
+                return;
+            }
+            let resolved = resolve_queue_action(
+                action,
+                live.status.get_untracked(),
+                live.supports_steering.get_untracked(),
+            );
+            match resolved {
+                QueueAction::Edit => {
+                    live.prompt_nav.set(None);
+                    pull_queued_prompt_to_draft(live, queued_id, true);
+                }
+                QueueAction::Steer => {
+                    force_dispatch_queued(shell, id, live, queued_id, QueueForceMode::Steer);
+                    live.prompt_nav.set(None);
+                }
+                QueueAction::Force => {
+                    force_dispatch_queued(shell, id, live, queued_id, QueueForceMode::Interrupt);
+                    live.prompt_nav.set(None);
+                }
+                QueueAction::Send => {
+                    dispatch_queued_prompt(shell, id, live, Some(queued_id));
+                    live.prompt_nav.set(None);
+                }
+                QueueAction::Cancel => {
+                    let next_queued = live.queued_prompts.with_untracked(|q| {
+                        let pos = q.iter().position(|item| item.id == queued_id)?;
+                        if pos + 1 < q.len() {
+                            Some(q[pos + 1].id)
+                        } else if pos > 0 {
+                            Some(q[pos - 1].id)
+                        } else {
+                            None
+                        }
+                    });
+                    remove_queued_prompt(live, queued_id);
+                    if let Some(next_id) = next_queued {
+                        live.prompt_nav.set(Some(PromptNav::Queued {
+                            queued_id: next_id,
+                            action: QueueAction::Edit,
+                        }));
+                    } else {
+                        live.prompt_nav.set(None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn load_prompt_into_composer(live: &LiveAgent, text: String, attachments: Vec<Attachment>) {
+    let next_img = attachments
+        .iter()
+        .filter(|a| matches!(a.kind, AttachmentKind::Image { .. }))
+        .count() as u32
+        + 1;
+    set_composer_plain_text(live, text, true);
+    live.attachments.set(attachments);
+    live.next_image_num.set(next_img);
+}
+
+pub(super) fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64, allow_replace: bool) -> bool {
+    if !allow_replace {
+        let composer_empty = composer_is_empty_untracked(live)
+            && live.attachments.with_untracked(Vec::is_empty);
+        if !composer_empty {
+            return false;
+        }
+    }
+    let mut pulled = None;
+    live.queued_prompts.update(|q| {
+        if let Some(pos) = q.iter().position(|item| item.id == queued_id) {
+            pulled = Some(q.remove(pos));
+        }
+    });
+    let Some(item) = pulled else {
+        return false;
+    };
+    clear_nav_if_queued_removed(live, item.id);
+    if let Some(client) = live.client() {
+        client.remove_queued_prompt(item.id);
+    }
+    load_prompt_into_composer(live, item.text, item.attachments);
+    true
+}
+
+pub(super) fn pull_sent_prompt_to_draft(shell: Shell, id: u64, live: &LiveAgent, entry_key: u64) -> bool {
+    let mut found = None;
+    live.entries.update(|entries| {
+        let mut rev_index = 0usize;
+        let mut target_pos = None;
+        for (pos, e) in entries.iter().enumerate().rev() {
+            if matches!(e.kind, EntryKind::User { .. }) {
+                if e.key == entry_key {
+                    target_pos = Some((pos, rev_index));
+                    break;
+                }
+                rev_index += 1;
+            }
+        }
+        let Some((pos, rev_idx)) = target_pos else {
+            return;
+        };
+        let removed = entries.remove(pos);
+        if let EntryKind::User { text, attachments, .. } = removed.kind {
+            let body = text.get_untracked();
+            let cloned_attachments = attachments
+                .get_untracked()
+                .into_iter()
+                .map(|mut a| {
+                    a.id = next_key();
+                    a
+                })
+                .collect::<Vec<_>>();
+            found = Some((rev_idx, body, cloned_attachments));
+        }
+    });
+    let Some((rev_index, text, attachments)) = found else {
+        return false;
+    };
+    if matches!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: k }) if k == entry_key) {
+        live.prompt_nav.set(None);
+    }
+    if let Some(client) = live.client() {
+        client.remove_user_prompt(rev_index, &text);
+    }
+    let last_prompt = live.entries.with_untracked(|list| {
+        list.iter().rev().find_map(|e| match e.kind {
+            EntryKind::User { text, .. } => text.with_untracked(|s| prompt_preview(s)),
+            _ => None,
+        })
+    });
+    shell.update_agent(id, |a| a.prompt = last_prompt);
+    load_prompt_into_composer(live, text, attachments);
+    true
+}
+
+pub(super) fn dispatch_queued_prompt(shell: Shell, id: u64, live: &LiveAgent, queued_id: Option<u64>) -> bool {
+    if live.status.get_untracked() != AgentStatus::Idle {
+        return false;
+    }
+    if live.queued_prompts.with_untracked(Vec::is_empty) {
+        return false;
+    }
+    let mut next = None;
+    live.queued_prompts.update(|q| {
+        let pos = match queued_id {
+            Some(qid) => q.iter().position(|item| item.id == qid),
+            None => (!q.is_empty()).then_some(0),
+        };
+        if let Some(pos) = pos {
+            next = Some(q.remove(pos));
+        }
+    });
+    let Some(item) = next else {
+        return false;
+    };
+    clear_nav_if_queued_removed(live, item.id);
+    if let Some(client) = live.client() {
+        client.remove_queued_prompt(item.id);
+    }
+    send_prompt_with_attachments(shell, id, &item.text, item.attachments).is_ok()
+}
+
+pub(super) fn dispatch_next_queued(shell: Shell, id: u64, live: &LiveAgent) -> bool {
+    dispatch_queued_prompt(shell, id, live, None)
+}
+
+/// Immediately pushes a queued prompt using the requested `mode`:
+/// - `Idle`: dispatches it as a normal prompt.
+/// - `QueueForceMode::Steer` while `Running` on a steering-capable harness (`omp acp`, `rho --mode rpc`):
+///   injects it mid-turn via `_session/steering` / `steer` without aborting the turn.
+/// - `QueueForceMode::Interrupt` (or `Permission` / non-steering harness like `agy acp`):
+///   cancels the active turn / pending prompt and dispatches the queued prompt as
+///   soon as the turn settles.
+pub(super) fn force_dispatch_queued(shell: Shell, id: u64, live: &LiveAgent, queued_id: u64, mode: QueueForceMode) {
+    let status = live.status.get_untracked();
+    if matches!(status, AgentStatus::Starting | AgentStatus::Exited) {
+        return;
+    }
+    let Some(client) = live.client() else {
+        return;
+    };
+    if client.is_daemon() {
+        let is_steer =
+            mode == QueueForceMode::Steer && status == AgentStatus::Running && live.supports_steering.get_untracked();
+        if !is_steer && matches!(status, AgentStatus::Running | AgentStatus::Permission) {
+            settle_running_tools(live, ToolStatus::Cancelled);
+            clear_pending_permissions(live);
+            clear_pending_elicitations(live, true);
+        }
+        if let Err(e) = client.force_queued_prompt(queued_id, mode) {
+            live.error.set(Some(e));
+        }
+        return;
+    }
+
+    // Local-client fallback (direct subprocess or tests).
+    match status {
+        AgentStatus::Idle => {
+            let mut target = None;
+            live.queued_prompts.update(|q| {
+                let pos = if queued_id == 0 {
+                    (!q.is_empty()).then_some(0)
+                } else {
+                    q.iter().position(|item| item.id == queued_id)
+                };
+                if let Some(pos) = pos {
+                    target = Some(q.remove(pos));
+                }
+            });
+            if let Some(item) = target {
+                clear_nav_if_queued_removed(live, item.id);
+                let _ = send_prompt_with_attachments(shell, id, &item.text, item.attachments);
+            }
+        }
+        AgentStatus::Running if mode == QueueForceMode::Steer && client.supports_steering() => {
+            let mut target = None;
+            live.queued_prompts.update(|q| {
+                let pos = if queued_id == 0 {
+                    (!q.is_empty()).then_some(0)
+                } else {
+                    q.iter().position(|item| item.id == queued_id)
+                };
+                if let Some(pos) = pos {
+                    target = Some(q.remove(pos));
+                }
+            });
+            let Some(item) = target else { return };
+            clear_nav_if_queued_removed(live, item.id);
+            let blocks = build_prompt_blocks(&item.text, &item.attachments);
+            live.error.set(None);
+            live.follow_tail.set(true);
+            finish_assistant(live);
+            let preview = prompt_preview(&item.text);
+            let (body, attached, animate_in) = live.owner.run(|| {
+                (
+                    signal(item.text.clone()),
+                    signal(item.attachments.clone()),
+                    signal(Some(nsh_core::time::unix_ms())),
+                )
+            });
+            live.entries.update(|list| {
+                list.push(ThreadEntry {
+                    key: next_key(),
+                    kind: EntryKind::User { text: body, attachments: attached, animate_in },
+                });
+            });
+            if let Some(p) = preview {
+                shell.update_agent(id, |a| a.prompt = Some(p));
+            }
+            live.local_steering_in_flight.borrow_mut().push_back(item);
+            if let Err(e) = client.steer_prompt_blocks(&blocks) {
+                live.local_steering_in_flight.borrow_mut().pop_back();
+                live.error.set(Some(e));
+            }
+        }
+        AgentStatus::Running | AgentStatus::Permission => {
+            live.queued_prompts.update(|q| {
+                if let Some(pos) = q.iter().position(|item| item.id == queued_id) {
+                    if pos != 0 {
+                        let moved = q.remove(pos);
+                        q.insert(0, moved);
+                    }
+                }
+            });
+            live.force_dispatch_on_cancel.set(true);
+            cancel_turn_inner(shell, id, live, true);
+        }
+        AgentStatus::Starting | AgentStatus::Exited => {}
+    }
+}
+
+pub(super) fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, attachments: Vec<Attachment>) -> Result<(), String> {
+    let live = SESSIONS.with(|s| s.borrow().get(&id).cloned()).ok_or_else(|| "Agent session is closed".to_owned())?;
+    match live.status.get_untracked() {
+        AgentStatus::Idle => {}
+        AgentStatus::Starting => return Err("Agent session is still starting".into()),
+        AgentStatus::Running => return Err("Agent session is currently busy".into()),
+        AgentStatus::Permission => return Err("Agent session is waiting on a permission prompt".into()),
+        AgentStatus::Exited => return Err("Agent session has exited".into()),
+    }
+    let display_text = text.trim().to_owned();
+    if display_text.is_empty() && attachments.is_empty() {
+        return Err("Prompt text is empty".into());
+    }
+    let client = live.client().ok_or_else(|| "Agent connection unavailable".to_owned())?;
+    let blocks = build_prompt_blocks(&display_text, &attachments);
+    let attachments_json = serialize_attachments(&attachments);
+    live.error.set(None);
+    touch_model_activity(&live, true);
+    clear_pending_permissions(&live);
+    clear_pending_elicitations(&live, true);
+    live.turn_had_ask_tool.set(false);
+    live.turn_had_elicitation.set(false);
+    live.turn_pr_refreshed.set(false);
+    *live.pending_ask_input.borrow_mut() = None;
+    live.follow_tail.set(true);
+    finish_assistant(&live);
+    let preview = prompt_preview(&display_text);
+    let (body, attached, animate_in) = live.owner.run(|| {
+        (
+            signal(display_text.clone()),
+            signal(attachments),
+            signal(Some(nsh_core::time::unix_ms())),
+        )
+    });
+    live.entries.update(|list| {
+        list.push(ThreadEntry {
+            key: next_key(),
+            kind: EntryKind::User { text: body, attachments: attached, animate_in },
+        });
+    });
+    live.status.set(AgentStatus::Running);
+    shell.update_agent(id, |a| {
+        a.status = AgentStatus::Running;
+        if preview.is_some() {
+            a.prompt = preview;
+        }
+    });
+    if let Err(e) = client.send_prompt(&display_text, attachments_json, &blocks) {
+        live.error.set(Some(e.clone()));
+        live.status.set(AgentStatus::Idle);
+        shell.update_agent(id, |a| a.status = AgentStatus::Idle);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Closes tab `id`'s ACP subprocess and drops its state.
+
+pub(super) fn refresh_parked_count_async(live: LiveAgent) {
+    let cwd = live.cwd.clone();
+    let count_sig = live.parked_count;
+    spawn(async move {
+        let count = git::off_thread(move || {
+            let path = parked_queue::queue_file_for_cwd(&cwd);
+            parked_queue::read_items(&path).len()
+        })
+        .await;
+        count_sig.set(count);
+    });
+}
+
+pub(super) fn walk_session_ids(shell: Shell, id: u64) -> (Option<String>, Option<String>) {
+    shell
+        .agent(id)
+        .map(|tab| (tab.session_id, tab.daemon_session_id))
+        .unwrap_or((None, None))
+}
+
+pub(super) fn persist_active_walk(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(state) = live.parked_walk.get_untracked() else {
+        return;
+    };
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    parked_queue::save_walk(key, &state, true);
+    live.paused_walk_badge.set(None);
+}
+
+pub(super) fn pause_active_walk(shell: Shell, id: u64, live: &LiveAgent) {
+    let Some(state) = live.parked_walk.get_untracked() else {
+        return;
+    };
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    parked_queue::save_walk(key, &state, false);
+    live.parked_walk.set(None);
+    live.paused_walk_badge.set(state.badge_progress());
+}
+
+/// Restores a persisted `@rivet/q` walk for tab `id`'s session.
+/// When `replace_existing` is true (e.g., switching sessions via `@rivet/resume`),
+/// replaces any open walk with the target session's active walk (or `None`).
+pub(super) fn restore_persisted_walk(shell: Shell, id: u64, live: &LiveAgent, replace_existing: bool) {
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    if !replace_existing && live.parked_walk.with_untracked(Option::is_some) {
+        persist_active_walk(shell, id, live);
+        return;
+    }
+    match parked_queue::load_session_walk(key) {
+        Some(saved) if saved.active => {
+            parked_queue::rebind_session_walk(key);
+            live.parked_walk.set(Some(saved.state));
+            live.paused_walk_badge.set(None);
+        }
+        Some(saved) => {
+            parked_queue::rebind_session_walk(key);
+            if replace_existing {
+                live.parked_walk.set(None);
+            }
+            live.paused_walk_badge.set(saved.state.badge_progress());
+        }
+        None => {
+            if replace_existing {
+                live.parked_walk.set(None);
+            }
+            live.paused_walk_badge.set(None);
+        }
+    }
+}
+
+pub(super) fn other_active_walk_sessions(shell: Shell, id: u64) -> Vec<(Option<String>, Option<String>)> {
+    let active_ids: Vec<u64> = SESSIONS.with(|s| {
+        s.borrow()
+            .iter()
+            .filter_map(|(&tab_id, live)| {
+                (tab_id != id && live.parked_walk.with_untracked(Option::is_some)).then_some(tab_id)
+            })
+            .collect()
+    });
+    if active_ids.is_empty() {
+        return Vec::new();
+    }
+    shell.agents.with_untracked(|agents| {
+        agents
+            .iter()
+            .filter(|a| active_ids.contains(&a.id))
+            .map(|a| (a.session_id.clone(), a.daemon_session_id.clone()))
+            .collect()
+    })
+}
+
+pub(super) fn resume_parked_walk(shell: Shell, id: u64, live: &LiveAgent) {
+    if live.parked_walk.with_untracked(Option::is_some) {
+        live.parked_overlay.set(None);
+        return;
+    }
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    let excluded = other_active_walk_sessions(shell, id);
+    let Some(mut resumed) = parked_queue::load_resumable_walk(key, &excluded) else {
+        live.parked_overlay
+            .set(Some(ParkedOverlay::Notice("No walk to resume.".into())));
+        return;
+    };
+    resumed.state.last_sent_cursor = None;
+    if !resumed.same_session {
+        resumed.state.from_paste = true;
+    }
+    if !resumed.state.has_unanswered() {
+        resumed.state.expanded = true;
+    }
+    live.parked_overlay.set(None);
+    live.paused_walk_badge.set(None);
+    live.parked_walk.set(Some(resumed.state));
+    persist_active_walk(shell, id, live);
+}
+
+pub(super) fn dismiss_paused_walk(shell: Shell, id: u64, live: &LiveAgent) {
+    let (sid, did) = walk_session_ids(shell, id);
+    let key = WalkSessionKey {
+        session_id: sid.as_deref(),
+        daemon_session_id: did.as_deref(),
+        cwd: &live.cwd,
+    };
+    parked_queue::delete_session_walk(key);
+    live.paused_walk_badge.set(None);
+}
+
+pub(super) fn latest_walk_source(live: &LiveAgent) -> Option<String> {
+    live.entries.with_untracked(|entries| {
+        entries
+            .iter()
+            .rev()
+            .find_map(|e| match e.kind {
+                EntryKind::Assistant { text, .. } => {
+                    let t = text.get_untracked();
+                    (!t.trim().is_empty()).then_some(t)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                entries.iter().rev().find_map(|e| match e.kind {
+                    EntryKind::User { text, .. } => {
+                        let t = text.get_untracked();
+                        (!t.trim().is_empty()).then_some(t)
+                    }
+                    _ => None,
+                })
+            })
+    })
+}
+
+pub(super) fn open_parked_list(live: &LiveAgent) {
+    let path = parked_queue::queue_file_for_cwd(&live.cwd);
+    let items = parked_queue::read_items(&path);
+    live.parked_count.set(items.len());
+    if items.is_empty() {
+        live.parked_overlay.set(Some(ParkedOverlay::Notice("Queue empty.".into())));
+    } else {
+        live.parked_overlay.set(Some(ParkedOverlay::List { items }));
+    }
+}
+
+pub(super) fn toggle_parked_list(live: &LiveAgent) {
+    let showing_list = live
+        .parked_overlay
+        .with_untracked(|o| matches!(o, Some(ParkedOverlay::List { .. })));
+    if showing_list {
+        live.parked_overlay.set(None);
+    } else {
+        open_parked_list(live);
+    }
+}
+
+pub(super) fn remove_parked_item(live: &LiveAgent, index: usize) {
+    let path = parked_queue::queue_file_for_cwd(&live.cwd);
+    match parked_queue::remove_item_at(&path, index) {
+        Ok(items) => {
+            live.parked_count.set(items.len());
+            if items.is_empty() {
+                live.parked_overlay.set(None);
+            } else {
+                live.parked_overlay.set(Some(ParkedOverlay::List { items }));
+            }
+        }
+        Err(err) => live.error.set(Some(err)),
+    }
+}
+
+pub(super) fn confirm_clear_parked(live: &LiveAgent) {
+    let path = parked_queue::queue_file_for_cwd(&live.cwd);
+    match parked_queue::clear_file(&path) {
+        Ok(()) => {
+            live.parked_count.set(0);
+            live.parked_overlay.set(Some(ParkedOverlay::Notice("Queue cleared.".into())));
+        }
+        Err(err) => live.error.set(Some(err)),
+    }
+}
+
+pub(super) fn start_parked_plan(shell: Shell, id: u64, live: &LiveAgent) {
+    pause_active_walk(shell, id, live);
+    live.parked_overlay.set(None);
+    if live.status.get_untracked() == AgentStatus::Exited {
+        live.parked_overlay
+            .set(Some(ParkedOverlay::Notice("Session exited — cannot plan queue.".into())));
+        return;
+    }
+    let path = parked_queue::queue_file_for_cwd(&live.cwd);
+    let items = parked_queue::read_items(&path);
+    live.parked_count.set(items.len());
+    if items.is_empty() {
+        live.parked_overlay.set(Some(ParkedOverlay::Notice("Queue empty.".into())));
+        return;
+    }
+    let plan_mode_id = live.modes.with_untracked(|m| {
+        m.as_ref().and_then(|sm| {
+            sm.available
+                .iter()
+                .find(|opt| opt.id.eq_ignore_ascii_case("plan") || opt.name.eq_ignore_ascii_case("plan"))
+                .map(|opt| opt.id.clone())
+        })
+    });
+    let in_plan_mode = if let Some(mode_id) = plan_mode_id {
+        set_mode(live, &mode_id);
+        true
+    } else {
+        false
+    };
+    let prompt = parked_queue::build_plan_prompt(&items, in_plan_mode);
+    *live.pending_queue_clear.borrow_mut() = Some(path);
+    let status = live.status.get_untracked();
+    let direct_send = status == AgentStatus::Idle;
+    live.submit_pulse.update(|(n, direct)| {
+        *n = n.wrapping_add(1);
+        *direct = direct_send;
+    });
+    if direct_send {
+        if send_prompt_with_attachments(shell, id, &prompt, Vec::new()).is_err() {
+            live.pending_queue_clear.borrow_mut().take();
+        }
+    } else {
+        enqueue_prompt(live, prompt, Vec::new());
+    }
+}
+
+pub(super) fn try_handle_parked_command(shell: Shell, id: u64, live: &LiveAgent, attachments: &[Attachment]) -> bool {
+    if attachments.iter().any(Attachment::shows_in_strip) {
+        return false;
+    }
+    let Some(plain) = composer_single_plain_text(live) else {
+        return false;
+    };
+    let expanded = expand_link_tags(&plain, attachments);
+    let in_walk = live.parked_walk.with_untracked(Option::is_some);
+    let Some(cmd) = parked_queue::parse_command(&expanded, in_walk) else {
+        return false;
+    };
+    clear_composer(live, true);
+    if !attachments.is_empty() {
+        live.attachments.set(Vec::new());
+    }
+    match cmd {
+        QCommand::Walk { pasted } => {
+            if pasted.is_none() && in_walk {
+                live.parked_overlay.set(None);
+                live.parked_walk.update(|w| {
+                    if let Some(state) = w.as_mut() {
+                        state.expanded = !state.expanded;
+                    }
+                });
+                persist_active_walk(shell, id, live);
+                return true;
+            }
+            let from_paste = pasted.is_some();
+            let source = pasted.or_else(|| latest_walk_source(live));
+            let items = source
+                .as_deref()
+                .map(parked_queue::split_walk_items)
+                .unwrap_or_default();
+            if items.is_empty() {
+                open_parked_list(live);
+            } else {
+                live.parked_overlay.set(None);
+                live.paused_walk_badge.set(None);
+                live.parked_walk.set(Some(WalkState::new(items, from_paste)));
+                persist_active_walk(shell, id, live);
+            }
+        }
+        QCommand::List => {
+            open_parked_list(live);
+        }
+        QCommand::Clear => {
+            let path = parked_queue::queue_file_for_cwd(&live.cwd);
+            let count = parked_queue::read_items(&path).len();
+            live.parked_count.set(count);
+            if count == 0 {
+                live.parked_overlay.set(Some(ParkedOverlay::Notice("Queue empty.".into())));
+            } else {
+                live.parked_overlay.set(Some(ParkedOverlay::ConfirmClear { count }));
+            }
+        }
+        QCommand::Resume => {
+            resume_parked_walk(shell, id, live);
+        }
+        QCommand::Plan => {
+            start_parked_plan(shell, id, live);
+        }
+        QCommand::Add(desc) => {
+            let walk_item = live
+                .parked_walk
+                .with_untracked(|w| w.as_ref().and_then(|s| s.current().map(|i| i.raw.clone())));
+            let ctx = parked_queue::harvest_walk_context(&desc, walk_item.as_deref());
+            let path = parked_queue::queue_file_for_cwd(&live.cwd);
+            if let Err(err) = parked_queue::append_item(&path, &desc, ctx.as_deref()) {
+                live.error.set(Some(err));
+                return true;
+            }
+            live.parked_count.set(parked_queue::read_items(&path).len());
+            if in_walk {
+                let mut done_count = None;
+                live.parked_walk.update(|w| {
+                    if let Some(state) = w.as_mut() {
+                        done_count = state.record_and_advance(WalkAnswer::Queued(desc.clone()));
+                    }
+                });
+                if let Some(n) = done_count {
+                    pause_active_walk(shell, id, live);
+                    live.parked_overlay
+                        .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
+                } else {
+                    persist_active_walk(shell, id, live);
+                    live.parked_overlay.set(None);
+                }
+            } else {
+                live.parked_overlay
+                    .set(Some(ParkedOverlay::Notice(format!("Queued: {desc}"))));
+            }
+        }
+        QCommand::WalkQueueCurrent => {
+            let walk_item = live
+                .parked_walk
+                .with_untracked(|w| w.as_ref().and_then(|s| s.current().map(|i| i.raw.clone())));
+            let Some((desc, ctx)) = walk_item.as_deref().and_then(parked_queue::walk_item_to_entry) else {
+                return true;
+            };
+            let path = parked_queue::queue_file_for_cwd(&live.cwd);
+            if let Err(err) = parked_queue::append_item(&path, &desc, ctx.as_deref()) {
+                live.error.set(Some(err));
+                return true;
+            }
+            live.parked_count.set(parked_queue::read_items(&path).len());
+            let mut done_count = None;
+            live.parked_walk.update(|w| {
+                if let Some(state) = w.as_mut() {
+                    done_count = state.record_and_advance(WalkAnswer::Queued(desc.clone()));
+                }
+            });
+            if let Some(n) = done_count {
+                pause_active_walk(shell, id, live);
+                live.parked_overlay
+                    .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
+            } else {
+                persist_active_walk(shell, id, live);
+                live.parked_overlay.set(None);
+            }
+        }
+        QCommand::WalkSkip => {
+            let mut done_count = None;
+            live.parked_walk.update(|w| {
+                if let Some(state) = w.as_mut() {
+                    done_count = state.record_and_advance(WalkAnswer::Skipped);
+                }
+            });
+            if let Some(n) = done_count {
+                pause_active_walk(shell, id, live);
+                live.parked_overlay
+                    .set(Some(ParkedOverlay::Notice(format!("Done — {n} queued."))));
+            } else {
+                persist_active_walk(shell, id, live);
+                live.parked_overlay.set(None);
+            }
+        }
+        QCommand::WalkEnd => {
+            pause_active_walk(shell, id, live);
+            live.parked_overlay.set(None);
+        }
+    }
+    true
+}
+
+
+/// Compact stack of 1-line cards above the composer showing queued prompts while
+/// a turn (or startup) is running, matching the composer's width, radius, and
+/// background. Each row is selectable with Up/Down (Enter pulls it into the
+/// composer to edit; Left/Right cycles Edit / Steer / Force / Send / Cancel).
+pub(super) fn queued_prompt_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
+    let queued = live.queued_prompts;
+    let prompt_nav = live.prompt_nav;
+    let status = live.status;
+    let supports_steering = live.supports_steering;
+
+    when(
+        move || !queued.with(Vec::is_empty),
+        move || {
+            let live_row = live.clone();
+            view().w_full().gap(px(6.0)).child(each(
+                move || queued.get(),
+                |item| item.id,
+                move |item_sig, idx_sig| {
+                    let initial = item_sig.get_untracked();
+                    let item_id = initial.id;
+                    let animate = should_animate_prompt(
+                        Some(initial.queued_at_ms),
+                        nsh_core::time::unix_ms(),
+                        reduce_motion(),
+                    );
+                    let live_edit = live_row.clone();
+                    let live_edit_btn = live_row.clone();
+                    let live_send = live_row.clone();
+                    let live_steer = live_row.clone();
+                    let live_force = live_row.clone();
+                    let live_remove = live_row.clone();
+                    let selected = move || {
+                        selected_queue_action(prompt_nav.get(), item_id, status.get(), supports_steering.get())
+                    };
+                    let row_selected = move || selected().is_some();
+
+                    let card = view()
+                        .relative()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(RADIUS))
+                        .px_3()
+                        .py(px(8.0))
+                        .bg(rgba(0x00000059))
+                        .border_1()
+                        .border_color(move || {
+                            if row_selected() {
+                                Hsla::from(rgb(theme::current().vars.accent)).opacity(0.75)
+                            } else {
+                                rgba(0x00000000).into()
+                            }
+                        })
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(RADIUS))
+                                .bg(move || {
+                                    if selected() == Some(QueueAction::Edit) {
+                                        Hsla::from(rgb(theme::current().vars.accent)).opacity(0.11)
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    }
+                                })
+                                .pointer_events(PointerEvents::None),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let was_selected = matches!(
+                                        prompt_nav.get_untracked(),
+                                        Some(PromptNav::Queued { queued_id, .. }) if queued_id == item_id
+                                    );
+                                    prompt_nav.set(None);
+                                    pull_queued_prompt_to_draft(&live_edit, item_id, was_selected);
+                                })
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .bg(rgba(0xffffff24))
+                                        .child(
+                                            text("↳")
+                                                .flex_shrink_0()
+                                                .text_size(px(10.0))
+                                                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                let count = queued.with(Vec::len);
+                                                if count <= 1 {
+                                                    SharedString::from("Queued")
+                                                } else {
+                                                    let pos = idx_sig.get() + 1;
+                                                    SharedString::from(format!("Queued · {pos}/{count}"))
+                                                }
+                                            })
+                                            .number_of_lines(1)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .tabular_nums()
+                                            .text_color(muted()),
+                                        ),
+                                )
+                                .child(
+                                    text(move || {
+                                        let item = item_sig.get();
+                                        SharedString::from(queued_prompt_preview(&item.text, &item.attachments))
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .number_of_lines(1)
+                                    .font_family(terminals::font_family())
+                                    .text_size(move || px(shell.font_size_tracked()))
+                                    .text_color(rgb(FG)),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(when(row_selected, move || {
+                                    let live_edit_btn = live_edit_btn.clone();
+                                    let is_sel = move || selected() == Some(QueueAction::Edit);
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .h(px(22.0))
+                                        .px_2()
+                                        .rounded_full()
+                                        .bg(move || {
+                                            if is_sel() {
+                                                Hsla::from(rgb(theme::current().vars.accent))
+                                            } else {
+                                                rgba(0xffffff14).into()
+                                            }
+                                        })
+                                        .hover(move |s| {
+                                            if is_sel() {
+                                                s.bg(Hsla::from(rgb(theme::current().vars.accent)))
+                                            } else {
+                                                s.bg(rgba(0xffffff24))
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .on_press(move || {
+                                            prompt_nav.set(None);
+                                            pull_queued_prompt_to_draft(&live_edit_btn, item_id, true);
+                                        })
+                                        .child(
+                                            text("↵ Edit")
+                                                .number_of_lines(1)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    if is_sel() {
+                                                        Hsla::from(rgb(theme::current().xterm.background))
+                                                    } else {
+                                                        Hsla::from(rgb(FG))
+                                                    }
+                                                }),
+                                        )
+                                }))
+                                .child(when(
+                                    move || status.get() == AgentStatus::Idle,
+                                    move || {
+                                        let live_send = live_send.clone();
+                                        let is_sel = move || selected() == Some(QueueAction::Send);
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_1()
+                                            .h(px(22.0))
+                                            .px(move || if row_selected() { px(8.0) } else { px(0.0) })
+                                            .min_w(px(22.0))
+                                            .rounded_full()
+                                            .bg(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(theme::current().vars.accent))
+                                                } else {
+                                                    Hsla::from(rgb(FG))
+                                                }
+                                            })
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                prompt_nav.set(None);
+                                                dispatch_queued_prompt(shell, id, &live_send, Some(item_id));
+                                            })
+                                            .child(
+                                                text(move || {
+                                                    if row_selected() {
+                                                        SharedString::from("↑ Send")
+                                                    } else {
+                                                        SharedString::from("↑")
+                                                    }
+                                                })
+                                                .number_of_lines(1)
+                                                .text_size(move || if row_selected() { px(10.0) } else { px(12.0) })
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(move || rgb(theme::current().xterm.background)),
+                                            )
+                                    },
+                                ))
+                                .child(when(
+                                    move || status.get() == AgentStatus::Running && supports_steering.get(),
+                                    move || {
+                                        let live_steer = live_steer.clone();
+                                        let is_sel = move || selected() == Some(QueueAction::Steer);
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .rounded_full()
+                                            .bg(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(theme::current().vars.accent))
+                                                } else {
+                                                    Hsla::from(rgb(theme::current().vars.accent)).opacity(0.20)
+                                                }
+                                            })
+                                            .hover(move |s| {
+                                                if is_sel() {
+                                                    s.bg(Hsla::from(rgb(theme::current().vars.accent)))
+                                                } else {
+                                                    s.bg(Hsla::from(rgb(theme::current().vars.accent)).opacity(0.34))
+                                                }
+                                            })
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                prompt_nav.set(None);
+                                                force_dispatch_queued(
+                                                    shell,
+                                                    id,
+                                                    &live_steer,
+                                                    item_id,
+                                                    QueueForceMode::Steer,
+                                                );
+                                            })
+                                            .child(
+                                                text("↑")
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            Hsla::from(rgb(theme::current().xterm.background))
+                                                        } else {
+                                                            Hsla::from(rgb(theme::current().vars.accent))
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                text("Steer")
+                                                    .number_of_lines(1)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            Hsla::from(rgb(theme::current().xterm.background))
+                                                        } else {
+                                                            Hsla::from(rgb(FG))
+                                                        }
+                                                    }),
+                                            )
+                                    },
+                                ))
+                                .child(when(
+                                    move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission),
+                                    move || {
+                                        let live_force = live_force.clone();
+                                        let is_sel = move || selected() == Some(QueueAction::Force);
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .rounded_full()
+                                            .bg(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(FG))
+                                                } else {
+                                                    rgba(0xffffff1f).into()
+                                                }
+                                            })
+                                            .hover(move |s| {
+                                                if is_sel() {
+                                                    s.bg(rgb(FG))
+                                                } else {
+                                                    s.bg(rgba(0xffffff33))
+                                                }
+                                            })
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                prompt_nav.set(None);
+                                                force_dispatch_queued(
+                                                    shell,
+                                                    id,
+                                                    &live_force,
+                                                    item_id,
+                                                    QueueForceMode::Interrupt,
+                                                );
+                                            })
+                                            .child(
+                                                text("↑")
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            Hsla::from(rgb(theme::current().xterm.background))
+                                                        } else {
+                                                            Hsla::from(rgb(FG))
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                text("Force")
+                                                    .number_of_lines(1)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        if is_sel() {
+                                                            Hsla::from(rgb(theme::current().xterm.background))
+                                                        } else {
+                                                            Hsla::from(rgb(FG))
+                                                        }
+                                                    }),
+                                            )
+                                    },
+                                ))
+                                .child({
+                                    let is_sel = move || selected() == Some(QueueAction::Cancel);
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1()
+                                        .h(px(22.0))
+                                        .min_w(px(22.0))
+                                        .px(move || if row_selected() { px(8.0) } else { px(0.0) })
+                                        .rounded_full()
+                                        .bg(move || {
+                                            if is_sel() {
+                                                error_tone()
+                                            } else if row_selected() {
+                                                rgba(0xffffff14).into()
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            if is_sel() {
+                                                s.bg(error_tone())
+                                            } else {
+                                                s.bg(rgba(0xffffff1f))
+                                            }
+                                        })
+                                        .on_press(move || {
+                                            remove_queued_prompt(&live_remove, item_id);
+                                        })
+                                        .child(
+                                            text(move || {
+                                                if row_selected() {
+                                                    SharedString::from("× Cancel")
+                                                } else {
+                                                    SharedString::from("×")
+                                                }
+                                            })
+                                            .number_of_lines(1)
+                                            .text_size(move || if row_selected() { px(10.0) } else { px(13.0) })
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if is_sel() {
+                                                    Hsla::from(rgb(FG))
+                                                } else {
+                                                    muted().into()
+                                                }
+                                            }),
+                                        )
+                                }),
+                        );
+
+                    if animate {
+                        let progress = animated_value(0.0);
+                        let offset_y = progress.interpolate(&[0.0, 1.0], &[QUEUE_ENTER_OFFSET_Y, 0.0]);
+                        let scale = progress.interpolate(&[0.0, 1.0], &[0.98, 1.0]);
+                        let _ = progress.timing(1.0, QUEUE_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+                        cleanup(move || progress.stop());
+                        card.bind_opacity(&progress)
+                            .bind_translate_y(&offset_y)
+                            .bind_scale(&scale)
+                    } else {
+                        card
+                    }
+                },
+            ))
+        },
+    )
+}
+
+
+pub(super) fn walk_action_badge(action: WalkDraftAction) -> View {
+    let (label, tone) = match action {
+        WalkDraftAction::Enqueue { has_note: true } => ("enqueue note", rgb(theme::current().vars.info)),
+        WalkDraftAction::Enqueue { has_note: false } => ("enqueue as-is", rgb(theme::current().vars.info)),
+        WalkDraftAction::Skip { is_next: true } => ("next", warning()),
+        WalkDraftAction::Skip { is_next: false } => ("skip", warning()),
+        WalkDraftAction::Plan => ("plan queue", success()),
+        WalkDraftAction::End => ("end walk", muted()),
+    };
+    view()
+        .flex_shrink_0()
+        .rounded_full()
+        .px_2()
+        .py(px(2.0))
+        .bg(Rgba { a: 0.18, ..tone })
+        .border_1()
+        .border_color(Rgba { a: 0.42, ..tone })
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tone),
+        )
+}
+
+pub(super) fn walk_action_button(action: WalkDraftAction, on_submit: Rc<dyn Fn()>) -> View {
+    match action {
+        WalkDraftAction::End => view()
+            .flex_shrink_0()
+            .h(px(32.0))
+            .px_3()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(rgba(0xffffff26))
+            .border_1()
+            .border_color(rgba(0xffffff3d))
+            .cursor_pointer()
+            .on_press(move || on_submit())
+            .child(
+                text("End walk")
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(FG)),
+            ),
+        _ => {
+            let (label, tone) = match action {
+                WalkDraftAction::Enqueue { .. } => ("+ Enqueue", rgb(theme::current().vars.info)),
+                WalkDraftAction::Skip { is_next: true } => ("Next →", warning()),
+                WalkDraftAction::Skip { is_next: false } => ("Skip →", warning()),
+                WalkDraftAction::Plan => ("Plan →", success()),
+                WalkDraftAction::End => unreachable!(),
+            };
+            view()
+                .flex_shrink_0()
+                .h(px(32.0))
+                .px_3()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(tone)
+                .cursor_pointer()
+                .on_press(move || on_submit())
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || rgb(theme::current().xterm.background)),
+                )
+        }
+    }
+}
+
+/// Floating dark composer box + semantic block cards + inline attachments
+/// + circular send/stop button + Bolt block caret matching `src/hub/palette/`.
+pub(super) fn parked_queue_header(
+    shell: Shell,
+    id: u64,
+    live: LiveAgent,
+    walk_action: Memo<Option<WalkDraftAction>>,
+) -> impl IntoElement {
+    let walk_sig = live.parked_walk;
+    let overlay_sig = live.parked_overlay;
+    let cwd = live.cwd.clone();
+
+    dynamic(move || {
+        if let Some(overlay) = overlay_sig.get() {
+            let el: AnyElement = match overlay {
+                ParkedOverlay::Notice(msg) => view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px(px(10.0))
+                    .pt(px(6.0))
+                    .pb(px(2.0))
+                    .cursor_pointer()
+                    .on_press(move || overlay_sig.set(None))
+                    .child(
+                        text(msg)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(muted()),
+                    )
+                    .into_element(),
+                ParkedOverlay::ConfirmClear { count } => {
+                    let live_clear = live.clone();
+                    let noun = if count == 1 { "item" } else { "items" };
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px(px(10.0))
+                        .pt(px(6.0))
+                        .pb(px(4.0))
+                        .child(
+                            text(format!("Clear {count} queued {noun}?"))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(rgb(FG)),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .flex_shrink_0()
+                                .child(
+                                    view()
+                                        .cursor_pointer()
+                                        .on_press(move || confirm_clear_parked(&live_clear))
+                                        .child(
+                                            text("clear")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(error_tone()),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .cursor_pointer()
+                                        .on_press(move || overlay_sig.set(None))
+                                        .child(text("cancel").text_size(px(12.0)).text_color(muted())),
+                                ),
+                        )
+                        .into_element()
+                }
+                ParkedOverlay::List { items } => {
+                    let live_plan = live.clone();
+                    let live_resume = live.clone();
+                    let can_resume_walk =
+                        walk_sig.with(Option::is_none) && live.paused_walk_badge.with(Option::is_some);
+                    let count = items.len();
+                    let mut list = view().w_full().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).gap(px(8.0));
+                    let mut actions = view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .flex_shrink_0();
+                    if can_resume_walk {
+                        actions = actions.child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || resume_parked_walk(shell, id, &live_resume))
+                                .child(
+                                    text("resume")
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted()),
+                                ),
+                        );
+                    }
+                    actions = actions
+                        .child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || start_parked_plan(shell, id, &live_plan))
+                                .child(
+                                    text("plan")
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted()),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    overlay_sig.set(Some(ParkedOverlay::ConfirmClear { count }))
+                                })
+                                .child(text("clear").text_size(px(11.5)).text_color(faint())),
+                        )
+                        .child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || overlay_sig.set(None))
+                                .child(text("×").text_size(px(13.0)).text_color(faint())),
+                        );
+                    list = list.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                text(format!("{count} queued"))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(faint()),
+                            )
+                            .child(actions),
+                    );
+                    for (idx, item) in items.into_iter().enumerate() {
+                        let live_rm = live.clone();
+                        let mut item_col = view().w_full().gap(px(2.0)).child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    text(format!("{}.", idx + 1))
+                                        .w(px(20.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(faint()),
+                                )
+                                .child(
+                                    text(item.description.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(FG)),
+                                )
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .cursor_pointer()
+                                        .on_press(move || remove_parked_item(&live_rm, idx))
+                                        .child(text("×").text_size(px(12.0)).text_color(faint())),
+                                ),
+                        );
+                        if let Some(ctx) = item.display_context() {
+                            let target = item
+                                .context_ref
+                                .as_deref()
+                                .and_then(|r| parse_file_target(r, &cwd));
+                            if let Some((path, line, col)) = target {
+                                let cwd_open = cwd.clone();
+                                item_col = item_col.child(
+                                    view()
+                                        .w_full()
+                                        .pl(px(28.0))
+                                        .cursor_pointer()
+                                        .on_press(move || open_file_in_rivet(shell, &cwd_open, &path, line, col))
+                                        .child(
+                                            text(ctx)
+                                                .text_size(px(11.5))
+                                                .line_height(px(16.0))
+                                                .text_color(muted()),
+                                        ),
+                                );
+                            } else {
+                                item_col = item_col.child(
+                                    view().w_full().pl(px(28.0)).child(
+                                        text(ctx)
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.0))
+                                            .text_color(muted()),
+                                    ),
+                                );
+                            }
+                        }
+                        list = list.child(item_col);
+                    }
+                    scroll().w_full().max_h(px(260.0)).child(list).into_element()
+                }
+                ParkedOverlay::Sessions { items } => {
+                    let now = nsh_core::time::unix_ms() as u64;
+                    let mut list = view().w_full().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).gap(px(2.0));
+                    list = list.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pb(px(4.0))
+                            .child(
+                                text("Resume a session")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(faint()),
+                            )
+                            .child(
+                                view()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .on_press(move || overlay_sig.set(None))
+                                    .child(text("×").text_size(px(13.0)).text_color(faint())),
+                            ),
+                    );
+                    for session in items {
+                        let live_pick = live.clone();
+                        let title = session
+                            .title
+                            .unwrap_or_else(|| format!("Untitled · {}", session.session_id.get(..8).unwrap_or(&session.session_id)));
+                        let age = session
+                            .updated_at_ms
+                            .map(|t| format!("{} ago", crate::sidebar::format_age(now.saturating_sub(t))))
+                            .unwrap_or_default();
+                        let sid = session.session_id;
+                        list = list.child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_baseline()
+                                .gap_2()
+                                .py(px(3.0))
+                                .cursor_pointer()
+                                .on_press(move || reload_session(shell, id, &live_pick, Some(sid.clone())))
+                                .child(
+                                    text(title)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(FG)),
+                                )
+                                .child(
+                                    text(age)
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(faint()),
+                                ),
+                        );
+                    }
+                    scroll().w_full().max_h(px(260.0)).child(list).into_element()
+                }
+            };
+            return Some(el);
+        }
+
+        let walk = walk_sig.get()?;
+        let total = walk.items.len();
+        if total == 0 {
+            return None;
+        }
+        let pending_action = walk_action.get();
+        let dimming_skip = matches!(pending_action, Some(WalkDraftAction::Skip { .. }));
+
+        if !walk.expanded {
+            let idx = walk.cursor.min(total - 1);
+            let item = &walk.items[idx];
+            let mut header_row = view()
+                .w_full()
+                .flex_row()
+                .items_baseline()
+                .gap_2()
+                .child(
+                    text(format!("{}/{total}", idx + 1))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(faint()),
+                )
+                .child(
+                    text(item.raw.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .text_color(if dimming_skip { muted() } else { rgb(FG) }),
+                );
+            if let Some(action) = pending_action {
+                header_row = header_row.child(walk_action_badge(action));
+            }
+            let live_expand = live.clone();
+            let mut body = view()
+                .w_full()
+                .px(px(10.0))
+                .pt(px(6.0))
+                .pb(px(4.0))
+                .gap(px(4.0))
+                .cursor_pointer()
+                .on_press(move || {
+                    walk_sig.update(|w| {
+                        if let Some(state) = w.as_mut() {
+                            state.expanded = true;
+                        }
+                    });
+                    persist_active_walk(shell, id, &live_expand);
+                })
+                .child(header_row);
+            if let Some(ans) = item.answer.as_ref() {
+                body = body.child(walk_answer_line(ans));
+            }
+            return Some(body.into_element());
+        }
+
+        let mut list = view().w_full().px(px(10.0)).pt(px(6.0)).pb(px(4.0)).gap(px(10.0));
+        for (idx, item) in walk.items.iter().enumerate() {
+            let is_current = idx == walk.cursor;
+            let is_skipped = matches!(item.answer, Some(WalkAnswer::Skipped));
+            let mut item_row = view()
+                .w_full()
+                .flex_row()
+                .items_baseline()
+                .gap_2()
+                .child(
+                    text(format!("{}/{total}", idx + 1))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(if is_current { FontWeight::BOLD } else { FontWeight::NORMAL })
+                        .text_color(if is_current { muted() } else { faint() }),
+                )
+                .child(
+                    text(item.raw.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(if is_current { px(13.0) } else { px(12.5) })
+                        .line_height(if is_current { px(19.0) } else { px(18.0) })
+                        .font_weight(if is_current { FontWeight::BOLD } else { FontWeight::NORMAL })
+                        .text_color(if is_current {
+                            if dimming_skip { muted() } else { rgb(FG) }
+                        } else if is_skipped {
+                            faint()
+                        } else {
+                            muted()
+                        }),
+                );
+            if is_current {
+                if let Some(action) = pending_action {
+                    item_row = item_row.child(walk_action_badge(action));
+                }
+            }
+            let live_click = live.clone();
+            let mut row = view()
+                .w_full()
+                .gap(px(3.0))
+                .cursor_pointer()
+                .on_press(move || {
+                    walk_sig.update(|w| {
+                        if let Some(state) = w.as_mut() {
+                            if state.cursor == idx {
+                                state.expanded = false;
+                            } else {
+                                state.cursor = idx;
+                            }
+                        }
+                    });
+                    persist_active_walk(shell, id, &live_click);
+                })
+                .child(item_row);
+            if let Some(ans) = item.answer.as_ref() {
+                row = row.child(walk_answer_line(ans));
+            }
+            list = list.child(row);
+        }
+        Some(scroll().w_full().max_h(px(260.0)).child(list).into_element())
+    })
+}
+
+pub(super) fn walk_answer_line(answer: &WalkAnswer) -> View {
+    match answer {
+        WalkAnswer::Queued(desc) => view().w_full().pl(px(28.0)).child(
+            text(desc.clone())
+                .text_size(px(12.0))
+                .line_height(px(17.0))
+                .text_color(muted()),
+        ),
+        WalkAnswer::Skipped => view().w_full().pl(px(28.0)).child(
+            text("skipped")
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(faint()),
+        ),
+    }
+}
+
+

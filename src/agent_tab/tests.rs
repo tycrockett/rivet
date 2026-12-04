@@ -1,0 +1,7359 @@
+use super::*;
+
+#[test]
+fn linkifies_backtick_and_bare_workspace_files_and_skips_code_blocks() {
+    let cwd = env!("CARGO_MANIFEST_DIR");
+    let md = "Updated `src/agent_tab/mod.rs:42` and Cargo.toml, kept `not_a_file` inline.\n```rust\n// Cargo.toml inside fence\n```\n";
+    let linked = linkify_files(md, cwd);
+    assert!(linked.contains("[src/agent_tab/mod.rs:42](rivet-file://"), "got: {linked}");
+    assert!(linked.contains("?line=42)"), "got: {linked}");
+    assert!(linked.contains("[Cargo.toml](rivet-file://"), "got: {linked}");
+    assert!(linked.contains("kept `not_a_file` inline"), "got: {linked}");
+    assert!(linked.contains("// Cargo.toml inside fence"), "got: {linked}");
+    assert!(!linked.contains("// [Cargo.toml]"), "got: {linked}");
+}
+
+#[test]
+fn roundtrips_encoded_file_urls_with_spaces_and_line_col() {
+    let p = PathBuf::from("/tmp/my folder/file (1).rs");
+    let url = encode_file_url(&p, Some(12), Some(4));
+    assert_eq!(decode_file_url(&url), Some((p, Some(12), Some(4))));
+}
+
+#[test]
+fn parses_data_uri_and_removes_tags_cleanly() {
+    assert_eq!(
+        parse_data_uri("data:image/png;base64,iVBORw=="),
+        Some(("image/png".into(), "iVBORw==".into()))
+    );
+    assert_eq!(parse_data_uri("https://example.com/a.png"), None);
+
+    let mut d = "Look at [Image #1] please".to_owned();
+    remove_tag_from_draft(&mut d, "[Image #1]");
+    assert_eq!(d, "Look at please");
+
+    let mut d2 = "hello".to_owned();
+    insert_tag_at_end(&mut d2, "[Note: handoff]");
+    assert_eq!(d2, "hello [Note: handoff] ");
+    remove_tag_from_draft(&mut d2, "[Note: handoff]");
+    assert_eq!(d2, "hello");
+}
+
+#[test]
+fn builds_prompt_blocks_for_notes_and_images() {
+    let note = Attachment {
+        id: 1,
+        tag: "[Note: design]".into(),
+        kind: AttachmentKind::Note { name: "design".into(), content: "Design details here".into() },
+    };
+    let img = Attachment {
+        id: 2,
+        tag: "[Image #1]".into(),
+        kind: AttachmentKind::Image {
+            preview_url: "data:image/png;base64,AAAA".into(),
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+        },
+    };
+    let blocks = build_prompt_blocks("Review [Note: design] and [Image #1]", &[note.clone(), img]);
+    assert_eq!(blocks.len(), 2);
+    assert!(matches!(&blocks[0], PromptBlock::Text(t) if t.contains("Design details here")));
+    assert!(matches!(&blocks[1], PromptBlock::Image { mime_type, data } if mime_type == "image/png" && data == "AAAA"));
+
+    // Standalone note expands verbatim.
+    let solo = build_prompt_blocks("[Note: design]", &[note]);
+    assert_eq!(solo, vec![PromptBlock::Text("Design details here".into())]);
+}
+
+#[test]
+fn slash_autocomplete_ranks_exact_then_prefix_then_contains_and_stops_at_space() {
+    let cmds = vec![
+        SlashCommand { name: "model".into(), description: "Show current model".into(), hint: None },
+        SlashCommand { name: "modelpreset".into(), description: "Manage model presets".into(), hint: Some("[name]".into()) },
+        SlashCommand { name: "switch".into(), description: "Switch model for session".into(), hint: Some("[model]".into()) },
+    ];
+    let m = slash_suggestions("/mo", 3, &cmds, false).unwrap();
+    assert_eq!(m.from, 0);
+    assert_eq!(m.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["model", "modelpreset", "switch"]);
+    assert_eq!(m.items[0].insert, "/model");
+    assert_eq!(m.items[1].insert, "/modelpreset ");
+
+    let exact = slash_suggestions("/model", 6, &cmds, false).unwrap();
+    assert_eq!(exact.items[0].name, "model");
+
+    // Once a space follows the command name, autocomplete closes.
+    assert!(slash_suggestions("/model foo", 10, &cmds, false).is_none());
+    assert!(slash_suggestions("hello /model", 12, &cmds, false).is_none());
+}
+
+#[test]
+fn follow_tail_clears_on_scroll_up_and_resumes_at_bottom() {
+    // Small upward nudge from the bottom immediately disengages auto-scroll.
+    assert!(!next_follow_tail(true, 395.0, 400.0, 1000.0, 600.0));
+    // Staying at the top keeps auto-scroll off.
+    assert!(!next_follow_tail(false, 0.0, 0.0, 1000.0, 600.0));
+    // Jumping away from the bottom (e.g. scrollbar click before prev_y updated) disengages.
+    assert!(!next_follow_tail(true, 100.0, 0.0, 1000.0, 600.0));
+    // Scrolling back down to within TAIL_SLOP of bottom re-engages.
+    assert!(next_follow_tail(false, 385.0, 350.0, 1000.0, 600.0));
+    // Rubber-band overscroll past bottom springing back to max_y preserves follow_tail.
+    assert!(next_follow_tail(true, 410.0, 425.0, 1000.0, 600.0));
+    assert!(next_follow_tail(true, 400.0, 410.0, 1000.0, 600.0));
+    // Content shorter than viewport stays pinned.
+    assert!(next_follow_tail(false, 0.0, 0.0, 400.0, 600.0));
+}
+
+#[test]
+fn scroll_to_bottom_shows_only_when_scrollable_below() {
+    // Unmeasured viewport or content never shows the button.
+    assert!(!can_scroll_down(0.0, 0.0, 600.0));
+    assert!(!can_scroll_down(0.0, 1000.0, 0.0));
+    // Content that fits inside the viewport has nothing to scroll down to.
+    assert!(!can_scroll_down(0.0, 400.0, 600.0));
+    assert!(!can_scroll_down(0.0, 600.0, 600.0));
+    // Sitting at or within sub-pixel threshold of the bottom hides the button.
+    assert!(!can_scroll_down(400.0, 1000.0, 600.0));
+    assert!(!can_scroll_down(397.0, 1000.0, 600.0));
+    assert!(!can_scroll_down(410.0, 1000.0, 600.0));
+    // Any meaningful scrollable space below shows the button.
+    assert!(can_scroll_down(395.0, 1000.0, 600.0));
+    assert!(can_scroll_down(0.0, 1000.0, 600.0));
+}
+
+#[test]
+fn sticky_prompt_floats_only_after_scrolling_past_last_prompt() {
+    // Short first prompt at top padding (y=16, h=38): does not float at scroll 0 or before reaching STICKY_TOP.
+    assert!(!should_float_prompt(0.0, 16.0, 38.0));
+    assert!(!should_float_prompt(7.5, 16.0, 38.0));
+    // Latches seamlessly once scrolled to y - STICKY_TOP (8px) and stays floating beyond it.
+    assert!(should_float_prompt(8.0, 16.0, 38.0));
+    assert!(should_float_prompt(450.0, 16.0, 38.0));
+
+    // Later prompt further down the thread (y=900, h=38): scrolling above it never floats it.
+    assert!(!should_float_prompt(400.0, 900.0, 38.0));
+    assert!(!should_float_prompt(891.5, 900.0, 38.0));
+    assert!(should_float_prompt(892.0, 900.0, 38.0));
+    assert!(should_float_prompt(1400.0, 900.0, 38.0));
+
+    // Tall multi-line prompt (y=900, h=200): lets user read through the full prompt before floating.
+    assert!(!should_float_prompt(950.0, 900.0, 200.0));
+    assert!(!should_float_prompt(1027.0, 900.0, 200.0));
+    assert!(should_float_prompt(1028.0, 900.0, 200.0));
+
+    // Unmeasured prompt never floats.
+    assert!(!should_float_prompt(500.0, 16.0, 0.0));
+}
+
+#[test]
+fn dot_wave_shader_compiles_with_expected_uniforms_and_active_states() {
+    let compiled = Shader::compile(DOT_WAVE_WGSL).expect("dot-wave WGSL should compile and validate");
+    assert!(!compiled.animated(), "dot-wave clock should be driven by animated phase uniform for cooldown");
+
+    let names: Vec<&str> = compiled.uniforms().iter().map(|u| u.name.as_ref()).collect();
+    assert_eq!(names, vec!["fg", "accent", "info", "intensity", "phase"]);
+
+    let mut warnings = Vec::new();
+    let values = vec![
+        (Arc::from("fg"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0xd8ddf0)))),
+        (Arc::from("accent"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0x5b61ee)))),
+        (Arc::from("info"), nsh_core::shader::UniformValue::from(Hsla::from(rgb(0x6fa17b)))),
+        (Arc::from("intensity"), nsh_core::shader::UniformValue::from(1.0_f32)),
+        (Arc::from("phase"), nsh_core::shader::UniformValue::from(123.4_f32)),
+    ];
+    let _layer = nsh_core::shader::ShaderLayer::new(compiled, &values, &mut warnings);
+    assert!(warnings.is_empty(), "unexpected uniform warnings: {warnings:?}");
+
+    // Total load animation lasts exactly 3 seconds.
+    assert!((WAVE_TOTAL_MS - 3000.0).abs() < 0.01);
+
+    // Warm-up accelerates from 0 to WAVE_CRUISE_SPEED with C1 continuity.
+    let (warm_delta, warm_easing) = wave_phase_segment(0.0, WAVE_CRUISE_SPEED, WAVE_WARMUP_MS);
+    assert!((warm_delta - 0.5 * WAVE_CRUISE_SPEED * (WAVE_WARMUP_MS / 1000.0)).abs() < 0.01);
+    assert!(matches!(warm_easing, Easing::Bezier(_, y1, _, y2) if y1.abs() < 0.001 && (y2 - 1.0 / 3.0).abs() < 0.001));
+
+    // Cooldown decelerates from WAVE_CRUISE_SPEED to 0 with C1 continuity.
+    let (cool_delta, cool_easing) = wave_phase_segment(WAVE_CRUISE_SPEED, 0.0, WAVE_COOLDOWN_MS);
+    assert!((cool_delta - 0.5 * WAVE_CRUISE_SPEED * (WAVE_COOLDOWN_MS / 1000.0)).abs() < 0.01);
+    assert!(matches!(cool_easing, Easing::Bezier(_, y1, _, y2) if (y1 - 2.0 / 3.0).abs() < 0.001 && (y2 - 1.0).abs() < 0.001));
+
+    // Plays once on initial load, even if ACP already reached Idle right after start.
+    let played = Cell::new(false);
+    assert!(should_play_load_wave(AgentStatus::Starting, &played, 1000.0, 1020.0));
+    assert!(!should_play_load_wave(AgentStatus::Starting, &played, 1000.0, 1050.0));
+
+    let fast_ready = Cell::new(false);
+    assert!(should_play_load_wave(AgentStatus::Idle, &fast_ready, 1000.0, 1100.0));
+    assert!(!should_play_load_wave(AgentStatus::Idle, &fast_ready, 1000.0, 1150.0));
+
+    // Does not play for stale background tabs or failed spawns.
+    let stale = Cell::new(false);
+    assert!(!should_play_load_wave(AgentStatus::Idle, &stale, 1000.0, 10_000.0));
+    let exited = Cell::new(false);
+    assert!(!should_play_load_wave(AgentStatus::Exited, &exited, 1000.0, 1010.0));
+}
+
+#[test]
+fn resolves_friendly_agent_names_from_harness_and_acp_info() {
+    assert_eq!(friendly_agent_name(None, "agy"), "Antigravity");
+    assert_eq!(friendly_agent_name(Some("Antigravity ACP Server"), "agy"), "Antigravity");
+    assert_eq!(friendly_agent_name(None, "omp"), "Oh My Pi");
+    assert_eq!(friendly_agent_name(Some("omp"), "omp"), "Oh My Pi");
+    assert_eq!(friendly_agent_name(Some("Claude Code"), "claude-code-acp"), "Claude");
+    assert_eq!(friendly_agent_name(None, "opencode"), "OpenCode");
+    assert_eq!(friendly_agent_name(Some("Custom Bot ACP Server"), "custom"), "Custom Bot");
+    assert_eq!(friendly_agent_name(None, "myagent-acp"), "Myagent");
+
+    assert_ne!(agent_chip_palette("Antigravity"), agent_chip_palette("Oh My Pi"));
+    assert_ne!(agent_chip_palette("Oh My Pi"), agent_chip_palette("Claude"));
+    assert_eq!(agent_chip_palette("Custom Bot"), agent_chip_palette("custom bot"));
+}
+
+fn make_perm(
+    title: &str,
+    name: Option<&str>,
+    kind: Option<&str>,
+    diffs: Vec<PermissionDiff>,
+    raw_input: Option<serde_json::Value>,
+) -> PermissionRequest {
+    let detail = raw_input.as_ref().and_then(|v| serde_json::to_string_pretty(v).ok());
+    PermissionRequest {
+        request_id: serde_json::json!(1),
+        tool_call_id: None,
+        title: title.into(),
+        name: name.map(str::to_owned),
+        kind: kind.map(str::to_owned),
+        locations: Vec::new(),
+        diffs,
+        raw_input,
+        detail,
+        options: vec![
+            PermissionOption { option_id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { option_id: "deny".into(), name: "Deny".into(), kind: "reject_once".into() },
+        ],
+    }
+}
+
+#[test]
+fn describes_edit_file_permission_as_clean_diff_instead_of_raw_json() {
+    let cwd = "/Users/crockettty/.p/rivet";
+    let req = make_perm(
+        "File src/agent_tab.rs",
+        None,
+        None,
+        Vec::new(),
+        Some(serde_json::json!({
+            "Path": "/Users/crockettty/.p/rivet/src/agent_tab.rs",
+            "Target": "fn foo() {\n    let x = 1;\n    println!(\"{x}\");\n}",
+            "Replacement": "fn foo() {\n    let x = 2;\n    let y = 3;\n    println!(\"{x} {y}\");\n}"
+        })),
+    );
+    let vm = describe_permission(&req, cwd);
+    assert_eq!(vm.action_label, "Edit file");
+    assert_eq!(vm.target.as_deref(), Some("src/agent_tab.rs"));
+    assert_eq!(
+        vm.badges,
+        vec![
+            PermissionBadge { label: "+3".into(), tone: PermissionBadgeTone::Added },
+            PermissionBadge { label: "-2".into(), tone: PermissionBadgeTone::Removed },
+        ]
+    );
+    let PermissionBody::Diff(rows) = vm.body else {
+        panic!("expected Diff body, got {:?}", vm.body);
+    };
+    assert!(rows.contains(&DiffRow::Context("fn foo() {".into())));
+    assert!(rows.contains(&DiffRow::Removed("    let x = 1;".into())));
+    assert!(rows.contains(&DiffRow::Added("    let x = 2;".into())));
+    assert!(rows.contains(&DiffRow::Added("    let y = 3;".into())));
+}
+
+#[test]
+fn describes_run_command_permission_with_summary_and_sandbox_warning() {
+    let cwd = "/Users/crockettty/.p/rivet";
+    let req = make_perm(
+        "run_command",
+        Some("run_command"),
+        Some("execute"),
+        Vec::new(),
+        Some(serde_json::json!({
+            "CommandLine": "cargo test --lib",
+            "toolSummary": "Unit test execution",
+            "BypassSandbox": true,
+            "WaitMsBeforeAsync": 5000
+        })),
+    );
+    let vm = describe_permission(&req, cwd);
+    assert_eq!(vm.action_label, "Run command");
+    assert_eq!(vm.target.as_deref(), Some("Unit test execution"));
+    assert_eq!(
+        vm.badges,
+        vec![PermissionBadge { label: "Outside sandbox".into(), tone: PermissionBadgeTone::Danger }]
+    );
+    assert_eq!(
+        vm.body,
+        PermissionBody::Command { command: "cargo test --lib".into(), cwd: None }
+    );
+}
+
+#[test]
+fn describes_write_read_and_generic_permissions_cleanly() {
+    let cwd = "/repo";
+
+    // Write / append file
+    let write_req = make_perm(
+        "File notes.md",
+        Some("write_file"),
+        Some("edit"),
+        Vec::new(),
+        Some(serde_json::json!({
+            "Path": "/repo/notes.md",
+            "Content": "line 1\nline 2\n",
+            "Append": true
+        })),
+    );
+    let write_vm = describe_permission(&write_req, cwd);
+    assert_eq!(write_vm.action_label, "Append to file");
+    assert_eq!(write_vm.target.as_deref(), Some("notes.md"));
+    assert_eq!(
+        write_vm.badges,
+        vec![PermissionBadge { label: "2 lines".into(), tone: PermissionBadgeTone::Muted }]
+    );
+    assert_eq!(
+        write_vm.body,
+        PermissionBody::FilePreview {
+            lines: vec!["line 1".into(), "line 2".into()],
+            total_lines: 2,
+            is_addition: true,
+        }
+    );
+
+    // Read file has compact header and no noisy JSON body
+    let read_req = make_perm(
+        "File src/lib.rs",
+        Some("read_file"),
+        Some("read"),
+        Vec::new(),
+        Some(serde_json::json!({
+            "Path": "/repo/src/lib.rs",
+            "StartLine": 10,
+            "EndLine": 50
+        })),
+    );
+    let read_vm = describe_permission(&read_req, cwd);
+    assert_eq!(read_vm.action_label, "Read file");
+    assert_eq!(read_vm.target.as_deref(), Some("src/lib.rs"));
+    assert_eq!(
+        read_vm.badges,
+        vec![PermissionBadge { label: "lines 10–50".into(), tone: PermissionBadgeTone::Muted }]
+    );
+    assert_eq!(read_vm.body, PermissionBody::None);
+
+    // Generic MCP tool renders clean key-value fields
+    let mcp_req = make_perm(
+        "mcp__rivet__notes_save",
+        Some("mcp__rivet__notes_save"),
+        None,
+        Vec::new(),
+        Some(serde_json::json!({
+            "noteName": "todo",
+            "content": "first line\nsecond line"
+        })),
+    );
+    let mcp_vm = describe_permission(&mcp_req, cwd);
+    assert_eq!(mcp_vm.action_label, "MCP tool");
+    assert_eq!(mcp_vm.target.as_deref(), Some("Rivet · Notes save"));
+    assert_eq!(
+        mcp_vm.body,
+        PermissionBody::Fields(vec![
+            ("Note name".into(), "todo".into()),
+            ("Content".into(), "first line\nsecond line".into()),
+        ])
+    );
+}
+
+#[test]
+fn parses_mcp_tool_names_across_delimiter_conventions() {
+    let linear_single = parse_mcp_tool_name("mcp__linear_save_issue").expect("parsed");
+    assert_eq!(linear_single.server.as_deref(), Some("Linear"));
+    assert_eq!(linear_single.action, "Save issue");
+
+    let linear_double = parse_mcp_tool_name("mcp__linear__save_issue").expect("parsed");
+    assert_eq!(linear_double.server.as_deref(), Some("Linear"));
+    assert_eq!(linear_double.action, "Save issue");
+
+    let slack_dedup = parse_mcp_tool_name("mcp_slack_slack_read_channel").expect("parsed");
+    assert_eq!(slack_dedup.server.as_deref(), Some("Slack"));
+    assert_eq!(slack_dedup.action, "Read channel");
+
+    let github = parse_mcp_tool_name("mcp__github__create_pull_request").expect("parsed");
+    assert_eq!(github.server.as_deref(), Some("GitHub"));
+    assert_eq!(github.action, "Create pull request");
+
+    let gdrive = parse_mcp_tool_name("mcp:google-drive:upload_file").expect("parsed");
+    assert_eq!(gdrive.server.as_deref(), Some("Google Drive"));
+    assert_eq!(gdrive.action, "Upload file");
+
+    let bare = parse_mcp_tool_name("mcp__list_issues").expect("parsed");
+    assert_eq!(bare.server, None);
+    assert_eq!(bare.action, "List issues");
+
+    assert!(parse_mcp_tool_name("run_command").is_none());
+}
+
+#[test]
+fn parses_mcp_question_with_relaxed_multiline_json_patch_into_clean_diff() {
+    let message = concat!(
+        "Allow tool: mcp__linear_save_issue\n",
+        "Arguments:\n",
+        "{\n",
+        "  \"id\": \"MEM-1596\",\n",
+        "  \"patch\": [\n",
+        "    {\n",
+        "      \"op\": \"replace\",\n",
+        "      \"old_string\": \"\n",
+        "      - [ ] `buf build` and `cargo check` succeed with generated Protobuf + ProtoJSON types for both packages.\n",
+        "      - [ ] Contracts contain zero vendor-specific fields (no service IDs) and distinguish `INCONCLUSIVE`/`UNSPECIFIED` from `CLEAN`/`UNLOCKED`.\n",
+        "      - [ ] All `Re-orient` checks still pass after the change.\n",
+        "      \",\n",
+        "      \"new_string\": \"\n",
+        "      - [x] `buf build` and `cargo check` succeed with generated Protobuf + ProtoJSON types for both packages.\n",
+        "      - [x] Contracts contain zero vendor-specific fields (no service IDs) and distinguish `INCONCLUSIVE`/`UNSPECIFIED` from `CLEAN`/`UNLOCKED`.\n",
+        "      - [x] All `Re-orient` checks still pass after the change.\n",
+        "      \"\n",
+        "    }\n",
+        "  ]\n",
+        "}"
+    );
+    let req = crate::acp::ElicitationRequest {
+        request_id: serde_json::json!(42),
+        message: message.into(),
+        fields: vec![crate::acp::ElicitationField {
+            key: "allow".into(),
+            label: "".into(),
+            description: None,
+            required: true,
+            kind: ElicitationFieldKind::Boolean,
+        }],
+    };
+    let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
+    let (approval, suppress_first_prompt) =
+        extract_question_tool_approval(&prompt, "/Users/crockettty/.p/rivet").expect("tool approval");
+
+    assert!(suppress_first_prompt);
+    assert_eq!(approval.icon, ToolIcon::Mcp);
+    assert_eq!(approval.server_badge.as_deref(), Some("Linear"));
+    assert_eq!(approval.action_title, "Save issue");
+    assert_eq!(approval.target.as_deref(), Some("MEM-1596"));
+    assert_eq!(
+        approval.badges,
+        vec![
+            PermissionBadge { label: "+3".into(), tone: PermissionBadgeTone::Added },
+            PermissionBadge { label: "-3".into(), tone: PermissionBadgeTone::Removed },
+        ]
+    );
+    assert!(approval.meta_fields.is_empty());
+    assert!(approval.detail_fields.is_empty());
+    assert!(approval.fallback_text.is_none());
+    assert_eq!(
+        approval.diff_rows,
+        vec![
+            DiffRow::Removed(
+                "- [ ] `buf build` and `cargo check` succeed with generated Protobuf + ProtoJSON types for both packages."
+                    .into(),
+            ),
+            DiffRow::Removed(
+                "- [ ] Contracts contain zero vendor-specific fields (no service IDs) and distinguish `INCONCLUSIVE`/`UNSPECIFIED` from `CLEAN`/`UNLOCKED`."
+                    .into(),
+            ),
+            DiffRow::Removed("- [ ] All `Re-orient` checks still pass after the change.".into()),
+            DiffRow::Added(
+                "- [x] `buf build` and `cargo check` succeed with generated Protobuf + ProtoJSON types for both packages."
+                    .into(),
+            ),
+            DiffRow::Added(
+                "- [x] Contracts contain zero vendor-specific fields (no service IDs) and distinguish `INCONCLUSIVE`/`UNSPECIFIED` from `CLEAN`/`UNLOCKED`."
+                    .into(),
+            ),
+            DiffRow::Added("- [x] All `Re-orient` checks still pass after the change.".into()),
+        ]
+    );
+}
+
+#[test]
+fn parses_mcp_question_with_titled_field_metadata_and_fallback() {
+    let req = crate::acp::ElicitationRequest {
+        request_id: serde_json::json!(43),
+        message: "Allow tool: mcp__slack_slack_send_message\nArguments:\n{\"channel\":\"#deployments\",\"thread_ts\":\"1733172000.000100\",\"toolSummary\":\"Post staging rollout notice\",\"text\":\"Rolling out v2.4.0 now.\\nWatch error rates.\"}"
+            .into(),
+        fields: vec![crate::acp::ElicitationField {
+            key: "decision".into(),
+            label: "Allow this tool call?".into(),
+            description: None,
+            required: true,
+            kind: ElicitationFieldKind::Boolean,
+        }],
+    };
+    let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
+    let (approval, suppress_first_prompt) =
+        extract_question_tool_approval(&prompt, "/repo").expect("tool approval");
+
+    assert!(!suppress_first_prompt);
+    assert_eq!(approval.server_badge.as_deref(), Some("Slack"));
+    assert_eq!(approval.action_title, "Send message");
+    assert_eq!(approval.target.as_deref(), Some("#deployments"));
+    assert_eq!(approval.subtitle.as_deref(), Some("Post staging rollout notice"));
+    assert_eq!(approval.meta_fields, vec![("Thread ts".into(), "1733172000.000100".into())]);
+    assert_eq!(
+        approval.detail_fields,
+        vec![("Text".into(), "Rolling out v2.4.0 now.\nWatch error rates.".into())]
+    );
+
+    // Truncated / non-JSON arguments still render a clean MCP header with fallback preview.
+    let truncated = parse_tool_approval_prompt(
+        "Allow tool: mcp__linear_save_issue\nArguments:\n{\"id\":\"MEM-1596\",\"body\":\"unterminated...",
+        "/repo",
+    )
+    .expect("fallback approval");
+    assert_eq!(truncated.server_badge.as_deref(), Some("Linear"));
+    assert_eq!(truncated.action_title, "Save issue");
+    assert!(truncated.fallback_text.as_deref().is_some_and(|s| s.contains("MEM-1596")));
+
+    // Regular prose questions are untouched.
+    let ordinary = crate::acp::ElicitationRequest {
+        request_id: serde_json::json!(44),
+        message: "Allow running the migration script?".into(),
+        fields: vec![crate::acp::ElicitationField {
+            key: "value".into(),
+            label: "".into(),
+            description: None,
+            required: true,
+            kind: ElicitationFieldKind::Boolean,
+        }],
+    };
+    let ordinary_prompt = QuestionPrompt::from_elicitation(ordinary).expect("prompt");
+    assert!(extract_question_tool_approval(&ordinary_prompt, "/repo").is_none());
+}
+
+#[test]
+fn describes_mcp_permission_with_patch_and_query_without_mislabeling() {
+    let cwd = "/repo";
+
+    // MCP patch permission keeps MCP identity, shows diff + extra metadata fields.
+    let patch_req = make_perm(
+        "mcp__linear_save_issue",
+        Some("mcp__linear_save_issue"),
+        None,
+        Vec::new(),
+        Some(serde_json::json!({
+            "id": "MEM-1596",
+            "state": "In Progress",
+            "patch": [
+                {
+                    "op": "replace",
+                    "old_string": "- [ ] check builds",
+                    "new_string": "- [x] check builds"
+                }
+            ]
+        })),
+    );
+    let patch_vm = describe_permission(&patch_req, cwd);
+    assert_eq!(patch_vm.icon, ToolIcon::Mcp);
+    assert_eq!(patch_vm.action_label, "MCP tool");
+    assert_eq!(patch_vm.target.as_deref(), Some("Linear · Save issue · MEM-1596"));
+    assert_eq!(
+        patch_vm.badges,
+        vec![
+            PermissionBadge { label: "+1".into(), tone: PermissionBadgeTone::Added },
+            PermissionBadge { label: "-1".into(), tone: PermissionBadgeTone::Removed },
+        ]
+    );
+    assert_eq!(
+        patch_vm.body,
+        PermissionBody::DiffWithFields {
+            fields: vec![("State".into(), "In Progress".into())],
+            rows: vec![
+                DiffRow::Removed("- [ ] check builds".into()),
+                DiffRow::Added("- [x] check builds".into()),
+            ],
+        }
+    );
+
+    // MCP search tool with `query` is NOT mislabeled as Web search.
+    let query_req = make_perm(
+        "mcp__linear_list_issues",
+        Some("mcp__linear_list_issues"),
+        None,
+        Vec::new(),
+        Some(serde_json::json!({
+            "query": "protobuf",
+            "team": "MEM"
+        })),
+    );
+    let query_vm = describe_permission(&query_req, cwd);
+    assert_eq!(query_vm.icon, ToolIcon::Mcp);
+    assert_eq!(query_vm.action_label, "MCP tool");
+    assert_eq!(query_vm.target.as_deref(), Some("Linear · List issues"));
+
+    // Text-embedded `"Allow tool: ..."` permission request without `raw_input` also parses cleanly.
+    let text_req = PermissionRequest {
+        request_id: serde_json::json!(99),
+        tool_call_id: None,
+        title: "Permission requested".into(),
+        name: None,
+        kind: None,
+        locations: Vec::new(),
+        diffs: Vec::new(),
+        raw_input: None,
+        detail: Some(
+            "Allow tool: mcp__linear_save_issue\nArguments:\n{\"id\":\"MEM-1596\",\"patch\":[{\"op\":\"replace\",\"old_string\":\"a\",\"new_string\":\"b\"}]}"
+                .into(),
+        ),
+        options: Vec::new(),
+    };
+    let text_vm = describe_permission(&text_req, cwd);
+    assert_eq!(text_vm.icon, ToolIcon::Mcp);
+    assert_eq!(text_vm.action_label, "MCP tool");
+    assert_eq!(text_vm.target.as_deref(), Some("Linear · Save issue · MEM-1596"));
+    assert_eq!(
+        text_vm.body,
+        PermissionBody::Diff(vec![DiffRow::Removed("a".into()), DiffRow::Added("b".into())])
+    );
+}
+
+#[test]
+fn unified_diff_collapses_distant_unchanged_lines() {
+    let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\n";
+    let new = "a\nB\nc\nd\ne\nf\ng\nh\ni\nJ\nk\n";
+    let (rows, added, removed) = build_unified_diff(old, new);
+    assert_eq!(added, 2);
+    assert_eq!(removed, 2);
+    assert!(rows.contains(&DiffRow::Separator("···".into())));
+    assert!(!rows.contains(&DiffRow::Context("f".into())));
+}
+
+#[test]
+fn thought_streaming_slices_utf8_and_word_boundaries_progressively() {
+    assert_eq!(next_thought_chunk_bytes(""), 0);
+    assert_eq!(next_thought_chunk_bytes("short"), 5);
+
+    // Prose snaps cleanly to nearby whitespace and reconstructs identically.
+    let prose = "Checking `src/agent_tab.rs` — let's inspect the thinking card and tool tiles…\nNext line here.";
+    let mut remaining = prose;
+    let mut rebuilt = String::new();
+    let mut ticks = 0;
+    while !remaining.is_empty() {
+        let n = next_thought_chunk_bytes(remaining);
+        assert!(n > 0 && n <= remaining.len());
+        assert!(remaining.is_char_boundary(n));
+        rebuilt.push_str(&remaining[..n]);
+        remaining = &remaining[n..];
+        ticks += 1;
+    }
+    assert_eq!(rebuilt, prose);
+    assert!(ticks >= 5, "expected multi-tick streaming, got {ticks} ticks");
+
+    // Long unspaced strings still advance cleanly without hanging.
+    let long_token = "a".repeat(200);
+    let first = next_thought_chunk_bytes(&long_token);
+    assert!(first >= THOUGHT_MIN_CHARS_PER_TICK && first < long_token.len());
+
+    // Large bursts adaptively catch up faster than the base rate.
+    let burst = "word ".repeat(300);
+    let burst_first = next_thought_chunk_bytes(&burst);
+    assert!(burst_first > THOUGHT_MIN_CHARS_PER_TICK * 2);
+}
+
+#[test]
+fn tool_stagger_spaces_simultaneous_and_rapid_tools_one_at_a_time() {
+    // First tool ever enters immediately.
+    assert_eq!(tool_stagger_wait_ms(1000.0, 0.0), None);
+    // Simultaneous tool landing at the same timestamp waits full stagger interval.
+    assert_eq!(tool_stagger_wait_ms(1000.0, 1000.0), Some(TOOL_STAGGER_MS as u64));
+    // Tool landing 35 ms later waits the remaining 75 ms.
+    assert_eq!(tool_stagger_wait_ms(1035.0, 1000.0), Some(75));
+    // Sub-millisecond early timer wakeup still waits 1 ms instead of 0.
+    assert_eq!(tool_stagger_wait_ms(1000.0 + TOOL_STAGGER_MS - 0.3, 1000.0), Some(1));
+    // Once the interval has elapsed, the next tool enters immediately.
+    assert_eq!(tool_stagger_wait_ms(1000.0 + TOOL_STAGGER_MS, 1000.0), None);
+}
+
+#[test]
+fn tool_tile_entrance_animation_runs_only_for_fresh_live_tiles() {
+    assert!(should_animate_tool_tile(Some(1000.0), 1016.0, false));
+    assert!(!should_animate_tool_tile(Some(1000.0), 1000.0 + TOOL_ENTER_FRESH_MS, false));
+    assert!(!should_animate_tool_tile(None, 1016.0, false));
+    assert!(!should_animate_tool_tile(Some(1000.0), 1016.0, true));
+}
+
+#[test]
+fn resolves_and_formats_context_usage_chip_and_tooltip() {
+    assert_eq!(format_tokens(0), "0");
+    assert_eq!(format_tokens(950), "950");
+    assert_eq!(format_tokens(53_000), "53k");
+    assert_eq!(format_tokens(53_400), "53.4k");
+    assert_eq!(format_tokens(200_000), "200k");
+    assert_eq!(format_tokens(1_000_000), "1M");
+
+    // Explicit ACP usage_update (used + size) takes precedence over model fallback.
+    let (used, size, pct) = resolve_context_usage(
+        Some(ContextUsage { used: 53_000, size: Some(200_000) }),
+        Some("gemini-2.5-pro"),
+    );
+    assert_eq!((used, size), (53_000, Some(200_000)));
+    assert!((pct - 0.265).abs() < 0.001);
+    assert_eq!(format_context_chip_label(used, size, pct), "27%");
+    assert_eq!(format_context_tooltip(used, size, pct), "Context: 53k / 200k tokens (27%)");
+
+    // Missing size falls back to inferred model window when known.
+    let (used, size, pct) = resolve_context_usage(
+        Some(ContextUsage { used: 100_000, size: None }),
+        Some("claude-sonnet-4-5"),
+    );
+    assert_eq!((used, size), (100_000, Some(200_000)));
+    assert_eq!(format_context_chip_label(used, size, pct), "50%");
+
+    // Unknown model with no size shows formatted token count cleanly.
+    let (used, size, pct) = resolve_context_usage(
+        Some(ContextUsage { used: 12_400, size: None }),
+        Some("custom-local-model"),
+    );
+    assert_eq!((used, size), (12_400, None));
+    assert_eq!(format_context_chip_label(used, size, pct), "12.4k");
+    assert_eq!(format_context_tooltip(used, size, pct), "Context: 12.4k tokens used");
+
+    // Model window inference handles gpt-4o (128k), gpt-5.4 (1M), raw model_id `[1m]`,
+    // and avoids false positives like `pro1` / `nano4` matching `o1` / `o4`.
+    assert_eq!(inferred_context_window("gpt-4o"), Some(128_000));
+    assert_eq!(inferred_context_window("gpt-5.4"), Some(1_000_000));
+    assert_eq!(inferred_context_window("o3-mini"), Some(200_000));
+    assert_eq!(inferred_context_window("custom-pro1"), None);
+    assert_eq!(inferred_context_window("local-nano4"), None);
+    let (used, size, pct) = resolve_context_usage_with_model_id(
+        Some(ContextUsage { used: 100_000, size: None }),
+        Some("Opus 4.6"),
+        Some("claude-opus-4-6[1m]"),
+    );
+    assert_eq!((used, size), (100_000, Some(1_000_000)));
+    assert_eq!(format_context_chip_label(used, size, pct), "10%");
+
+    // Empty initial state renders 0%.
+    let (used, size, pct) = resolve_context_usage(None, None);
+    assert_eq!(format_context_chip_label(used, size, pct), "0%");
+    assert_eq!(format_context_tooltip(used, size, pct), "Context usage: 0%");
+
+    // Prompt preview collapses newlines and truncates cleanly.
+    assert_eq!(prompt_preview("   \n  "), None);
+    assert_eq!(prompt_preview("fix  the\nlayout"), Some("fix the layout".into()));
+    let long = "x".repeat(100);
+    let preview = prompt_preview(&long).unwrap();
+    assert_eq!(preview.chars().count(), 80);
+    assert!(preview.ends_with('…'));
+}
+
+#[test]
+fn context_usage_chip_updates_bar_label_and_tooltip_reactively() {
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, Op,
+        element::{Root, RustCall, RustOp, ToJs},
+    };
+
+    thread_local! {
+        static TEST_USAGE: Cell<Option<Signal<Option<ContextUsage>>>> = const { Cell::new(None) };
+        static TEST_MODEL: Cell<Option<Signal<Option<String>>>> = const { Cell::new(None) };
+        static TEST_MODELS: Cell<Option<Signal<Option<SessionModels>>>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn ChipHost() -> impl IntoElement {
+        theme::provide();
+        let usage = signal(None::<ContextUsage>);
+        let model = signal(Some("claude-sonnet-4-5".to_owned()));
+        let models = signal(None::<SessionModels>);
+        TEST_USAGE.with(|c| c.set(Some(usage)));
+        TEST_MODEL.with(|c| c.set(Some(model)));
+        TEST_MODELS.with(|c| c.set(Some(models)));
+        view().child(context_usage_chip(usage, model, models))
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(400.0), px(120.0)));
+    core.mount_root(&Root::new::<ChipHost>(|| ()));
+    let batch1 = core.commit().expect("initial mount");
+    let texts1: Vec<String> = batch1
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts1.iter().any(|t| t == "0%"), "expected initial 0%, got {texts1:?}");
+
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            TEST_USAGE.with(|c| c.get().unwrap().set(Some(ContextUsage { used: 100_000, size: Some(200_000) })));
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("update usage");
+    let batch2 = core.commit().expect("after usage update");
+    let texts2: Vec<String> = batch2
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    let frames2: Vec<(f32, f32)> = batch2
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Frame { frame, .. } if (frame.size.height.0 - 4.0).abs() < 0.5 => {
+                Some((frame.size.width.0, frame.size.height.0))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(texts2.iter().any(|t| t == "50%"), "expected 50% label, got {texts2:?}");
+    assert!(
+        frames2.iter().any(|(w, _)| (*w - 18.0).abs() < 0.5),
+        "expected 18px fill width (50% of 36px), got {frames2:?}"
+    );
+
+    // Switching to a 1M model (clearing stale explicit size) immediately recomputes the chip to 10%.
+    core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(|_| {
+            TEST_USAGE.with(|c| c.get().unwrap().set(Some(ContextUsage { used: 100_000, size: None })));
+            TEST_MODEL.with(|c| c.get().unwrap().set(Some("Opus 4.6".into())));
+            TEST_MODELS.with(|c| {
+                c.get().unwrap().set(Some(SessionModels {
+                    config_id: String::new(),
+                    current_id: "claude-opus-4-6[1m]".into(),
+                    available: vec![],
+                }))
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("switch model");
+    let batch3 = core.commit().expect("after model switch");
+    let texts3: Vec<String> = batch3
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts3.iter().any(|t| t == "10%"), "expected 10% label after 1M switch, got {texts3:?}");
+}
+
+#[test]
+fn parses_bracketed_markdown_questions_and_ignores_plain_text() {
+    let md = "\
+Before implementing the full-width running job card, a few quick design questions:
+
+Which tool calls should use the full-width card?
+
+- [1] (Recommended) Execution & subagent jobs (Bash/shell, Task/subagent, Eval)
+- [2] Any tool call while it is Pending or InProgress
+- [3] Only shell commands (Bash / run_command / execute)
+- [4] Execution, subagent, Web, and MCP tools
+
+What should happen once the job completes or fails?
+
+- [1] (Recommended) Collapse back into a normal 52×52 square tile
+- [2] Stay a full-width card (stop loader and show done/failed state)
+
+Which loader style do you want on the card?
+
+- [1] (Recommended) Sweeping top bar (matching Rivet palette job cards)
+- [2] Inline spinning ring (matching the ACP chat spinner)
+- [3] Both (sweeping top bar + small inline spinner)
+";
+    let qs = parse_questions_from_markdown(md, false).expect("parsed 3 questions");
+    assert_eq!(qs.len(), 3);
+    assert_eq!(qs[0].prompt, "Which tool calls should use the full-width card?");
+    assert_eq!(qs[0].options.len(), 4);
+    assert_eq!(qs[0].options[0].label, "(Recommended) Execution & subagent jobs (Bash/shell, Task/subagent, Eval)");
+    assert_eq!(qs[1].prompt, "What should happen once the job completes or fails?");
+    assert_eq!(qs[1].options.len(), 2);
+    assert_eq!(qs[2].prompt, "Which loader style do you want on the card?");
+    assert_eq!(qs[2].options.len(), 3);
+
+    // Plain prose & code blocks should not produce a question picker.
+    assert_eq!(parse_questions_from_markdown("Here is a summary:\n- item one\n- item two", false), None);
+    assert_eq!(
+        parse_questions_from_markdown("Example:\n```\n- [1] foo\n- [2] bar\n```", false),
+        None
+    );
+}
+
+#[test]
+fn parses_ask_question_raw_input_and_drives_stacked_arrow_enter_flow() {
+    let raw = serde_json::json!({
+        "questions": [
+            {
+                "question": "Which card scope?",
+                "is_multi_select": false,
+                "options": ["Exec & subagents", "All tools"]
+            },
+            {
+                "question": "After completion?",
+                "is_multi_select": false,
+                "options": ["Collapse to tile", "Stay full-width"]
+            }
+        ]
+    });
+    let qs = parse_questions_from_raw_input(&raw).expect("parsed rawInput");
+    let mut prompt = QuestionPrompt::new(QuestionSource::ReplyPrompt, qs);
+    assert_eq!(prompt.row_count(), 4);
+    assert_eq!(prompt.cursor, 0);
+
+    // Wrap upward from 0 to last option, then back down to option 1 of Q1.
+    prompt.move_cursor(-1);
+    assert_eq!(prompt.cursor, 3);
+    prompt.move_cursor(2);
+    assert_eq!(prompt.cursor, 1);
+
+    // Enter on Q1 option 1 selects it and advances cursor to Q2 option 0 (index 2).
+    assert!(!prompt.activate_cursor());
+    assert_eq!(prompt.selected[0], vec![1]);
+    assert_eq!(prompt.cursor, 2);
+
+    // Move down to Q2 option 1 and hit Enter -> all questions answered, submits immediately.
+    prompt.move_cursor(1);
+    assert!(prompt.activate_cursor());
+    assert_eq!(prompt.selected[1], vec![1]);
+    assert_eq!(
+        prompt.format_reply_text(),
+        "1. Which card scope? — All tools\n2. After completion? — Stay full-width"
+    );
+}
+
+#[test]
+fn multi_select_and_boolean_elicitation_toggles_and_builds_json_content() {
+    let req = crate::acp::ElicitationRequest {
+        request_id: serde_json::json!(42),
+        message: "Pick options".into(),
+        fields: vec![
+            crate::acp::ElicitationField {
+                key: "loaders".into(),
+                label: "Which loaders?".into(),
+                description: None,
+                required: true,
+                kind: ElicitationFieldKind::MultiSelect(vec![
+                    crate::acp::ElicitationOption { value: "bar".into(), label: "Top bar".into(), description: None },
+                    crate::acp::ElicitationOption { value: "ring".into(), label: "Spinner".into(), description: None },
+                ]),
+            },
+            crate::acp::ElicitationField {
+                key: "collapse".into(),
+                label: "Collapse when done?".into(),
+                description: None,
+                required: true,
+                kind: ElicitationFieldKind::Boolean,
+            },
+        ],
+    };
+    let mut prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
+    assert!(prompt.has_multi_select());
+    assert_eq!(prompt.row_count(), 5); // 2 + 2 + Submit
+
+    // Toggle both multi-select options with Enter, then pick "No" for boolean.
+    assert!(!prompt.activate_cursor()); // toggles "bar"
+    prompt.move_cursor(1);
+    assert!(!prompt.activate_cursor()); // toggles "ring"
+    prompt.move_cursor(2); // "No" (index 3)
+    assert!(!prompt.activate_cursor()); // selects No, jumps to Submit (index 4)
+    assert_eq!(prompt.cursor, 4);
+    assert!(prompt.activate_cursor()); // submits!
+
+    assert_eq!(
+        prompt.build_elicitation_content(),
+        serde_json::json!({
+            "loaders": ["bar", "ring"],
+            "collapse": false
+        })
+    );
+    assert_eq!(prompt.message.as_deref(), Some("Pick options"));
+}
+
+#[test]
+fn single_untitled_boolean_elicitation_promotes_message_over_raw_key() {
+    let req = crate::acp::ElicitationRequest {
+        request_id: serde_json::json!(7),
+        message: "Allow running the migration script?".into(),
+        fields: vec![crate::acp::ElicitationField {
+            key: "value".into(),
+            label: "".into(),
+            description: Some("Applies pending SQL migrations.".into()),
+            required: true,
+            kind: ElicitationFieldKind::Boolean,
+        }],
+    };
+    let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
+    assert_eq!(prompt.message, None);
+    assert_eq!(prompt.questions.len(), 1);
+    assert_eq!(prompt.questions[0].key, "value");
+    assert_eq!(prompt.questions[0].prompt, "Allow running the migration script?");
+    assert_eq!(prompt.questions[0].description.as_deref(), Some("Applies pending SQL migrations."));
+
+    // Also handles legacy daemon snapshots where `label` fell back to the raw key (`"value"`).
+    let legacy_req = crate::acp::ElicitationRequest {
+        request_id: serde_json::json!(8),
+        message: "Continue with deploy?".into(),
+        fields: vec![crate::acp::ElicitationField {
+            key: "value".into(),
+            label: "value".into(),
+            description: None,
+            required: true,
+            kind: ElicitationFieldKind::Boolean,
+        }],
+    };
+    let legacy_prompt = QuestionPrompt::from_elicitation(legacy_req).expect("prompt");
+    assert_eq!(legacy_prompt.message, None);
+    assert_eq!(legacy_prompt.questions[0].prompt, "Continue with deploy?");
+
+    // When message is empty, promotes field description over raw key.
+    let desc_only_req = crate::acp::ElicitationRequest {
+        request_id: serde_json::json!(9),
+        message: "".into(),
+        fields: vec![crate::acp::ElicitationField {
+            key: "value".into(),
+            label: "".into(),
+            description: Some("Delete temporary files?".into()),
+            required: true,
+            kind: ElicitationFieldKind::Boolean,
+        }],
+    };
+    let desc_prompt = QuestionPrompt::from_elicitation(desc_only_req).expect("prompt");
+    assert_eq!(desc_prompt.message, None);
+    assert_eq!(desc_prompt.questions[0].prompt, "Delete temporary files?");
+    assert_eq!(desc_prompt.questions[0].description, None);
+
+    // Deduplicates when top-level message matches the single field's explicit title.
+    let dup_req = crate::acp::ElicitationRequest {
+        request_id: serde_json::json!(10),
+        message: "Collapse when done?".into(),
+        fields: vec![crate::acp::ElicitationField {
+            key: "collapse".into(),
+            label: "Collapse when done?".into(),
+            description: None,
+            required: true,
+            kind: ElicitationFieldKind::Boolean,
+        }],
+    };
+    let dup_prompt = QuestionPrompt::from_elicitation(dup_req).expect("prompt");
+    assert_eq!(dup_prompt.message, None);
+    assert_eq!(dup_prompt.questions[0].prompt, "Collapse when done?");
+}
+
+#[test]
+fn describes_job_cards_cleanly_for_bash_task_and_eval() {
+    assert!(job_is_running(ToolStatus::Pending));
+    assert!(job_is_running(ToolStatus::InProgress));
+    assert!(!job_is_running(ToolStatus::Completed));
+    assert!(!job_is_running(ToolStatus::Failed));
+    assert!(!job_is_running(ToolStatus::Cancelled));
+
+    // Bash with both summary and command shows summary + concise command detail.
+    let bash_raw = serde_json::json!({
+        "toolSummary": "Unit test execution",
+        "CommandLine": "cargo test --lib\necho done"
+    });
+    assert_eq!(
+        describe_job(ToolIcon::Bash, "run_command", Some(&bash_raw)),
+        JobSummary {
+            headline: "Unit test execution".into(),
+            detail: Some("cargo test --lib".into()),
+            headline_mono: false,
+        }
+    );
+    assert_eq!(
+        job_full_input(ToolIcon::Bash, Some(&bash_raw)).as_deref(),
+        Some("cargo test --lib\necho done")
+    );
+
+    // Bash with command matching title avoids duplicate detail and uses mono headline.
+    let cmd_only = serde_json::json!({ "command": "cargo test --lib" });
+    assert_eq!(
+        describe_job(ToolIcon::Bash, "Run cargo test --lib", Some(&cmd_only)),
+        JobSummary {
+            headline: "cargo test --lib".into(),
+            detail: None,
+            headline_mono: true,
+        }
+    );
+    assert_eq!(job_full_input(ToolIcon::Bash, Some(&cmd_only)), None);
+
+    // Bash with only a colon-prefixed title cleans the prefix.
+    assert_eq!(
+        describe_job(ToolIcon::Bash, "bash: git status", None),
+        JobSummary {
+            headline: "git status".into(),
+            detail: None,
+            headline_mono: true,
+        }
+    );
+
+    // Generic title without raw input falls back cleanly.
+    assert_eq!(
+        describe_job(ToolIcon::Bash, "run_command", None),
+        JobSummary {
+            headline: "Shell command".into(),
+            detail: None,
+            headline_mono: false,
+        }
+    );
+
+    // Task subagent shows role and prompt snippet.
+    let task_raw = serde_json::json!({
+        "Role": "Codebase Researcher",
+        "Prompt": "Find all ACP tool rendering paths"
+    });
+    assert_eq!(
+        describe_job(ToolIcon::Task, "invoke_subagent", Some(&task_raw)),
+        JobSummary {
+            headline: "Codebase Researcher".into(),
+            detail: Some("Find all ACP tool rendering paths".into()),
+            headline_mono: false,
+        }
+    );
+
+    // Eval falls back to code snippet in monospace.
+    let eval_raw = serde_json::json!({ "code": "sum(range(10))" });
+    assert_eq!(
+        describe_job(ToolIcon::Eval, "eval", Some(&eval_raw)),
+        JobSummary {
+            headline: "sum(range(10))".into(),
+            detail: None,
+            headline_mono: true,
+        }
+    );
+}
+
+#[test]
+fn describes_subagent_cards_with_identity_metadata_and_previews() {
+    // Antigravity invoke_subagent with explicit model and branch workspace.
+    let agy_raw = serde_json::json!({
+        "TypeName": "research",
+        "Role": "Codebase Researcher",
+        "Model": "flash",
+        "Workspace": "branch",
+        "Prompt": "Find all ACP tool rendering paths\nand inspect icons."
+    });
+    let agy = describe_subagent(Some("invoke_subagent"), "invoke_subagent", Some(&agy_raw));
+    assert_eq!(agy.role, "Codebase Researcher");
+    assert_eq!(agy.badge, "research");
+    assert_eq!(agy.model.as_deref(), Some("flash"));
+    assert_eq!(agy.workspace.as_deref(), Some("branch"));
+    assert_eq!(agy.brief.as_deref(), Some("Find all ACP tool rendering paths and inspect icons."));
+    assert!(subagent_show_full_brief(&agy));
+
+    // Inherit/default metadata values are omitted so pills stay signal-rich.
+    let claude_raw = serde_json::json!({
+        "subagent_type": "Explore",
+        "description": "Audit auth middleware",
+        "model": "inherit",
+        "isolation": "worktree",
+        "prompt": "Trace token verification"
+    });
+    let claude = describe_subagent(Some("Agent"), "Agent", Some(&claude_raw));
+    assert_eq!(claude.role, "Audit auth middleware");
+    assert_eq!(claude.badge, "Explore");
+    assert_eq!(claude.model, None);
+    assert_eq!(claude.workspace.as_deref(), Some("worktree"));
+    assert_eq!(claude.brief.as_deref(), Some("Trace token verification"));
+    assert!(!subagent_show_full_brief(&claude));
+
+    // Workflow tool gets workflow badge and clean fallback.
+    let wf_raw = serde_json::json!({ "Description": "Fan out lint fixes" });
+    let wf = describe_subagent(Some("run_workflow"), "run_workflow", Some(&wf_raw));
+    assert_eq!(wf.role, "Fan out lint fixes");
+    assert_eq!(wf.badge, "workflow");
+    assert_eq!(wf.brief, None);
+
+    // Title-only subagent strips prefix and defaults badge to subagent.
+    let titled = describe_subagent(Some("subagent"), "Subagent: Review PR diff", None);
+    assert_eq!(titled.role, "Review PR diff");
+    assert_eq!(titled.badge, "subagent");
+
+    // Output preview strips Markdown headings, fences, and emphasis.
+    let md = "```\nignored\n```\n## Summary\n- Found **3** files in `src/agent_tab.rs`\nMore detail";
+    assert_eq!(
+        subagent_output_preview(md).as_deref(),
+        Some("Summary · Found 3 files in src/agent_tab.rs")
+    );
+    assert_eq!(subagent_output_preview("   \n\n"), None);
+
+    // Distinct palettes across subagent specializations and agent-native status labels.
+    assert_ne!(
+        subagent_palette("research", "Codebase Researcher"),
+        subagent_palette("review", "Code Reviewer")
+    );
+    assert_ne!(
+        subagent_palette("plan", "Architect"),
+        subagent_palette("debug", "Bug Hunter")
+    );
+    assert_eq!(subagent_status_label(ToolStatus::Pending), "Queued");
+    assert_eq!(subagent_status_label(ToolStatus::InProgress), "Working");
+    assert_eq!(subagent_status_label(ToolStatus::Completed), "Done");
+    assert_eq!(subagent_status_label(ToolStatus::Failed), "Failed");
+    assert_eq!(subagent_status_label(ToolStatus::Cancelled), "Stopped");
+}
+
+#[test]
+fn prompt_entrance_animation_runs_only_for_fresh_live_submissions() {
+    assert!(should_animate_prompt(Some(1000.0), 1016.0, false));
+    assert!(!should_animate_prompt(Some(1000.0), 1000.0 + PROMPT_ENTER_FRESH_MS, false));
+    assert!(!should_animate_prompt(None, 1016.0, false));
+    assert!(!should_animate_prompt(Some(1000.0), 1016.0, true));
+}
+
+#[test]
+fn queued_prompt_preview_collapses_lines_and_falls_back_to_attachments() {
+    assert_eq!(
+        queued_prompt_preview("  first line\n\tsecond   line  ", &[]),
+        "first line second line"
+    );
+    let img = Attachment {
+        id: 1,
+        tag: "[Image #1]".into(),
+        kind: AttachmentKind::Image {
+            preview_url: "data:image/png;base64,AAAA".into(),
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+        },
+    };
+    let note = Attachment {
+        id: 2,
+        tag: "[Note: spec]".into(),
+        kind: AttachmentKind::Note { name: "spec".into(), content: "body".into() },
+    };
+    assert_eq!(queued_prompt_preview("   \n ", &[img, note]), "[Image #1] [Note: spec]");
+}
+
+#[test]
+fn thread_entries_survive_view_unmount_and_remount_across_workspace_switches() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings};
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let mut call_id = 0_u32;
+    let mut run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+        call_id += 1;
+        let f = RefCell::new(Some(f));
+        let done = Rc::new(Cell::new(false));
+        let done_inner = done.clone();
+        core.apply(Op::Rust(RustOp {
+            call: call_id,
+            run: RustCall::Op(Box::new(move |_| {
+                (f.borrow_mut().take().unwrap())();
+                done_inner.set(true);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("rust op executes cleanly");
+        assert!(done.get(), "closure panicked inside reactive runtime");
+    };
+
+    let app_owner_cell = Rc::new(Cell::new(Owner::detached()));
+    let shell_cell: Rc<Cell<Option<Shell>>> = Rc::new(Cell::new(None));
+    let tab_id = 999_001;
+
+    {
+        let app_owner_cell = app_owner_cell.clone();
+        let shell_cell = shell_cell.clone();
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                let (app_owner, shell) = create_root(|| Shell {
+                    settings: signal(Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                app_owner_cell.set(app_owner);
+                shell_cell.set(Some(shell));
+
+                // Start the session inside a transient UI owner (e.g. notes strip) and then
+                // dispose that owner to simulate switching away from the workspace immediately.
+                let mock_script = r#"
+                    while IFS= read -r line; do
+                        case "$line" in
+                            *'"method":"initialize"'*)
+                                printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp"}}}'
+                                ;;
+                            *'"method":"session/new"'*)
+                                printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_test"}}'
+                                ;;
+                            *'"method":"session/prompt"'*)
+                                printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+                                ;;
+                        esac
+                    done
+                "#;
+                let (transient_owner, ()) = create_root(|| {
+                    start(
+                        shell,
+                        tab_id,
+                        "/tmp".into(),
+                        "/bin/sh".into(),
+                        vec!["-c".into(), mock_script.into()],
+                        "mock acp".into(),
+                        None,
+                    );
+                });
+                transient_owner.dispose();
+            }),
+        );
+    }
+
+    // Let the mock ACP handshake finish so the session reaches `Idle`.
+    let ready = Rc::new(Cell::new(false));
+    for _ in 0..100 {
+        core.run_component_tasks();
+        let ready_check = ready.clone();
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                let live = SESSIONS
+                    .with(|s| s.borrow().get(&tab_id).cloned())
+                    .expect("session registered");
+                if live.status.get_untracked() == AgentStatus::Idle {
+                    ready_check.set(true);
+                }
+            }),
+        );
+        if ready.get() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready.get(), "mock ACP session should reach Idle even after caller owner was disposed");
+
+    let app_owner = app_owner_cell.get();
+    let shell = shell_cell.get().expect("shell initialized");
+    run_in_core(
+        &mut core,
+        Box::new(move || {
+            let live = SESSIONS
+                .with(|s| s.borrow().get(&tab_id).cloned())
+                .expect("session registered");
+            assert!(live.owner.is_live(), "session owner must outlive caller owner");
+
+            // Mount #1 (Workspace A): submit first prompt and stream reply/thought/tool
+            // while running under the mounted view's owner.
+            let (view_owner_1, ()) = create_root(|| {
+                send_prompt_with_attachments(shell, tab_id, "first prompt", Vec::new())
+                    .expect("first prompt sends");
+                append_thought(&live, "thinking...".into());
+                append_assistant(&live, "first answer".into());
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCall(ToolCallData {
+                        id: "tc_1".into(),
+                        title: "Read Cargo.toml".into(),
+                        name: Some("read".into()),
+                        kind: Some("read".into()),
+                        status: ToolStatus::Completed,
+                        output: "ok".into(),
+                        raw_input: None,
+                    }),
+                );
+                live.status.set(AgentStatus::Idle);
+            });
+
+            // Switch to Workspace B: view #1 unmounts and disposes its owner.
+            view_owner_1.dispose();
+
+            // Switch back to Workspace A (Mount #2): every thread entry signal must still
+            // be live and readable, and sending a second prompt must also survive another switch.
+            let (view_owner_2, ()) = create_root(|| {
+                let entries = live.entries.get();
+                assert_eq!(entries.len(), 4);
+                match entries[0].kind {
+                    EntryKind::User { text, attachments, animate_in } => {
+                        assert_eq!(text.get(), "first prompt");
+                        assert!(attachments.get().is_empty());
+                        assert!(animate_in.get_untracked().is_some());
+                        animate_in.set(None);
+                    }
+                    _ => panic!("expected first entry to be user prompt"),
+                }
+                match entries[1].kind {
+                    EntryKind::Thought { text, streaming } => {
+                        assert_eq!(text.get(), "thinking...");
+                        assert!(!streaming.get());
+                    }
+                    _ => panic!("expected second entry to be thought"),
+                }
+                match entries[2].kind {
+                    EntryKind::Assistant { text, streaming } => {
+                        assert_eq!(text.get(), "first answer");
+                        assert!(!streaming.get());
+                    }
+                    _ => panic!("expected third entry to be assistant"),
+                }
+                match entries[3].kind {
+                    EntryKind::ToolGroup(group) => {
+                        let tools = group.tools.get();
+                        assert_eq!(tools.len(), 1);
+                        assert_eq!(tools[0].title.get(), "Read Cargo.toml");
+                        assert_eq!(group.selected.get(), None);
+                    }
+                    _ => panic!("expected fourth entry to be tool group"),
+                }
+
+                // Send a second prompt while mounted in view #2.
+                send_prompt_with_attachments(shell, tab_id, "second prompt", Vec::new())
+                    .expect("second prompt sends");
+            });
+
+            // Switch away and back again (Mount #3): both prompts remain intact.
+            view_owner_2.dispose();
+            let (view_owner_3, ()) = create_root(|| {
+                let user_texts: Vec<String> = live
+                    .entries
+                    .get()
+                    .into_iter()
+                    .filter_map(|e| match e.kind {
+                        EntryKind::User { text, .. } => Some(text.get()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(user_texts, vec!["first prompt", "second prompt"]);
+            });
+            view_owner_3.dispose();
+
+            let session_owner = live.owner;
+            close(tab_id);
+            assert!(!session_owner.is_live(), "closing session disposes its owner");
+            app_owner.dispose();
+        }),
+    );
+}
+
+#[test]
+fn cancelling_or_ending_turn_stops_loading_tool_cards() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings};
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let mut call_id = 0_u32;
+    let mut run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+        call_id += 1;
+        let f = RefCell::new(Some(f));
+        let done = Rc::new(Cell::new(false));
+        let done_inner = done.clone();
+        core.apply(Op::Rust(RustOp {
+            call: call_id,
+            run: RustCall::Op(Box::new(move |_| {
+                (f.borrow_mut().take().unwrap())();
+                done_inner.set(true);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("rust op executes cleanly");
+        assert!(done.get(), "closure panicked inside reactive runtime");
+    };
+
+    let tab_id = 999_002;
+    run_in_core(
+        &mut core,
+        Box::new(move || {
+            let (app_owner, shell) = create_root(|| Shell {
+                settings: signal(Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(Vec::new()),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+
+            // Start a session whose command exits cleanly; we'll drive live events directly.
+            start(
+                shell,
+                tab_id,
+                "/tmp".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), "cat >/dev/null".into()],
+                "mock acp".into(),
+                None,
+            );
+            let live = SESSIONS
+                .with(|s| s.borrow().get(&tab_id).cloned())
+                .expect("session registered");
+            live.status.set(AgentStatus::Running);
+
+            // Emit one completed tool, one in-progress bash card, and one pending tool.
+            for (id, name, status) in [
+                ("tc_done", "read", ToolStatus::Completed),
+                ("tc_run", "bash", ToolStatus::InProgress),
+                ("tc_wait", "bash", ToolStatus::Pending),
+            ] {
+                apply_event(
+                    shell,
+                    tab_id,
+                    &live,
+                    AcpEvent::ToolCall(ToolCallData {
+                        id: id.into(),
+                        title: id.into(),
+                        name: Some(name.into()),
+                        kind: None,
+                        status,
+                        output: String::new(),
+                        raw_input: None,
+                    }),
+                );
+            }
+
+            // Clicking stop immediately settles running/pending tools to Cancelled without touching Completed.
+            cancel_turn(shell, tab_id, &live);
+            let status_of = |id: &str| {
+                live.tool_calls
+                    .borrow()
+                    .get(id)
+                    .copied()
+                    .expect("tool present")
+                    .status
+                    .get_untracked()
+            };
+            assert_eq!(status_of("tc_done"), ToolStatus::Completed);
+            assert_eq!(status_of("tc_run"), ToolStatus::Cancelled);
+            assert_eq!(status_of("tc_wait"), ToolStatus::Cancelled);
+            assert!(!job_is_running(status_of("tc_run")));
+
+            // A late in-flight InProgress update must not restart the loader, though partial output still lands.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                    id: "tc_run".into(),
+                    title: None,
+                    name: None,
+                    kind: None,
+                    status: Some(ToolStatus::InProgress),
+                    output: Some("partial stdout".into()),
+                    raw_input: None,
+                }),
+            );
+            assert_eq!(status_of("tc_run"), ToolStatus::Cancelled);
+            assert_eq!(
+                live.tool_calls.borrow().get("tc_run").unwrap().output.get_untracked(),
+                "partial stdout"
+            );
+
+            // A subsequent terminal status update (e.g. Failed) is still accepted.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                    id: "tc_run".into(),
+                    title: None,
+                    name: None,
+                    kind: None,
+                    status: Some(ToolStatus::Failed),
+                    output: None,
+                    raw_input: None,
+                }),
+            );
+            assert_eq!(status_of("tc_run"), ToolStatus::Failed);
+
+            // Server-side TurnDone { stop_reason: cancelled } also settles any running tool.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCall(ToolCallData {
+                    id: "tc_server_cancel".into(),
+                    title: "sleep 30".into(),
+                    name: Some("bash".into()),
+                    kind: None,
+                    status: ToolStatus::InProgress,
+                    output: String::new(),
+                    raw_input: None,
+                }),
+            );
+            apply_turn_done(shell, tab_id, &live, Some("cancelled".into()), None);
+            assert_eq!(status_of("tc_server_cancel"), ToolStatus::Cancelled);
+
+            // Turn error and process exit settle any remaining running tool to Failed.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCall(ToolCallData {
+                    id: "tc_err".into(),
+                    title: "cargo test".into(),
+                    name: Some("bash".into()),
+                    kind: None,
+                    status: ToolStatus::InProgress,
+                    output: String::new(),
+                    raw_input: None,
+                }),
+            );
+            apply_turn_done(shell, tab_id, &live, None, Some("boom".into()));
+            assert_eq!(status_of("tc_err"), ToolStatus::Failed);
+
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCall(ToolCallData {
+                    id: "tc_exit".into(),
+                    title: "cargo build".into(),
+                    name: Some("bash".into()),
+                    kind: None,
+                    status: ToolStatus::InProgress,
+                    output: String::new(),
+                    raw_input: None,
+                }),
+            );
+            apply_event(shell, tab_id, &live, AcpEvent::Exited { code: Some(1), stderr: String::new() });
+            assert_eq!(status_of("tc_exit"), ToolStatus::Failed);
+
+            close(tab_id);
+            app_owner.dispose();
+        }),
+    );
+}
+
+#[test]
+fn reattach_restores_transcript_pending_permission_queue_and_streams_live() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let mut call_id = 0_u32;
+    let mut run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+        call_id += 1;
+        let f = RefCell::new(Some(f));
+        let done = Rc::new(Cell::new(false));
+        let done_inner = done.clone();
+        core.apply(Op::Rust(RustOp {
+            call: call_id,
+            run: RustCall::Op(Box::new(move |_| {
+                (f.borrow_mut().take().unwrap())();
+                done_inner.set(true);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("rust op executes cleanly");
+        assert!(done.get(), "closure panicked inside reactive runtime");
+    };
+
+    let tab_id: u64 = 999_889;
+    let app_owner_cell: Rc<Cell<Owner>> = Rc::new(Cell::new(Owner::detached()));
+    let shell_cell: Rc<Cell<Option<Shell>>> = Rc::new(Cell::new(None));
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AcpEvent>();
+    let mock_script = "while IFS= read -r _; do :; done";
+    let (client, _local_rx) =
+        AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), mock_script.into()], Vec::new(), None).unwrap();
+
+    let snapshot = AttachedSession {
+        daemon_id: "acp-42-1".into(),
+        cwd: "/tmp".into(),
+        program: "omp".into(),
+        args: vec!["acp".into()],
+        command: "omp acp".into(),
+        resolved_harness: "omp".into(),
+        acp_session_id: Some("sess_live_42".into()),
+        agent_name: Some("Oh My Pi".into()),
+        title: Some("Fix persistence".into()),
+        model: Some("claude-opus".into()),
+        models: None,
+        modes: None,
+        commands: Vec::new(),
+        usage: Some(ContextUsage { used: 12_000, size: Some(200_000) }),
+        status: DaemonStatus::Permission,
+        last_error: None,
+        last_outage: None,
+        exit_code: None,
+        exit_stderr: String::new(),
+        pending_permission: Some(PermissionRequest {
+            request_id: serde_json::json!(7),
+            tool_call_id: Some("tc_1".into()),
+            title: "Permission requested".into(),
+            name: None,
+            kind: None,
+            locations: Vec::new(),
+            diffs: Vec::new(),
+            raw_input: None,
+            detail: None,
+            options: vec![PermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            }],
+        }),
+        pending_permissions: Vec::new(),
+        pending_elicitation: None,
+        pending_elicitations: Vec::new(),
+        supports_steering: false,
+        queued_prompts: vec![DaemonQueuedPrompt {
+            id: 501,
+            text: "follow up".into(),
+            attachments: None,
+            blocks: vec![PromptBlock::Text("follow up".into())],
+            queued_at_ms: 1.0,
+        }],
+        replay: vec![
+            ReplayItem::UserPrompt { text: "make acp persist".into(), attachments: None },
+            ReplayItem::Thought { text: "designing acpd".into() },
+            ReplayItem::ToolCall {
+                data: ToolCallData {
+                    id: "tc_1".into(),
+                    title: "Edit src/acpd.rs".into(),
+                    name: Some("edit".into()),
+                    kind: Some("edit".into()),
+                    status: ToolStatus::InProgress,
+                    output: String::new(),
+                    raw_input: None,
+                },
+            },
+            ReplayItem::Assistant { text: "Working on it".into() },
+        ],
+    };
+
+    {
+        let app_owner_cell = app_owner_cell.clone();
+        let shell_cell = shell_cell.clone();
+        let client = client.clone();
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                let (app_owner, shell) = create_root(|| Shell {
+                    settings: signal(Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(vec![AgentTab {
+                        id: tab_id,
+                        cwd: "/tmp".into(),
+                        program: "omp".into(),
+                        args: vec!["acp".into()],
+                        label: "omp".into(),
+                        command: "omp acp".into(),
+                        status: AgentStatus::Starting,
+                        session_id: None,
+                        daemon_session_id: Some("acp-42-1".into()),
+                        model: None,
+                        prompt: None,
+                    }]),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                app_owner_cell.set(app_owner);
+                shell_cell.set(Some(shell));
+
+                attach(shell, tab_id, client, snapshot, rx);
+
+                let live = SESSIONS.with(|s| s.borrow().get(&tab_id).cloned()).expect("attached");
+                assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+                assert_eq!(live.entries.get_untracked().len(), 4);
+                assert_eq!(live.queued_prompts.get_untracked().len(), 1);
+                assert_eq!(live.queued_prompts.get_untracked()[0].text, "follow up");
+                let perm = live.permission.get_untracked().expect("permission restored");
+                assert_eq!(perm.title, "Edit src/acpd.rs");
+                assert_eq!(perm.name.as_deref(), Some("edit"));
+
+                let tab = shell.agent(tab_id).expect("tab exists");
+                assert_eq!(tab.session_id.as_deref(), Some("sess_live_42"));
+                assert_eq!(tab.daemon_session_id.as_deref(), Some("acp-42-1"));
+                assert_eq!(tab.label, "Fix persistence");
+                assert_eq!(tab.prompt.as_deref(), Some("make acp persist"));
+                assert_eq!(tab.status, AgentStatus::Permission);
+            }),
+        );
+    }
+
+    // Stream a live completion + daemon-dispatched queued prompt after reattach.
+    tx.send(AcpEvent::TextChunk(" — all done!".into())).unwrap();
+    tx.send(AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None }).unwrap();
+    tx.send(AcpEvent::QueuedPromptDispatched {
+        queued_id: 501,
+        text: "follow up".into(),
+        attachments: None,
+    })
+    .unwrap();
+
+    for _ in 0..20 {
+        core.run_component_tasks();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let app_owner = app_owner_cell.get();
+    let shell = shell_cell.get().unwrap();
+    run_in_core(
+        &mut core,
+        Box::new(move || {
+            let live = SESSIONS.with(|s| s.borrow().get(&tab_id).cloned()).expect("attached");
+            assert_eq!(live.status.get_untracked(), AgentStatus::Running);
+            assert!(live.queued_prompts.get_untracked().is_empty());
+            assert!(live.permission.get_untracked().is_none());
+            assert_eq!(shell.agent(tab_id).unwrap().prompt.as_deref(), Some("follow up"));
+            close(tab_id);
+            app_owner.dispose();
+        }),
+    );
+}
+
+#[test]
+fn detects_dynamic_semantic_tag_triggers_and_ignores_non_triggers() {
+    // Arbitrary dynamic tags: numeric, words, punctuation, Unicode.
+    assert_eq!(
+        detect_semantic_trigger(">1", ">1 ", Some(2)),
+        Some(SemanticTrigger {
+            before: String::new(),
+            tag: "1".into(),
+            after: String::new(),
+        })
+    );
+    assert_eq!(
+        detect_semantic_trigger(">orient", ">orient ", Some(7)),
+        Some(SemanticTrigger {
+            before: String::new(),
+            tag: "orient".into(),
+            after: String::new(),
+        })
+    );
+    assert_eq!(
+        detect_semantic_trigger(">role", ">role ", Some(5)),
+        Some(SemanticTrigger {
+            before: String::new(),
+            tag: "role".into(),
+            after: String::new(),
+        })
+    );
+    assert_eq!(
+        detect_semantic_trigger(">-foo", ">-foo ", Some(5)),
+        Some(SemanticTrigger {
+            before: String::new(),
+            tag: "-foo".into(),
+            after: String::new(),
+        })
+    );
+    assert_eq!(
+        detect_semantic_trigger(">_foo", ">_foo ", Some(5)),
+        Some(SemanticTrigger {
+            before: String::new(),
+            tag: "_foo".into(),
+            after: String::new(),
+        })
+    );
+    assert_eq!(
+        detect_semantic_trigger(">step.1", ">step.1 ", Some(7)),
+        Some(SemanticTrigger {
+            before: String::new(),
+            tag: "step.1".into(),
+            after: String::new(),
+        })
+    );
+
+    // Surrounding text and newlines.
+    assert_eq!(
+        detect_semantic_trigger("Intro\n>system-prompt_2\nOutro", "Intro\n>system-prompt_2 \nOutro", Some(22)),
+        Some(SemanticTrigger {
+            before: "Intro\n".into(),
+            tag: "system-prompt_2".into(),
+            after: "\nOutro".into(),
+        })
+    );
+
+    // Trigger after ordinary text and multi-byte UTF-8.
+    assert_eq!(
+        detect_semantic_trigger("café >contexté", "café >context é", Some(14)),
+        Some(SemanticTrigger {
+            before: "café ".into(),
+            tag: "context".into(),
+            after: "é".into(),
+        })
+    );
+
+    // Trigger when typing space right before an existing space (disambiguated by caret).
+    assert_eq!(
+        detect_semantic_trigger("Hello >orient world", "Hello >orient  world", Some(13)),
+        Some(SemanticTrigger {
+            before: "Hello ".into(),
+            tag: "orient".into(),
+            after: " world".into(),
+        })
+    );
+
+    // Non-triggers: bare `>`, nested `>>`, `>=`, legacy `$tag`, no leading whitespace boundary, paste, backspace, extra space.
+    assert_eq!(detect_semantic_trigger(">", "> ", Some(1)), None);
+    assert_eq!(detect_semantic_trigger(">>", ">> ", Some(2)), None);
+    assert_eq!(detect_semantic_trigger(">=", ">= ", Some(2)), None);
+    assert_eq!(detect_semantic_trigger("$orient", "$orient ", Some(7)), None);
+    assert_eq!(detect_semantic_trigger("foo>orient", "foo>orient ", Some(10)), None);
+    assert_eq!(detect_semantic_trigger("foo>1", "foo>1 ", Some(5)), None);
+    assert_eq!(detect_semantic_trigger("", "echo >HOME is set", Some(0)), None);
+    assert_eq!(detect_semantic_trigger(">orient x", ">orient ", Some(9)), None);
+    assert_eq!(detect_semantic_trigger(">orient ", ">orient  ", Some(8)), None);
+}
+
+#[test]
+fn serializes_semantic_blocks_preserving_position_and_multiline_content() {
+    // Example from spec: single role card.
+    assert_eq!(
+        serialize_composer_parts(&[
+            ComposerPart::Block {
+                tag: "role".into(),
+                content: "You are a senior engineer.".into(),
+            },
+            ComposerPart::Text(String::new()),
+        ]),
+        "<role>You are a senior engineer.</role>"
+    );
+
+    // Multiline block content + ordinary text before and after.
+    assert_eq!(
+        serialize_composer_parts(&[
+            ComposerPart::Text("Follow these instructions:\n".into()),
+            ComposerPart::Block {
+                tag: "role".into(),
+                content: "You are a senior engineer.\nBe concise.".into(),
+            },
+            ComposerPart::Text("Now review the diff.".into()),
+        ]),
+        "Follow these instructions:\n<role>You are a senior engineer.\nBe concise.</role>\nNow review the diff."
+    );
+
+    // Multiple blocks interleaved with ordinary text.
+    assert_eq!(
+        serialize_composer_parts(&[
+            ComposerPart::Block {
+                tag: "role".into(),
+                content: "Reviewer".into(),
+            },
+            ComposerPart::Block {
+                tag: "context".into(),
+                content: "Rust GUI".into(),
+            },
+            ComposerPart::Text(" and also ".into()),
+            ComposerPart::Block {
+                tag: "task".into(),
+                content: "Find edge cases".into(),
+            },
+            ComposerPart::Text(" please.".into()),
+        ]),
+        "<role>Reviewer</role>\n<context>Rust GUI</context> and also <task>Find edge cases</task> please."
+    );
+
+    // Inline surrounding text without trailing whitespace separates cleanly.
+    assert_eq!(
+        serialize_composer_parts(&[
+            ComposerPart::Text("Intro".into()),
+            ComposerPart::Block {
+                tag: "focus".into(),
+                content: "performance".into(),
+            },
+            ComposerPart::Text("Outro".into()),
+        ]),
+        "Intro\n<focus>performance</focus>\nOutro"
+    );
+
+    // Plain text only.
+    assert_eq!(
+        serialize_composer_parts(&[ComposerPart::Text("  hello world  ".into())]),
+        "hello world"
+    );
+}
+
+#[test]
+fn parses_xml_semantic_cards_in_prompts_and_markdown_output() {
+    // Single card and arbitrary numeric/word tags.
+    assert_eq!(
+        parse_semantic_parts("<1>First step</1>\n<orient>Check layout</orient>", false),
+        vec![
+            ComposerPart::Block { tag: "1".into(), content: "First step".into() },
+            ComposerPart::Block { tag: "orient".into(), content: "Check layout".into() },
+        ]
+    );
+
+    // Strips single outer wrapper newlines inside tags and separator newlines around blocks.
+    assert_eq!(
+        parse_semantic_parts("Intro\n<orient>\nLine 1\nLine 2\n</orient>\nOutro", true),
+        vec![
+            ComposerPart::Text("Intro".into()),
+            ComposerPart::Block { tag: "orient".into(), content: "Line 1\nLine 2".into() },
+            ComposerPart::Text("Outro".into()),
+        ]
+    );
+
+    // Ignores tags inside inline backticks and fenced code blocks for Markdown output.
+    let md = "Use `<role>text</role>` or:\n```xml\n<1>inside fence</1>\n```\n<summary>Real card</summary>";
+    assert_eq!(
+        parse_semantic_parts(md, true),
+        vec![
+            ComposerPart::Text("Use `<role>text</role>` or:\n```xml\n<1>inside fence</1>\n```".into()),
+            ComposerPart::Block { tag: "summary".into(), content: "Real card".into() },
+        ]
+    );
+
+    // Leaves unclosed tags, generics, and HTML-with-attributes untouched.
+    assert_eq!(
+        parse_semantic_parts("Vec<String> and <div class=\"x\">ok</div> and <orient>streaming", true),
+        vec![ComposerPart::Text(
+            "Vec<String> and <div class=\"x\">ok</div> and <orient>streaming".into()
+        )]
+    );
+
+    // Nested same-name tags stay balanced.
+    assert_eq!(
+        parse_semantic_parts("<box>a <box>b</box> c</box>", false),
+        vec![ComposerPart::Block { tag: "box".into(), content: "a <box>b</box> c".into() }]
+    );
+}
+
+#[test]
+fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+        let f = RefCell::new(Some(f));
+        let done = Rc::new(Cell::new(false));
+        let done_inner = done.clone();
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                (f.borrow_mut().take().unwrap())();
+                done_inner.set(true);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("rust op executes cleanly");
+        assert!(done.get(), "closure panicked inside reactive runtime");
+    };
+    run_in_core(
+        &mut core,
+        Box::new(|| {
+            let (owner, (composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+                create_root(|| {
+                    (
+                        signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                        signal(Vec::new()),
+                        signal(None),
+                    )
+                })
+            });
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries: owner.run(|| signal(Vec::new())),
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments,
+                attachments,
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                prompt_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus,
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Idle)),
+                model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(true)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
+            };
+
+            // 1. Typing `>role ` at start creates [Block(role), Text("")], focusing role.
+            let initial_id = live.composer_segments.with_untracked(|s| s[0].id);
+            let trig = detect_semantic_trigger(">role", ">role ", Some(5)).unwrap();
+            transform_text_to_semantic_block(&live, initial_id, trig);
+            let role_id = live.composer_segments.with_untracked(|s| {
+                assert_eq!(s.len(), 2);
+                assert!(matches!(&s[0].kind, ComposerSegmentKind::Block { tag, .. } if tag.as_ref() == "role"));
+                assert!(matches!(&s[1].kind, ComposerSegmentKind::Text { .. }));
+                s[0].id
+            });
+            assert_eq!(live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)), Some((role_id, Some(0))));
+            live.composer_segments.with_untracked(|s| s[0].text_signal().set("You are a senior engineer.".into()));
+            assert_eq!(serialize_composer(&live), "<role>You are a senior engineer.</role>");
+
+            // 2. Typing `Hello >task world` in the trailing text splits around the new block.
+            let trailing_id = live.composer_segments.with_untracked(|s| s[1].id);
+            let trig2 = detect_semantic_trigger("Hello >taskworld", "Hello >task world", Some(11)).unwrap();
+            transform_text_to_semantic_block(&live, trailing_id, trig2);
+            let task_id = live.composer_segments.with_untracked(|s| {
+                assert_eq!(s.len(), 4);
+                assert!(matches!(&s[1].kind, ComposerSegmentKind::Text { .. }));
+                assert!(matches!(&s[2].kind, ComposerSegmentKind::Block { tag, .. } if tag.as_ref() == "task"));
+                assert!(matches!(&s[3].kind, ComposerSegmentKind::Text { .. }));
+                s[2].text_signal().set("Fix bug\nAdd test".into());
+                s[2].id
+            });
+            assert_eq!(
+                serialize_composer(&live),
+                "<role>You are a senior engineer.</role>\nHello <task>Fix bug\nAdd test</task>\nworld"
+            );
+
+            // 3. Removing `task` merges `Hello ` and `world` back together and places caret at join.
+            remove_semantic_block(&live, task_id);
+            let merged_text_id = live.composer_segments.with_untracked(|s| {
+                assert_eq!(s.len(), 2);
+                assert_eq!(s[1].text_signal().get_untracked(), "Hello world");
+                s[1].id
+            });
+            assert_eq!(
+                live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)),
+                Some((merged_text_id, Some(6)))
+            );
+
+            // 4. Pruning an empty non-trailing text segment removes it, while trailing stays.
+            let t0_id = live.composer_segments.with_untracked(|s| s[1].id);
+            let trig3 = detect_semantic_trigger("Hello world>notes", "Hello world>notes ", Some(17));
+            assert!(trig3.is_none());
+            let trig3 = detect_semantic_trigger("Hello >notes", "Hello >notes ", Some(12)).unwrap();
+            transform_text_to_semantic_block(&live, t0_id, trig3);
+            let (mid_text_id, notes_id, end_text_id) = live.composer_segments.with_untracked(|s| {
+                assert_eq!(s.len(), 4);
+                (s[1].id, s[2].id, s[3].id)
+            });
+            // Backspace in empty trailing text moves focus to preceding block without dropping trailing text.
+            focus_prev_from_empty_text(&live, end_text_id);
+            assert_eq!(live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)), Some((notes_id, None)));
+            assert_eq!(live.composer_segments.with_untracked(Vec::len), 4);
+
+            // Clearing middle text and blurring prunes the empty middle text segment.
+            live.composer_segments.with_untracked(|s| s[1].text_signal().set(String::new()));
+            prune_empty_text_segment(&live, mid_text_id);
+            assert_eq!(live.composer_segments.with_untracked(Vec::len), 3);
+            prune_empty_text_segment(&live, end_text_id);
+            assert_eq!(live.composer_segments.with_untracked(Vec::len), 3);
+
+            // 5. Removing blocks restores the single plain text segment.
+            remove_semantic_block(&live, notes_id);
+            remove_semantic_block(&live, role_id);
+            live.composer_segments.with_untracked(|s| {
+                assert_eq!(s.len(), 1);
+                assert_eq!(s[0].text_signal().get_untracked(), "");
+            });
+
+            // 6. Pulling back serialized semantic text restores editable cards, and clearing resets cleanly.
+            set_composer_plain_text(&live, "<1>First</1>\nHello".into(), true);
+            live.composer_segments.with_untracked(|s| {
+                assert_eq!(s.len(), 2);
+                assert!(matches!(&s[0].kind, ComposerSegmentKind::Block { tag, content } if tag.as_ref() == "1" && content.get_untracked() == "First"));
+                assert_eq!(s[1].text_signal().get_untracked(), "Hello");
+            });
+            set_composer_plain_text(&live, "Hello world".into(), true);
+            assert_eq!(composer_single_plain_text(&live).as_deref(), Some("Hello world"));
+            clear_composer(&live, true);
+            assert!(composer_is_empty_untracked(&live));
+            assert_eq!(serialize_composer(&live), "");
+            owner.dispose();
+        }),
+    );
+}
+
+#[test]
+fn acp_pr_creation_triggers_shell_pr_refresh() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let _rt_guard = rt.enter();
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let call_id = Cell::new(0_u32);
+    let run_in_core = |core: &mut Core<ApproxTextEngine>, f: Box<dyn FnOnce()>| {
+        let next_id = call_id.get() + 1;
+        call_id.set(next_id);
+        let f = RefCell::new(Some(f));
+        let done = Rc::new(Cell::new(false));
+        let done_inner = done.clone();
+        core.apply(Op::Rust(RustOp {
+            call: next_id,
+            run: RustCall::Op(Box::new(move |_| {
+                (f.borrow_mut().take().unwrap())();
+                done_inner.set(true);
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("rust op executes cleanly");
+        assert!(done.get(), "closure panicked inside reactive runtime");
+    };
+
+    let tab_id = 999_004;
+    let shell_cell = Rc::new(Cell::new(None::<Shell>));
+    let app_owner_cell = Rc::new(Cell::new(None::<Owner>));
+    let live_cell = Rc::new(RefCell::new(None::<LiveAgent>));
+
+    let wait_pr_seq = |core: &mut Core<ApproxTextEngine>, shell: Shell, expected: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            core.run_component_tasks();
+            let seq = Rc::new(Cell::new(0_u64));
+            let seq_in = seq.clone();
+            run_in_core(
+                core,
+                Box::new(move || {
+                    seq_in.set(shell.pr_refresh.with_untracked(|m| m.get("/tmp").copied().unwrap_or(0)));
+                }),
+            );
+            if seq.get() >= expected {
+                return seq.get();
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for pr_refresh >= {expected}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+
+    {
+        let (shell_cell, app_owner_cell, live_cell) = (shell_cell.clone(), app_owner_cell.clone(), live_cell.clone());
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                let (app_owner, shell) = create_root(|| Shell {
+                    settings: signal(Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                });
+                app_owner_cell.set(Some(app_owner));
+                shell_cell.set(Some(shell));
+
+                start(
+                    shell,
+                    tab_id,
+                    "/tmp".into(),
+                    "/bin/sh".into(),
+                    vec!["-c".into(), "cat >/dev/null".into()],
+                    "mock acp".into(),
+                    None,
+                );
+                let live = SESSIONS
+                    .with(|s| s.borrow().get(&tab_id).cloned())
+                    .expect("session registered");
+
+                app_owner.run(|| {
+                    // 1. Replay while Starting must NOT trigger a PR refresh.
+                    apply_event(
+                        shell,
+                        tab_id,
+                        &live,
+                        AcpEvent::ToolCall(ToolCallData {
+                            id: "tc_replay".into(),
+                            title: "gh pr create --fill".into(),
+                            name: Some("bash".into()),
+                            kind: Some("execute".into()),
+                            status: ToolStatus::Completed,
+                            output: "https://github.com/acme/rivet/pull/1\n".into(),
+                            raw_input: Some(serde_json::json!({"command": "gh pr create --fill"})),
+                        }),
+                    );
+                    assert_eq!(shell.pr_refresh.with_untracked(|m| m.get("/tmp").copied().unwrap_or(0)), 0);
+
+                    // 2. Live session: in-progress `gh pr create` does not trigger until Completed.
+                    live.status.set(AgentStatus::Running);
+                    apply_event(
+                        shell,
+                        tab_id,
+                        &live,
+                        AcpEvent::ToolCall(ToolCallData {
+                            id: "tc_pr_1".into(),
+                            title: "Create PR".into(),
+                            name: Some("bash".into()),
+                            kind: Some("execute".into()),
+                            status: ToolStatus::InProgress,
+                            output: String::new(),
+                            raw_input: Some(serde_json::json!({"command": "gh pr create --fill"})),
+                        }),
+                    );
+                    assert!(!live.turn_pr_refreshed.get());
+
+                    // 3. Completing `gh pr create` triggers a PR refresh immediately.
+                    apply_event(
+                        shell,
+                        tab_id,
+                        &live,
+                        AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                            id: "tc_pr_1".into(),
+                            title: None,
+                            name: None,
+                            kind: None,
+                            status: Some(ToolStatus::Completed),
+                            output: Some("https://github.com/acme/rivet/pull/42\n".into()),
+                            raw_input: None,
+                        }),
+                    );
+                    assert!(live.turn_pr_refreshed.get());
+                });
+                *live_cell.borrow_mut() = Some(live);
+            }),
+        );
+    }
+
+    let shell = shell_cell.get().expect("shell created");
+    assert_eq!(wait_pr_seq(&mut core, shell, 1), 1);
+
+    // 4. Read tool printing a PR URL must not refresh, while assistant text
+    //    mentioning a PR URL on a new turn's TurnDone triggers a refresh.
+    {
+        let live = live_cell.borrow().clone().expect("live session");
+        let app_owner = app_owner_cell.get().expect("app owner");
+        run_in_core(
+            &mut core,
+            Box::new(move || {
+                app_owner.run(|| {
+                    apply_event(
+                        shell,
+                        tab_id,
+                        &live,
+                        AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None },
+                    );
+                    live.status.set(AgentStatus::Running);
+                    append_user(&live, "open another PR".into());
+                    apply_event(
+                        shell,
+                        tab_id,
+                        &live,
+                        AcpEvent::ToolCall(ToolCallData {
+                            id: "tc_read".into(),
+                            title: "Read src/web.rs".into(),
+                            name: Some("read_file".into()),
+                            kind: Some("read".into()),
+                            status: ToolStatus::Completed,
+                            output: "https://github.com/acme/rivet/pull/42/files".into(),
+                            raw_input: None,
+                        }),
+                    );
+                    assert!(!live.turn_pr_refreshed.get());
+
+                    append_assistant(&live, "Opened PR https://github.com/acme/rivet/pull/43".into());
+                    apply_event(
+                        shell,
+                        tab_id,
+                        &live,
+                        AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None },
+                    );
+                });
+            }),
+        );
+    }
+    assert_eq!(wait_pr_seq(&mut core, shell, 2), 2);
+
+    // Clean up.
+    run_in_core(
+        &mut core,
+        Box::new(move || {
+            close(tab_id);
+            if let Some(owner) = app_owner_cell.take() {
+                owner.dispose();
+            }
+        }),
+    );
+}
+
+#[test]
+fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
+    use nsh_base::{h_resizable, resizable_panel};
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, Op,
+        element::{Root, RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+    const TEST_TAB_ID: u64 = 999_891;
+
+    thread_local! {
+        static TEST_LIVE: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+        static TEST_FONT: Cell<f32> = const { Cell::new(0.0) };
+    }
+
+    #[component]
+    fn TestHost() -> impl IntoElement {
+        theme::provide();
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![AgentTab {
+                id: TEST_TAB_ID,
+                cwd: "/tmp".into(),
+                program: "omp".into(),
+                args: vec!["acp".into()],
+                label: "omp".into(),
+                command: "omp acp".into(),
+                status: AgentStatus::Idle,
+                session_id: None,
+                daemon_session_id: None,
+                model: None,
+                prompt: None,
+            }]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(HashMap::new()),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+        TEST_FONT.with(|f| f.set(shell.font_size_tracked()));
+
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                let initial = vec![ThreadEntry {
+                    key: next_key(),
+                    kind: EntryKind::Assistant {
+                        text: signal("First reply with `alpha`".into()),
+                        streaming: signal(false),
+                    },
+                }];
+                (
+                    signal(initial),
+                    signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        let live = LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Idle)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(true)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            outage: OutageSignals::new(owner),
+        };
+        SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live.clone()));
+        TEST_LIVE.with(|c| *c.borrow_mut() = Some(live));
+
+        view().flex_1().child(
+            h_resizable().flex_1().child(
+                resizable_panel()
+                    .min_size(px(300.0))
+                    .child(each(
+                        move || vec![TEST_TAB_ID],
+                        |id| *id,
+                        move |id, _| agent_view().tab(id.get_untracked() as u32).group(0).flex_1().into_element(),
+                    )),
+            ),
+        )
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<TestHost>(|| ()));
+    let batch1 = core.commit().expect("initial mount commits");
+
+    let base_font = TEST_FONT.with(Cell::get);
+    let expected_prose = base_font + 1.0;
+    let expected_code = base_font;
+
+    let find_text_sizes = |items: &[MountItem], needle: &str| -> (String, Vec<f32>) {
+        items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { text, .. } if text.text.contains(needle) => {
+                    Some((text.text.clone(), text.spans.iter().map(|s| s.style.font_size.0).collect()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected mounted text containing {needle:?}"))
+    };
+
+    let (first_text, first_sizes) = find_text_sizes(&batch1.items, "First reply");
+    assert_eq!(first_sizes, vec![expected_prose, expected_code]);
+    assert!(first_text.contains('\u{fffc}'), "initial inline code should keep markdown_parts padding");
+
+    // Append a user turn and a brand-new live-streamed assistant reply after
+    // ResizablePanel has already rendered (so a new TextView component mounts).
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let live = TEST_LIVE.with(|c| c.borrow().clone().expect("live"));
+            append_user(&live, "follow up".into());
+            append_assistant(&live, "Second reply with `beta`".into());
+            assert_eq!(live.entries.get_untracked().len(), 3);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("append_assistant succeeds");
+    let batch2 = core.commit().expect("live reply commits");
+
+    let (second_text, second_sizes) = find_text_sizes(&batch2.items, "Second reply");
+    assert_eq!(
+        second_sizes,
+        vec![expected_prose, expected_code],
+        "live-streamed reply must inherit AgentView's markdown_parts instead of TextView's 15pt/13pt defaults"
+    );
+    assert!(
+        second_text.contains('\u{fffc}'),
+        "live-streamed inline code should keep markdown_parts padding"
+    );
+
+    // Clean up session state.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(|_| {
+            close(TEST_TAB_ID);
+            TEST_LIVE.with(|c| c.borrow_mut().take());
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
+#[test]
+fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, Op,
+        element::{Root, RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+    const TEST_TAB_ID: u64 = 999_892;
+
+    thread_local! {
+        static WAVE_PLAYED: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn TestHost() -> impl IntoElement {
+        theme::provide();
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![AgentTab {
+                id: TEST_TAB_ID,
+                cwd: "/tmp".into(),
+                program: "omp".into(),
+                args: vec!["acp".into()],
+                label: "omp".into(),
+                command: "omp acp".into(),
+                status: AgentStatus::Starting,
+                session_id: None,
+                daemon_session_id: None,
+                model: None,
+                prompt: None,
+            }]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(HashMap::new()),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                (
+                    signal(Vec::new()),
+                    signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        let wave_played = Rc::new(Cell::new(false));
+        WAVE_PLAYED.with(|w| *w.borrow_mut() = Some(wave_played.clone()));
+        let live = LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Starting)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: nsh_core::time::unix_ms(),
+            wave_played,
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(false)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            outage: OutageSignals::new(owner),
+        };
+        SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
+
+        view().flex_1().child(agent_view().tab(TEST_TAB_ID as u32).group(0).flex_1())
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<TestHost>(|| ()));
+    let batch = core.commit().expect("initial mount commits");
+
+    let shader_id = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Shader { id, layer: Some(_) } => Some(*id),
+            _ => None,
+        })
+        .expect("AgentView must emit a mounted MountItem::Shader layer for the dot-wave backdrop");
+
+    let shader_frame = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Frame { id, frame } if *id == shader_id => Some(*frame),
+            _ => None,
+        })
+        .expect("dot-wave ShaderView must receive a layout frame");
+    assert!(
+        (shader_frame.size.width.0 - 800.0).abs() < 1.0 && (shader_frame.size.height.0 - 600.0).abs() < 1.0,
+        "dot-wave ShaderView should fill the AgentView container, got {:?}",
+        shader_frame.size
+    );
+    assert!(
+        WAVE_PLAYED.with(|w| w.borrow().as_ref().is_some_and(|flag| flag.get())),
+        "initial mount of a starting ACP session should trigger the one-shot load wave"
+    );
+
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            close(TEST_TAB_ID);
+            WAVE_PLAYED.with(|w| w.borrow_mut().take());
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
+#[test]
+fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, Op,
+        desktop::{WindowMode, WindowPlacement, WindowState},
+        element::{Environment, Root, RustCall, RustOp, ToJs},
+        platform::Os,
+    };
+    use crate::{collapse::Collapse, panes::Columns, settings::Settings, state::AgentTab};
+
+    const TEST_TAB_ID: u64 = 999_893;
+    const OTHER_TAB_ID: u64 = 999_894;
+
+    thread_local! {
+        static TEST_SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+        static TEST_GROUPS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    #[component]
+    fn TestHost() -> impl IntoElement {
+        theme::provide();
+        let mut cols = Columns::default();
+        cols.add(OTHER_TAB_ID, true);
+        let other_group = cols.active_group;
+        cols.add(TEST_TAB_ID, true);
+        let acp_group = cols.active_group;
+        // Start with the non-ACP column active so the ACP tab mounts inactive.
+        cols.active_group = other_group;
+        TEST_GROUPS.with(|g| g.set((other_group, acp_group)));
+
+        let mut columns = HashMap::new();
+        columns.insert("/tmp".to_owned(), cols);
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![AgentTab {
+                id: TEST_TAB_ID,
+                cwd: "/tmp".into(),
+                program: "omp".into(),
+                args: vec!["acp".into()],
+                label: "omp".into(),
+                command: "omp acp".into(),
+                status: AgentStatus::Idle,
+                session_id: None,
+                daemon_session_id: None,
+                model: None,
+                prompt: None,
+            }]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(columns),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+        TEST_SHELL.with(|s| *s.borrow_mut() = Some(shell));
+
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                let block = ComposerSegment::new_block(Owner::current(), "role", "reviewer".into());
+                let text = ComposerSegment::new_text_in_current_owner("check this".into());
+                (
+                    signal(Vec::new()),
+                    signal(vec![block, text]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        let live = LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Idle)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(false)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            outage: OutageSignals::new(owner),
+        };
+        SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
+
+        view().flex_1().child(agent_view().tab(TEST_TAB_ID as u32).group(acp_group as u32).flex_1())
+    }
+
+    let set_window_focused = |core: &mut Core<ApproxTextEngine>, focused: bool| {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+        let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        state.focused = focused;
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            window_state: Some(state),
+            ..Default::default()
+        });
+    };
+
+    let focused_inputs = |batch: Option<&nsh_core::MountBatch>| -> Vec<u32> {
+        batch
+            .into_iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|item| match item {
+                MountItem::Command { id, command: Command::Focus } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    set_window_focused(&mut core, true);
+    core.mount_root(&Root::new::<TestHost>(|| ()));
+    let batch1 = core.commit().expect("initial mount commits");
+
+    let (other_group, acp_group) = TEST_GROUPS.with(Cell::get);
+    let input_ids: Vec<u32> = batch1
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Create { id, kind: nsh_core::ViewKind::Input } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(input_ids.len(), 2, "expected semantic block input + trailing text input");
+    let block_input_id = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Input { id, config } if config.placeholder == "Write role…" => Some(*id),
+            _ => None,
+        })
+        .expect("semantic block input should mount");
+    let text_input_id = *input_ids
+        .iter()
+        .find(|&&id| id != block_input_id)
+        .expect("trailing text input should mount");
+
+    // TestHost mounts a root view under ROOT_ID, and AgentView is its single child.
+    let host_view_id = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Insert { parent, child, .. } if *parent == nsh_core::ROOT_ID => Some(*child),
+            _ => None,
+        })
+        .expect("TestHost root view should be inserted under ROOT_ID");
+    let agent_root_id = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Insert { parent, child, .. } if *parent == host_view_id => Some(*child),
+            _ => None,
+        })
+        .expect("AgentView root should be inserted under TestHost root");
+
+    // 1. Inactive ACP column must not steal focus on mount or OS window refocus.
+    assert!(focused_inputs(Some(&batch1)).is_empty(), "inactive ACP tab should not emit Focus on mount");
+    set_window_focused(&mut core, false);
+    let _ = core.commit();
+    set_window_focused(&mut core, true);
+    let batch_inactive_win = core.commit();
+    assert!(
+        focused_inputs(batch_inactive_win.as_ref()).is_empty(),
+        "OS window focus must not steal focus when another column is active"
+    );
+
+    // 2. Clicking the ACP view activates its column and focuses the trailing composer input.
+    assert!(core.component_event(agent_root_id, EventKind::Press, &EventPayload::None));
+    let batch_click = core.commit();
+    assert!(
+        focused_inputs(batch_click.as_ref()).contains(&text_input_id),
+        "clicking AgentView should focus the composer input, got {:?}",
+        focused_inputs(batch_click.as_ref())
+    );
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+            assert_eq!(
+                shell.columns.with_untracked(|c| c.get("/tmp").map(|cols| cols.active_group)),
+                Some(acp_group),
+                "clicking AgentView should activate its column"
+            );
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+
+    // 3. Regaining OS window focus while ACP column is active focuses the composer input.
+    set_window_focused(&mut core, false);
+    let _ = core.commit();
+    set_window_focused(&mut core, true);
+    let batch_win_focus = core.commit();
+    assert!(
+        focused_inputs(batch_win_focus.as_ref()).contains(&text_input_id),
+        "regaining OS window focus should focus the composer input, got {:?}",
+        focused_inputs(batch_win_focus.as_ref())
+    );
+
+    // 4. Focusing and blurring the semantic block card remembers it as the refocus target.
+    assert!(core.component_event(block_input_id, EventKind::Focus, &EventPayload::None));
+    let _ = core.commit();
+    assert!(core.component_event(block_input_id, EventKind::Blur, &EventPayload::None));
+    let _ = core.commit();
+    set_window_focused(&mut core, false);
+    let _ = core.commit();
+    set_window_focused(&mut core, true);
+    let batch_block_refocus = core.commit();
+    assert!(
+        focused_inputs(batch_block_refocus.as_ref()).contains(&block_input_id),
+        "regaining focus should restore focus to the last focused semantic block input, got {:?}",
+        focused_inputs(batch_block_refocus.as_ref())
+    );
+
+    // 5. While panes_overlay is open, OS window focus must not steal focus; closing it restores focus.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(|_| {
+            let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+            shell.panes_overlay.set(true);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    let _ = core.commit();
+    set_window_focused(&mut core, false);
+    let _ = core.commit();
+    set_window_focused(&mut core, true);
+    let batch_overlay_win = core.commit();
+    assert!(
+        focused_inputs(batch_overlay_win.as_ref()).is_empty(),
+        "OS window focus must not focus composer while panes overlay is open"
+    );
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 3,
+        run: RustCall::Op(Box::new(|_| {
+            let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+            shell.panes_overlay.set(false);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    let batch_overlay_close = core.commit();
+    assert!(
+        focused_inputs(batch_overlay_close.as_ref()).contains(&block_input_id),
+        "closing panes overlay should focus the composer input"
+    );
+
+    // 6. Switching away to another column and back via focus_column focuses the composer input.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 4,
+        run: RustCall::Op(Box::new(move |_| {
+            let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+            shell.focus_column(other_group);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    let _ = core.commit();
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 5,
+        run: RustCall::Op(Box::new(move |_| {
+            let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+            shell.focus_column(acp_group);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    let batch_col_focus = core.commit();
+    assert!(
+        focused_inputs(batch_col_focus.as_ref()).contains(&block_input_id),
+        "activating ACP column should focus the composer input"
+    );
+
+    // Clean up session state.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 6,
+        run: RustCall::Op(Box::new(|_| {
+            close(TEST_TAB_ID);
+            TEST_SHELL.with(|s| s.borrow_mut().take());
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
+#[test]
+fn parses_omp_phased_todo_output_without_duplicating_remaining_items() {
+    let output = "\
+Remaining items (3):
+  - Run pytest, ruff, pyright for ticket-to-gherkin, uat-restate, uat-telemetry [in_progress] (Verify & Push)
+  - Run repo checks (check-agent-docs, check-repo-guards, check-doc-drift, ripwire) [pending] (Verify & Push)
+  - Commit, push, and reply on thread #4761488187 [pending] (Verify & Push)
+Overall: 2/5 done, 3 open.
+Active phase 2/2 \"Verify & Push\" (0/3).
+  Implement:
+- [X] Fetch `state` and `team.states` together on every `post.snapshot()` page (deleting `_state_selection`/`_next_state`/`_workflow_state`)
+- [X] Add regression test for team move between comment pages and update page-2 snapshot test mocks
+  Verify & Push:
+- [ ] Run pytest, ruff, pyright for ticket-to-gherkin, uat-restate, uat-telemetry
+- [ ] Run repo checks (check-agent-docs, check-repo-guards, check-doc-drift, ripwire)
+- [ ] Commit, push, and reply on thread #4761488187";
+
+    let snap = parse_todo_snapshot(output, None).expect("parsed OMP todo snapshot");
+    assert_eq!(snap.phases.len(), 2);
+    assert_eq!(snap.phases[0].title.as_deref(), Some("Implement"));
+    assert_eq!(snap.phases[0].items.len(), 2);
+    assert_eq!(snap.phases[0].items[0].status, TodoStatus::Completed);
+    assert_eq!(snap.phases[0].items[1].status, TodoStatus::Completed);
+
+    assert_eq!(snap.phases[1].title.as_deref(), Some("Verify & Push"));
+    assert_eq!(snap.phases[1].items.len(), 3);
+    // Cross-referenced `[in_progress]` from `Remaining items` upgrades `[ ]` -> `InProgress`.
+    assert_eq!(snap.phases[1].items[0].status, TodoStatus::InProgress);
+    assert_eq!(snap.phases[1].items[1].status, TodoStatus::Pending);
+    assert!(snap.phases[1].items[1].text.contains("(check-agent-docs, check-repo-guards, check-doc-drift, ripwire)"));
+    assert_eq!(snap.phases[1].items[2].status, TodoStatus::Pending);
+
+    assert_eq!(snap.active_phase_index, Some(1));
+    assert_eq!(snap.active_phase_title(), Some("Verify & Push"));
+    assert_eq!(snap.overall_done, 2);
+    assert_eq!(snap.overall_total, 5);
+    assert_eq!(snap.overall_open, 3);
+    assert_eq!(snap.footer_summary(), "2 of 5 done · 3 open · phase 2/2");
+
+    // Also backfills a trailing phase whose body was truncated before its items.
+    let truncated = "\
+Remaining items (2):
+  - Run pytest [in_progress] (Verify & Push)
+  - Commit and push [pending] (Verify & Push)
+Overall: 1/3 done, 2 open.
+Active phase 2/2 \"Verify & Push\" (0/2).
+  Implement:
+- [X] Update snapshot fetch
+  Verify & Push:";
+    let snap_trunc = parse_todo_snapshot(truncated, None).expect("parsed truncated OMP todo");
+    assert_eq!(snap_trunc.phases.len(), 2);
+    assert_eq!(snap_trunc.phases[1].items.len(), 2);
+    assert_eq!(snap_trunc.phases[1].items[0].status, TodoStatus::InProgress);
+    assert_eq!(snap_trunc.phases[1].items[1].status, TodoStatus::Pending);
+}
+
+#[test]
+fn parses_structured_json_todo_inputs_and_flat_checklists() {
+    // Claude Code `TodoWrite` rawInput when output is a plain confirmation string.
+    let claude_input = serde_json::json!({
+        "todos": [
+            { "content": "Inspect question card", "status": "completed" },
+            { "content": "Design todo card", "status": "in_progress", "notes": "Match 15px radio rings" },
+            { "content": "Run cargo test", "status": "pending" }
+        ]
+    });
+    let snap = parse_todo_snapshot("Todos have been modified successfully.", Some(&claude_input))
+        .expect("falls back to TodoWrite rawInput");
+    assert_eq!(snap.phases.len(), 1);
+    assert_eq!(snap.phases[0].title, None);
+    assert_eq!(snap.phases[0].items.len(), 3);
+    assert_eq!(snap.phases[0].items[0].status, TodoStatus::Completed);
+    assert_eq!(snap.phases[0].items[1].status, TodoStatus::InProgress);
+    assert_eq!(snap.phases[0].items[1].details.as_deref(), Some("Match 15px radio rings"));
+    assert_eq!(snap.overall_done, 1);
+    assert_eq!(snap.overall_total, 3);
+    assert_eq!(snap.overall_open, 2);
+    assert_eq!(snap.footer_summary(), "1 of 3 done · 2 open");
+
+    // Codex `update_plan` rawInput with explanation.
+    let codex_input = serde_json::json!({
+        "explanation": "Focusing on parser coverage next",
+        "plan": [
+            { "step": "Add parser", "status": "completed" },
+            { "step": "Add unit tests", "status": "completed" }
+        ]
+    });
+    let plan = parse_todo_snapshot("", Some(&codex_input)).expect("parses Codex plan");
+    assert!(plan.all_complete());
+    assert_eq!(plan.summary_note.as_deref(), Some("Focusing on parser coverage next"));
+    assert_eq!(plan.footer_summary(), "2 of 2 done · all complete");
+
+    // OMP `todo_write` replace ops rawInput while tool is still running.
+    let omp_ops = serde_json::json!({
+        "ops": [
+            {
+                "op": "replace",
+                "phases": [
+                    {
+                        "name": "Build",
+                        "tasks": [
+                            { "content": "Wire card", "status": "in_progress" },
+                            { "content": "Verify tests", "status": "pending" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let omp = parse_todo_snapshot("", Some(&omp_ops)).expect("parses OMP ops");
+    assert_eq!(omp.phases[0].title.as_deref(), Some("Build"));
+    assert_eq!(omp.active_item().map(|(_, i)| i.text.as_str()), Some("Wire card"));
+
+    // Plain markdown checklist with parenthetical status.
+    let md = "- [x] Done step\n- [ ] Active step (in_progress)\n- [-] Skipped step\n";
+    let flat = parse_todo_snapshot(md, None).expect("parses markdown checklist");
+    assert_eq!(flat.phases[0].items[0].status, TodoStatus::Completed);
+    assert_eq!(flat.phases[0].items[1].status, TodoStatus::InProgress);
+    assert_eq!(flat.phases[0].items[1].text, "Active step");
+    assert_eq!(flat.phases[0].items[2].status, TodoStatus::Cancelled);
+}
+
+#[test]
+fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let owner = Owner::detached();
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries: owner.run(|| signal(Vec::new())),
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments: owner.run(|| signal(Vec::new())),
+                attachments: owner.run(|| signal(Vec::new())),
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                prompt_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus: owner.run(|| signal(None)),
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Running)),
+                model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(true)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
+            };
+
+            let mk_tool = |name: &str| {
+                owner.run(|| ToolSignals {
+                    key: next_key(),
+                    title: signal(name.to_owned()),
+                    name: signal(Some(name.to_owned())),
+                    kind: signal(None),
+                    status: signal(ToolStatus::Completed),
+                    output: signal(String::new()),
+                    raw_input: signal(None),
+                    expanded: signal(false),
+                    animate_in: signal(None),
+                })
+            };
+
+            let todo1 = mk_tool("todo");
+            live.tool_calls.borrow_mut().insert("tc_1".into(), todo1);
+            reveal_tool(&live, todo1, None);
+            assert!(todo1.expanded.get_untracked(), "first todo card opens expanded");
+
+            let subagent = mk_tool("task");
+            live.tool_calls.borrow_mut().insert("tc_2".into(), subagent);
+            reveal_tool(&live, subagent, None);
+            assert!(!subagent.expanded.get_untracked(), "non-todo cards keep default collapsed state");
+            assert!(todo1.expanded.get_untracked(), "non-todo tools do not collapse active todo card");
+
+            let todo2 = mk_tool("todo_write");
+            live.tool_calls.borrow_mut().insert("tc_3".into(), todo2);
+            reveal_tool(&live, todo2, None);
+            assert!(!todo1.expanded.get_untracked(), "older todo card auto-collapses on newer todo");
+            assert!(todo2.expanded.get_untracked(), "newest todo card opens expanded");
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("todo lifecycle test passes");
+}
+
+#[test]
+fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let owner = Owner::detached();
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries: owner.run(|| signal(Vec::new())),
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments: owner.run(|| signal(Vec::new())),
+                attachments: owner.run(|| signal(Vec::new())),
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                prompt_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus: owner.run(|| signal(None)),
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Running)),
+                model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(true)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
+            };
+
+            let mk_todo = |status: ToolStatus, out: &str| {
+                owner.run(|| ToolSignals {
+                    key: next_key(),
+                    title: signal("todo_write".to_owned()),
+                    name: signal(Some("todo_write".to_owned())),
+                    kind: signal(None),
+                    status: signal(status),
+                    output: signal(out.to_owned()),
+                    raw_input: signal(None),
+                    expanded: signal(false),
+                    animate_in: signal(None),
+                })
+            };
+
+            // 1. First incomplete todo anchors in composer (open by default) and hides inline.
+            let todo1 = mk_todo(ToolStatus::Completed, "- [~] Build parser\n- [ ] Add tests");
+            live.tool_calls.borrow_mut().insert("tc_1".into(), todo1);
+            reveal_tool(&live, todo1, None);
+            assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo1.key));
+            assert!(live.active_todo_expanded.get_untracked());
+            assert!(is_todo_tool_anchored_untracked(todo1));
+            assert!(is_todo_hidden_inline(todo1, live.active_todo.get_untracked(), live.superseded_todos));
+
+            // 2. Updated incomplete todo supersedes #1, stays anchored, and preserves user collapse.
+            live.active_todo_expanded.set(false);
+            let todo2 = mk_todo(ToolStatus::Completed, "- [x] Build parser\n- [~] Add tests");
+            live.tool_calls.borrow_mut().insert("tc_2".into(), todo2);
+            reveal_tool(&live, todo2, None);
+            assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo2.key));
+            assert!(!live.active_todo_expanded.get_untracked());
+            assert!(is_todo_hidden_inline(todo1, live.active_todo.get_untracked(), live.superseded_todos));
+            assert!(is_todo_hidden_inline(todo2, live.active_todo.get_untracked(), live.superseded_todos));
+
+            // 3. A failed todo call without a snapshot must not clobber active #2.
+            let failed = mk_todo(ToolStatus::Failed, "invalid schema");
+            live.tool_calls.borrow_mut().insert("tc_err".into(), failed);
+            reveal_tool(&live, failed, None);
+            assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo2.key));
+
+            // 4. Completing all items unanchors #3 from the composer and reveals it inline.
+            let todo3 = mk_todo(ToolStatus::Completed, "- [x] Build parser\n- [x] Add tests");
+            live.tool_calls.borrow_mut().insert("tc_3".into(), todo3);
+            reveal_tool(&live, todo3, None);
+            assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo3.key));
+            assert!(!is_todo_tool_anchored_untracked(todo3));
+            assert!(is_todo_hidden_inline(todo2, live.active_todo.get_untracked(), live.superseded_todos));
+            assert!(!is_todo_hidden_inline(todo3, live.active_todo.get_untracked(), live.superseded_todos));
+
+            // 5. Starting a fresh todo later keeps completed #3 visible inline and reopens #4 expanded.
+            let todo4 = mk_todo(ToolStatus::Completed, "- [~] Ship release\n- [ ] Announce");
+            live.tool_calls.borrow_mut().insert("tc_4".into(), todo4);
+            reveal_tool(&live, todo4, None);
+            assert_eq!(live.active_todo.get_untracked().map(|t| t.key), Some(todo4.key));
+            assert!(live.active_todo_expanded.get_untracked());
+            assert!(is_todo_tool_anchored_untracked(todo4));
+            assert!(!is_todo_hidden_inline(todo3, live.active_todo.get_untracked(), live.superseded_todos));
+            assert!(is_todo_hidden_inline(todo4, live.active_todo.get_untracked(), live.superseded_todos));
+
+            // 6. Manually dismissing #4 unanchors it and reveals it inline.
+            live.active_todo.set(None);
+            assert!(!is_todo_hidden_inline(todo4, live.active_todo.get_untracked(), live.superseded_todos));
+
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("anchored todo lifecycle test passes");
+}
+
+#[test]
+fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let owner = Owner::detached();
+            let shell = owner.run(|| Shell {
+                settings: signal(crate::settings::Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(Vec::new()),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(crate::collapse::Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+            let tab_id = 9901;
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries: owner.run(|| signal(Vec::new())),
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments: owner.run(|| signal(Vec::new())),
+                attachments: owner.run(|| signal(Vec::new())),
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                prompt_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus: owner.run(|| signal(None)),
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Running)),
+                model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(true)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
+            };
+
+            let raw_ask_input = serde_json::json!({
+                "questions": [{
+                    "question": "Where should the TODO card live?",
+                    "options": ["Full-width card", "Detail drawer"]
+                }]
+            });
+
+            // 1. Agent starts `ask` tool with rawInput.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCall(ToolCallData {
+                    id: "tc_ask_1".into(),
+                    title: "ask".into(),
+                    name: Some("ask".into()),
+                    kind: None,
+                    status: ToolStatus::InProgress,
+                    output: String::new(),
+                    raw_input: Some(raw_ask_input.clone()),
+                }),
+            );
+
+            // 2. Agent sends interactive ACP elicitation -> question card appears once.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ElicitationRequest(crate::acp::ElicitationRequest {
+                    request_id: serde_json::json!(101),
+                    message: "Where should the TODO card live?".into(),
+                    fields: vec![crate::acp::ElicitationField {
+                        key: "placement".into(),
+                        label: "Where should the TODO card live?".into(),
+                        description: None,
+                        required: true,
+                        kind: ElicitationFieldKind::SingleSelect(vec![
+                            crate::acp::ElicitationOption {
+                                value: "card".into(),
+                                label: "Full-width card".into(),
+                                description: None,
+                            },
+                            crate::acp::ElicitationOption {
+                                value: "drawer".into(),
+                                label: "Detail drawer".into(),
+                                description: None,
+                            },
+                        ]),
+                    }],
+                }),
+            );
+            assert!(live.question.with_untracked(Option::is_some));
+
+            // 3. User answers the elicitation card.
+            activate_question_option(shell, tab_id, &live, 0, 0);
+            assert!(live.question.with_untracked(Option::is_none));
+
+            // 4. Agent finishes `ask` tool call and echoes `rawInput` on completion.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                    id: "tc_ask_1".into(),
+                    title: None,
+                    name: Some("ask".into()),
+                    kind: None,
+                    status: Some(ToolStatus::Completed),
+                    output: Some("Answered: Full-width card".into()),
+                    raw_input: Some(raw_ask_input.clone()),
+                }),
+            );
+
+            // 5. Agent emits a normal numbered summary and ends the turn.
+            append_assistant(&live, "Done! Summary:\n1. Added card\n2. Added tests".into());
+            apply_turn_done(shell, tab_id, &live, Some("end_turn".into()), None);
+            assert!(
+                live.question.with_untracked(Option::is_none),
+                "completed ask tool after answered elicitation must not reopen the question card"
+            );
+
+            // 6. On a subsequent turn WITHOUT elicitation, non-interactive `ask_question` still works.
+            live.status.set(AgentStatus::Running);
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCall(ToolCallData {
+                    id: "tc_ask_2".into(),
+                    title: "ask_question".into(),
+                    name: Some("ask_question".into()),
+                    kind: None,
+                    status: ToolStatus::Completed,
+                    output: String::new(),
+                    raw_input: Some(raw_ask_input),
+                }),
+            );
+            apply_turn_done(shell, tab_id, &live, Some("end_turn".into()), None);
+            assert!(
+                live.question.with_untracked(Option::is_some),
+                "non-elicitation ask tool fallback still opens ReplyPrompt once"
+            );
+
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("elicitation deduplication test passes");
+}
+
+#[test]
+fn caret_edge_detection_handles_newlines_selection_and_soft_wrap() {
+    assert_eq!(caret_at_segment_edges("", (0, 0), None), (true, true));
+    assert_eq!(caret_at_segment_edges("hello", (2, 2), None), (true, true));
+    assert_eq!(caret_at_segment_edges("hello", (1, 4), None), (false, false));
+    assert_eq!(caret_at_segment_edges("line1\nline2\nline3", (3, 3), None), (true, false));
+    assert_eq!(caret_at_segment_edges("line1\nline2\nline3", (8, 8), None), (false, false));
+    assert_eq!(caret_at_segment_edges("line1\nline2\nline3", (14, 14), None), (false, true));
+    // Soft-wrapped 2-line single paragraph (content_h = 36, line_h = 18, top_pad = 8):
+    // visual line 0 (y = 8) is top-only; visual line 1 (y = 26) is bottom-only.
+    assert_eq!(caret_at_segment_edges("wrapped text", (2, 2), Some((8.0, 18.0, 36.0, 8.0))), (true, false));
+    assert_eq!(caret_at_segment_edges("wrapped text", (10, 10), Some((26.0, 18.0, 36.0, 8.0))), (false, true));
+}
+
+#[test]
+fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let owner = Owner::detached();
+            let shell = owner.run(|| Shell {
+                settings: signal(crate::settings::Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(Vec::new()),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(crate::collapse::Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+            let live = owner.run(|| {
+                let text0 = ComposerSegment::new_text(owner, "intro".into());
+                let block = ComposerSegment::new_block(owner, SharedString::from("role"), "reviewer".into());
+                let text1 = ComposerSegment::new_text(owner, String::new());
+                LiveAgent {
+                    owner,
+                    agent_name: signal("omp".into()),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: signal(Vec::new()),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![text0, block, text1]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    prompt_nav: signal(None),
+                    supports_steering: signal(true),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, false)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Running),
+                    model: signal(None),
+                    models: signal(None),
+                    modes: signal(None),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(true),
+                    superseded_todos: signal(HashSet::new()),
+                    parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::in_current_owner(),
+                }
+            });
+
+            let (id0, id1, id2) = live
+                .composer_segments
+                .with_untracked(|s| (s[0].id, s[1].id, s[2].id));
+
+            // 1. Down from intro text moves INTO semantic block (caret at start).
+            assert!(navigate_composer_down(&live, id0));
+            assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, Some(0))) if tid == id1));
+
+            // 2. Down from semantic block leaves block into trailing text (caret at start).
+            assert!(navigate_composer_down(&live, id1));
+            assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, Some(0))) if tid == id2));
+
+            // 3. Up from trailing text moves back INTO semantic block (caret at end).
+            assert!(navigate_composer_up(&live, id2));
+            assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, None)) if tid == id1));
+
+            // 4. Up from semantic block leaves block into intro text (caret at end).
+            assert!(navigate_composer_up(&live, id1));
+            assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, None)) if tid == id0));
+
+            // 5. Up from segment 0 with no queued or sent prompts does nothing.
+            assert!(!navigate_composer_up(&live, id0));
+            assert_eq!(live.prompt_nav.get_untracked(), None);
+
+            // 6. Enqueue two prompts; Up from segment 0 highlights the newest (bottom-most)
+            //    queued prompt with Edit selected by default so Enter edits it.
+            enqueue_prompt(&live, "first queued".into(), Vec::new());
+            enqueue_prompt(&live, "second queued".into(), Vec::new());
+            let (q0, q1) = live.queued_prompts.with_untracked(|q| (q[0].id, q[1].id));
+            assert!(navigate_composer_up(&live, id0));
+            assert_eq!(
+                live.prompt_nav.get_untracked(),
+                Some(PromptNav::Queued { queued_id: q1, action: QueueAction::Edit })
+            );
+            assert_eq!(
+                selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
+                Some(QueueAction::Edit)
+            );
+
+            // 7. Right cycles Edit -> Steer -> Force -> Cancel -> Edit; Left reverses.
+            move_queue_action(&live, 1);
+            assert_eq!(
+                selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
+                Some(QueueAction::Steer)
+            );
+            move_queue_action(&live, 1);
+            assert_eq!(
+                selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
+                Some(QueueAction::Force)
+            );
+            move_queue_action(&live, 1);
+            assert_eq!(
+                selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
+                Some(QueueAction::Cancel)
+            );
+            move_queue_action(&live, -1);
+            assert_eq!(
+                selected_queue_action(live.prompt_nav.get_untracked(), q1, AgentStatus::Running, true),
+                Some(QueueAction::Force)
+            );
+
+            // 8. Without steering (e.g. agy), actions are [Edit, Force, Cancel]; Idle is [Edit, Send, Cancel].
+            assert_eq!(
+                queue_actions_for(AgentStatus::Running, false),
+                &[QueueAction::Edit, QueueAction::Force, QueueAction::Cancel]
+            );
+            assert_eq!(
+                queue_actions_for(AgentStatus::Idle, true),
+                &[QueueAction::Edit, QueueAction::Send, QueueAction::Cancel]
+            );
+
+            // 9. Activating Cancel removes the highlighted queued item and moves prompt_nav
+            //    to the remaining queued item (defaulting to Edit); cancelling the last item
+            //    clears prompt_nav back to None.
+            move_queue_action(&live, 1); // back to Cancel on q1
+            activate_prompt_nav(shell, 1, &live);
+            assert_eq!(live.queued_prompts.with_untracked(Vec::len), 1);
+            assert_eq!(
+                live.prompt_nav.get_untracked(),
+                Some(PromptNav::Queued { queued_id: q0, action: QueueAction::Edit })
+            );
+            move_queue_action(&live, -1); // wraps from Edit to Cancel on q0
+            activate_prompt_nav(shell, 1, &live);
+            assert!(live.queued_prompts.with_untracked(Vec::is_empty));
+            assert_eq!(live.prompt_nav.get_untracked(), None);
+
+            // 10. Semantic block at index 0 with no queue inserts a leading text segment on Up.
+            live.composer_segments.update(|s| {
+                s.remove(0);
+            });
+            assert!(navigate_composer_up(&live, id1));
+            assert_eq!(live.composer_segments.with_untracked(Vec::len), 3);
+            assert!(matches!(
+                live.composer_segments.with_untracked(|s| s[0].kind.clone()),
+                ComposerSegmentKind::Text { .. }
+            ));
+
+            // 11. Full vertical prompt navigation: queued prompts (bottom-to-top) ->
+            //     sent user prompts in the transcript (newest-to-oldest) -> Enter edits.
+            let (u0_key, u1_key) = owner.run(|| {
+                let k0 = next_key();
+                let k1 = next_key();
+                let note_att = Attachment {
+                    id: next_key(),
+                    tag: "[Note: spec]".into(),
+                    kind: AttachmentKind::Note {
+                        name: "spec".into(),
+                        content: "details".into(),
+                    },
+                };
+                live.entries.set(vec![
+                    ThreadEntry {
+                        key: k0,
+                        kind: EntryKind::User {
+                            text: signal("first sent <ctx>alpha</ctx>".into()),
+                            attachments: signal(vec![note_att]),
+                            animate_in: signal(None),
+                        },
+                    },
+                    ThreadEntry {
+                        key: next_key(),
+                        kind: EntryKind::Assistant {
+                            text: signal("assistant reply".into()),
+                            streaming: signal(false),
+                        },
+                    },
+                    ThreadEntry {
+                        key: k1,
+                        kind: EntryKind::User {
+                            text: signal("second sent".into()),
+                            attachments: signal(Vec::new()),
+                            animate_in: signal(None),
+                        },
+                    },
+                ]);
+                (k0, k1)
+            });
+            enqueue_prompt(&live, "queued one".into(), Vec::new());
+            enqueue_prompt(&live, "queued two".into(), Vec::new());
+            let (qa, qb) = live.queued_prompts.with_untracked(|q| (q[0].id, q[1].id));
+
+            let leading_id = live.composer_segments.with_untracked(|s| s[0].id);
+            // Up from composer enters bottom-most queued prompt (qb) with Edit selected.
+            assert!(navigate_composer_up(&live, leading_id));
+            assert_eq!(
+                live.prompt_nav.get_untracked(),
+                Some(PromptNav::Queued { queued_id: qb, action: QueueAction::Edit })
+            );
+            // Up -> qa -> u1 -> u0 -> stays clamped at u0.
+            assert!(move_prompt_nav_vertical(&live, -1));
+            assert_eq!(
+                live.prompt_nav.get_untracked(),
+                Some(PromptNav::Queued { queued_id: qa, action: QueueAction::Edit })
+            );
+            assert!(move_prompt_nav_vertical(&live, -1));
+            assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
+            assert!(move_prompt_nav_vertical(&live, -1));
+            assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u0_key }));
+            assert!(move_prompt_nav_vertical(&live, -1));
+            assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u0_key }));
+
+            // Removing an unrelated queued prompt does NOT clear our sent-prompt highlight.
+            remove_queued_prompt(&live, qa);
+            assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u0_key }));
+
+            // Hitting Enter on highlighted sent prompt u0 pulls its text, semantic blocks,
+            // and cloned attachments into the composer for editing and removes its chat bubble.
+            activate_prompt_nav(shell, 1, &live);
+            assert_eq!(live.prompt_nav.get_untracked(), None);
+            assert_eq!(
+                serialize_composer_parts(&composer_snapshot(&live)),
+                "first sent <ctx>alpha</ctx>"
+            );
+            assert_eq!(live.attachments.with_untracked(Vec::len), 1);
+            assert_eq!(live.entries.with_untracked(Vec::len), 2);
+            assert!(live.entries.with_untracked(|es| es.iter().all(|e| e.key != u0_key)));
+
+            // Re-enter Up from composer -> hits remaining queued prompt qb;
+            // hitting Enter pulls qb out of the queue into the composer (replacing draft).
+            let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
+            assert!(navigate_composer_up(&live, top_seg));
+            assert_eq!(
+                live.prompt_nav.get_untracked(),
+                Some(PromptNav::Queued { queued_id: qb, action: QueueAction::Edit })
+            );
+            activate_prompt_nav(shell, 1, &live);
+            assert_eq!(live.prompt_nav.get_untracked(), None);
+            assert!(live.queued_prompts.with_untracked(Vec::is_empty));
+            assert_eq!(serialize_composer_parts(&composer_snapshot(&live)), "queued two");
+            assert!(live.attachments.with_untracked(Vec::is_empty));
+
+            // Up now lands on u1 and stays clamped there (u0 was removed); Down exits back to composer.
+            let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
+            assert!(navigate_composer_up(&live, top_seg));
+            assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
+            assert!(move_prompt_nav_vertical(&live, -1));
+            assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
+            assert!(!move_prompt_nav_vertical(&live, 1));
+            assert_eq!(live.prompt_nav.get_untracked(), None);
+
+            // Editing the last remaining sent prompt u1 removes its chat bubble as well,
+            // leaving only the assistant entry and no navigable prompts left.
+            let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
+            assert!(navigate_composer_up(&live, top_seg));
+            assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
+            activate_prompt_nav(shell, 1, &live);
+            assert_eq!(live.prompt_nav.get_untracked(), None);
+            assert_eq!(serialize_composer_parts(&composer_snapshot(&live)), "second sent");
+            assert_eq!(live.entries.with_untracked(Vec::len), 1);
+            let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
+            assert!(!navigate_composer_up(&live, top_seg));
+
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("keyboard navigation test passes");
+}
+
+#[test]
+fn prompt_nav_scroll_target_keeps_highlighted_prompt_in_view() {
+    // Already comfortably visible: no scroll needed.
+    assert_eq!(prompt_nav_scroll_target(120.0, 48.0, 50.0, 400.0, false), None);
+    // Above viewport: scrolls up to prompt_y - pad.
+    assert_eq!(prompt_nav_scroll_target(40.0, 48.0, 200.0, 400.0, false), Some(16.0));
+    // Near top edge: clamps to 0.
+    assert_eq!(prompt_nav_scroll_target(10.0, 48.0, 200.0, 400.0, false), Some(0.0));
+    // Hidden behind sticky prompt overlay: scrolls up to un-float the real bubble.
+    assert_eq!(prompt_nav_scroll_target(300.0, 48.0, 310.0, 400.0, true), Some(276.0));
+    // Below viewport: scrolls down so bottom edge sits pad above viewport bottom.
+    assert_eq!(prompt_nav_scroll_target(520.0, 60.0, 100.0, 400.0, false), Some(204.0));
+}
+
+#[test]
+fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let tmp_root = std::env::temp_dir().join(format!("rivet-agent-q-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let tmp_root_run = tmp_root.clone();
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            parked_queue::set_test_queue_root(Some(tmp_root_run.clone()));
+            let owner = Owner::detached();
+            let shell = owner.run(|| Shell {
+                settings: signal(crate::settings::Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(Vec::new()),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(crate::collapse::Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+            let live = owner.run(|| {
+                let assistant_text = signal(
+                    "Found 2 issues:\n- `src/retry.rs:42` skips timestamp write\n- stale flag in `src/flags.rs:10`"
+                        .to_owned(),
+                );
+                LiveAgent {
+                    owner,
+                    agent_name: signal("Claude".into()),
+                    harness: "claude".into(),
+                    cwd: "/tmp".into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: signal(vec![ThreadEntry {
+                        key: 1,
+                        kind: EntryKind::Assistant {
+                            text: assistant_text,
+                            streaming: signal(false),
+                        },
+                    }]),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    prompt_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, true)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Idle),
+                    model: signal(None),
+                    models: signal(None),
+                    modes: signal(None),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(true),
+                    superseded_todos: signal(HashSet::new()),
+                    parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::in_current_owner(),
+                }
+            });
+
+            // 1. Bare `@rivet/q` splits the latest assistant list into a collapsed 1-at-a-time walk.
+            set_composer_plain_text(&live, "@rivet/q".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            let walk = live.parked_walk.get_untracked().expect("walk started");
+            assert_eq!(walk.items.len(), 2);
+            assert_eq!(walk.cursor, 0);
+            assert!(!walk.expanded);
+
+            // 2. Strict mode: plain follow-up question passes through to ACP without moving cursor,
+            //    auto-prepending a `<q-item>` semantic block once per cursor while leaving slash commands alone.
+            set_composer_plain_text(&live, "why does retry skip the timestamp?".into(), false);
+            assert!(!try_handle_parked_command(shell, 1, &live, &[]));
+            assert_eq!(live.parked_walk.get_untracked().unwrap().cursor, 0);
+            assert_eq!(prepend_walk_focus_if_needed(&live, "/compact".into()), "/compact");
+            let first_sent = prepend_walk_focus_if_needed(&live, "why does retry skip the timestamp?".into());
+            assert_eq!(
+                first_sent,
+                "<q-item>1/2: `src/retry.rs:42` skips timestamp write</q-item>\nwhy does retry skip the timestamp?"
+            );
+            assert_eq!(
+                parse_semantic_parts(&first_sent, false),
+                vec![
+                    ComposerPart::Block {
+                        tag: "q-item".into(),
+                        content: "1/2: `src/retry.rs:42` skips timestamp write".into(),
+                    },
+                    ComposerPart::Text("\nwhy does retry skip the timestamp?".into()),
+                ]
+            );
+            assert_eq!(
+                prepend_walk_focus_if_needed(&live, "and on restart?".into()),
+                "and on restart?"
+            );
+
+            // 3. `@rivet/q <note>` queues the item, records the answer under item 0, and advances to item 1.
+            set_composer_plain_text(&live, "@rivet/q write timestamp on retry".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert_eq!(live.parked_count.get_untracked(), 1);
+            let walk = live.parked_walk.get_untracked().expect("walk still active");
+            assert_eq!(walk.cursor, 1);
+            assert_eq!(
+                walk.items[0].answer,
+                Some(WalkAnswer::Queued("write timestamp on retry".into()))
+            );
+            // Advancing to item 1 emits item 1's `<q-item>` block on the next submission,
+            // unless the draft already contains a `<q-item>` block (e.g., prompt pullback).
+            assert_eq!(
+                prepend_walk_focus_if_needed(&live, "<q-item>custom</q-item>\nquestion".into()),
+                "<q-item>custom</q-item>\nquestion"
+            );
+            assert_eq!(
+                prepend_walk_focus_if_needed(&live, "is this flag still read?".into()),
+                "<q-item>2/2: stale flag in `src/flags.rs:10`</q-item>\nis this flag still read?"
+            );
+
+            // 4. `skip` marks item 1 skipped and finishes the walk with a summary notice.
+            set_composer_plain_text(&live, "skip".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert!(live.parked_walk.get_untracked().is_none());
+            assert_eq!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::Notice("Done — 1 queued.".into()))
+            );
+
+            // 5. `@rivet/q list` loads the persisted item and `@rivet/q clear` asks confirmation before truncating.
+            set_composer_plain_text(&live, "@rivet/q list".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert!(matches!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::List { ref items }) if items.len() == 1
+            ));
+            set_composer_plain_text(&live, "@rivet/q clear".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert_eq!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::ConfirmClear { count: 1 })
+            );
+            confirm_clear_parked(&live);
+            assert_eq!(live.parked_count.get_untracked(), 0);
+
+            // 6. Walk shorthands: bare `@q` enqueues current item as-is, `@q <note>` queues note, `@next` / `@skip` advance.
+            set_composer_plain_text(&live, "@rivet/q\n- Fix retry in `src/retry.rs:42`\n- Clean up stale flag\n- Drop old cache".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert_eq!(live.parked_walk.get_untracked().unwrap().items.len(), 3);
+
+            set_composer_plain_text(&live, "@q".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert_eq!(live.parked_count.get_untracked(), 1);
+            let walk = live.parked_walk.get_untracked().expect("walk on item 1");
+            assert_eq!(walk.cursor, 1);
+            assert_eq!(
+                walk.items[0].answer,
+                Some(WalkAnswer::Queued("Fix retry in `src/retry.rs:42`".into()))
+            );
+
+            set_composer_plain_text(&live, "@next".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            let walk = live.parked_walk.get_untracked().expect("walk on item 2");
+            assert_eq!(walk.cursor, 2);
+            assert_eq!(walk.items[1].answer, Some(WalkAnswer::Skipped));
+
+            set_composer_plain_text(&live, "@q drop legacy cache key".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert!(live.parked_walk.get_untracked().is_none());
+            assert_eq!(live.parked_count.get_untracked(), 2);
+            assert_eq!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::Notice("Done — 2 queued.".into()))
+            );
+
+            // `@end` closes the walk early without clearing queued items.
+            set_composer_plain_text(&live, "@rivet/q\nOnly one item".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            set_composer_plain_text(&live, "@end".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert!(live.parked_walk.get_untracked().is_none());
+            assert_eq!(live.parked_count.get_untracked(), 2);
+
+            // `@plan` ends the walk and queues the combined plan prompt (or notices if session exited).
+            set_composer_plain_text(&live, "@rivet/q\nOnly one item".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            set_composer_plain_text(&live, "@plan".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert!(live.parked_walk.get_untracked().is_none());
+
+            // `@skip` finishes a 1-item walk cleanly.
+            set_composer_plain_text(&live, "@rivet/q\nOnly one item".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            set_composer_plain_text(&live, "@skip".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            assert!(live.parked_walk.get_untracked().is_none());
+            assert_eq!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::Notice("Done — 0 queued.".into()))
+            );
+
+            parked_queue::set_test_queue_root(None);
+            let _ = std::fs::remove_dir_all(&tmp_root_run);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("parked q strict walk test passes");
+}
+
+#[test]
+fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "rivet-agent-q-persist-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let tmp_root_run = tmp_root.clone();
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            parked_queue::set_test_queue_root(Some(tmp_root_run.clone()));
+            let owner = Owner::detached();
+            let make_live = |cwd: &str| {
+                owner.run(|| LiveAgent {
+                    owner,
+                    agent_name: signal("Claude".into()),
+                    harness: "claude".into(),
+                    cwd: cwd.into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: signal(vec![ThreadEntry {
+                        key: 1,
+                        kind: EntryKind::Assistant {
+                            text: signal(
+                                "- Fix retry in `src/retry.rs:42`\n- Drop stale flag\n- Clean up old cache".into(),
+                            ),
+                            streaming: signal(false),
+                        },
+                    }]),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    prompt_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, true)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Idle),
+                    model: signal(None),
+                    models: signal(None),
+                    modes: signal(None),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(true),
+                    superseded_todos: signal(HashSet::new()),
+                    parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::in_current_owner(),
+                })
+            };
+            let shell = owner.run(|| Shell {
+                settings: signal(crate::settings::Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![crate::state::AgentTab {
+                    id: 1,
+                    cwd: "/tmp/persist-repo".into(),
+                    program: "claude".into(),
+                    args: Vec::new(),
+                    label: "Claude".into(),
+                    command: "claude".into(),
+                    status: AgentStatus::Idle,
+                    session_id: Some("sess-persist-1".into()),
+                    daemon_session_id: Some("acp-persist-1".into()),
+                    model: None,
+                    prompt: None,
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(crate::collapse::Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+
+            let live = make_live("/tmp/persist-repo");
+
+            // 1. Start a walk, queue item 0, advance to item 1, and mark item 1 focus sent.
+            set_composer_plain_text(&live, "@rivet/q".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            set_composer_plain_text(&live, "@q write retry timestamp".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &live, &[]));
+            let _ = prepend_walk_focus_if_needed(&live, "is this flag still used?".into());
+            persist_active_walk(shell, 1, &live);
+
+            // 2. Simulate a Rivet restart (brand new LiveAgent) while walk is active:
+            //    auto-restores exact cursor, answers, and last_sent_cursor.
+            let restarted = make_live("/tmp/persist-repo");
+            restore_persisted_walk(shell, 1, &restarted, false);
+            let restored_walk = restarted.parked_walk.get_untracked().expect("walk auto-restored");
+            assert_eq!(restored_walk.cursor, 1);
+            assert_eq!(restored_walk.items.len(), 3);
+            assert_eq!(
+                restored_walk.items[0].answer,
+                Some(WalkAnswer::Queued("write retry timestamp".into()))
+            );
+            assert_eq!(restored_walk.last_sent_cursor, Some(1));
+            assert_eq!(restarted.paused_walk_badge.get_untracked(), None);
+
+            // 3. Exit with `@end`: pauses walk on disk and shows `resume q · 2/3` badge.
+            set_composer_plain_text(&restarted, "@end".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &restarted, &[]));
+            assert!(restarted.parked_walk.get_untracked().is_none());
+            assert_eq!(restarted.paused_walk_badge.get_untracked(), Some((2, 3)));
+
+            // 4. Restarting while paused does NOT auto-open walk, but restores the resume badge.
+            let restarted_paused = make_live("/tmp/persist-repo");
+            restore_persisted_walk(shell, 1, &restarted_paused, false);
+            assert!(restarted_paused.parked_walk.get_untracked().is_none());
+            assert_eq!(restarted_paused.paused_walk_badge.get_untracked(), Some((2, 3)));
+
+            // 5. `@rivet/q resume` brings it back at item 2/3 and clears `last_sent_cursor`
+            //    so the next message re-anchors `<q-item>`.
+            set_composer_plain_text(&restarted_paused, "@rivet/q resume".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+            let resumed = restarted_paused.parked_walk.get_untracked().expect("walk resumed");
+            assert_eq!(resumed.cursor, 1);
+            assert_eq!(resumed.last_sent_cursor, None);
+            assert!(!resumed.from_paste);
+            assert_eq!(restarted_paused.paused_walk_badge.get_untracked(), None);
+
+            // 6. Fresh-session Ready fallback keeps the active walk open and flips `from_paste = true`.
+            apply_event(
+                shell,
+                1,
+                &restarted_paused,
+                AcpEvent::Ready {
+                    session_id: "sess-fresh-fallback".into(),
+                    agent_name: Some("Claude".into()),
+                    model: None,
+                    models: None,
+                    modes: None,
+                },
+            );
+            let after_fallback = restarted_paused
+                .parked_walk
+                .get_untracked()
+                .expect("walk survives fresh session fallback");
+            assert!(after_fallback.from_paste);
+            assert_eq!(after_fallback.cursor, 1);
+
+            // 7. Finish the remaining items: badge stays None, yet `@rivet/q resume` still
+            //    reopens the completed walk expanded so the user can revisit any item.
+            set_composer_plain_text(&restarted_paused, "@skip".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+            set_composer_plain_text(&restarted_paused, "@skip".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+            assert!(restarted_paused.parked_walk.get_untracked().is_none());
+            assert_eq!(restarted_paused.paused_walk_badge.get_untracked(), None);
+
+            set_composer_plain_text(&restarted_paused, "@rivet/q resume".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+            let reopened = restarted_paused
+                .parked_walk
+                .get_untracked()
+                .expect("completed walk reopened");
+            assert!(reopened.expanded);
+            assert_eq!(reopened.items.len(), 3);
+
+            // 8. Pause then dismiss removes the saved walk so `@rivet/q resume` reports none.
+            set_composer_plain_text(&restarted_paused, "@end".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+            dismiss_paused_walk(shell, 1, &restarted_paused);
+            // Also remove the pre-fallback entry so cwd fallback finds nothing.
+            parked_queue::delete_session_walk(WalkSessionKey {
+                session_id: Some("sess-persist-1"),
+                daemon_session_id: Some("acp-persist-1"),
+                cwd: "/tmp/persist-repo",
+            });
+            set_composer_plain_text(&restarted_paused, "@rivet/q resume".into(), false);
+            assert!(try_handle_parked_command(shell, 1, &restarted_paused, &[]));
+            assert!(restarted_paused.parked_walk.get_untracked().is_none());
+            assert_eq!(
+                restarted_paused.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::Notice("No walk to resume.".into()))
+            );
+
+            parked_queue::set_test_queue_root(None);
+            let _ = std::fs::remove_dir_all(&tmp_root_run);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("parked q persistence and resume test passes");
+}
+
+#[test]
+fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let owner = Owner::detached();
+            let tab_id = 91_u64;
+            let shell = owner.run(|| Shell {
+                settings: signal(crate::settings::Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![crate::state::AgentTab {
+                    id: tab_id,
+                    cwd: "/tmp".into(),
+                    program: "omp".into(),
+                    args: vec!["acp".into()],
+                    label: "omp".into(),
+                    command: "omp acp".into(),
+                    status: AgentStatus::Running,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(crate::collapse::Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+            let live = owner.run(|| LiveAgent {
+                owner,
+                agent_name: signal("omp".into()),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries: signal(Vec::new()),
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: signal(None),
+                permission_queue_len: signal(0),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: signal(None),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: signal(None),
+                composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                attachments: signal(Vec::new()),
+                queued_prompts: signal(Vec::new()),
+                prompt_nav: signal(None),
+                supports_steering: signal(false),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: signal((0, true)),
+                pending_focus: signal(None),
+                next_image_num: Rc::new(Cell::new(1)),
+                status: signal(AgentStatus::Running),
+                model: signal(None),
+                models: signal(None),
+                modes: signal(None),
+                usage: signal(None),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: signal(Vec::new()),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: signal(None),
+                active_todo_expanded: signal(true),
+                superseded_todos: signal(HashSet::new()),
+                parked_walk: signal(None),
+                paused_walk_badge: signal(None),
+                parked_overlay: signal(None),
+                parked_count: signal(0),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::in_current_owner(),
+            });
+
+            let mk_perm = |id: u64, tc_id: &str, title: &str| PermissionRequest {
+                request_id: serde_json::json!(id),
+                tool_call_id: Some(tc_id.into()),
+                title: title.into(),
+                name: Some("bash".into()),
+                kind: Some("execute".into()),
+                locations: Vec::new(),
+                diffs: Vec::new(),
+                raw_input: None,
+                detail: None,
+                options: vec![PermissionOption {
+                    option_id: "allow".into(),
+                    name: "Allow".into(),
+                    kind: "allow_once".into(),
+                }],
+            };
+
+            // Three concurrent permission requests arrive back-to-back.
+            apply_event(shell, tab_id, &live, AcpEvent::PermissionRequest(mk_perm(1, "tc_1", "cmd 1")));
+            apply_event(shell, tab_id, &live, AcpEvent::PermissionRequest(mk_perm(2, "tc_2", "cmd 2")));
+            apply_event(shell, tab_id, &live, AcpEvent::PermissionRequest(mk_perm(3, "tc_3", "cmd 3")));
+
+            assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+            assert_eq!(shell.agent(tab_id).unwrap().status, AgentStatus::Permission);
+            assert_eq!(live.permission_queue_len.get_untracked(), 3);
+            assert_eq!(live.permission.get_untracked().unwrap().request_id, serde_json::json!(1));
+
+            // Superseded tool call #2 finishes as Failed -> pruned from queue without clobbering #1 or #3.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                    id: "tc_2".into(),
+                    title: None,
+                    name: None,
+                    kind: None,
+                    status: Some(ToolStatus::Failed),
+                    output: Some("Permission request superseded by user steering".into()),
+                    raw_input: None,
+                }),
+            );
+            assert_eq!(live.permission_queue_len.get_untracked(), 2);
+            assert_eq!(live.permission.get_untracked().unwrap().request_id, serde_json::json!(1));
+            assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+
+            // Answering #1 advances straight to #3 and stays in Permission status.
+            answer_permission(shell, tab_id, &live, Some("allow"));
+            assert_eq!(live.permission_queue_len.get_untracked(), 1);
+            assert_eq!(live.permission.get_untracked().unwrap().request_id, serde_json::json!(3));
+            assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+            assert_eq!(shell.agent(tab_id).unwrap().status, AgentStatus::Permission);
+
+            // Answering #3 drains the queue and returns to Running.
+            answer_permission(shell, tab_id, &live, Some("allow"));
+            assert_eq!(live.permission_queue_len.get_untracked(), 0);
+            assert!(live.permission.get_untracked().is_none());
+            assert_eq!(live.status.get_untracked(), AgentStatus::Running);
+            assert_eq!(shell.agent(tab_id).unwrap().status, AgentStatus::Running);
+
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("concurrent permissions queue test passes");
+}
+
+#[test]
+fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answered() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let owner = Owner::detached();
+            let tab_id = 92_u64;
+            let shell = owner.run(|| Shell {
+                settings: signal(crate::settings::Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![crate::state::AgentTab {
+                    id: tab_id,
+                    cwd: "/tmp".into(),
+                    program: "omp".into(),
+                    args: vec!["acp".into()],
+                    label: "omp".into(),
+                    command: "omp acp".into(),
+                    status: AgentStatus::Running,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(HashMap::new()),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(crate::collapse::Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+            let live = owner.run(|| LiveAgent {
+                owner,
+                agent_name: signal("omp".into()),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries: signal(Vec::new()),
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: signal(None),
+                permission_queue_len: signal(0),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: signal(None),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: signal(None),
+                composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                attachments: signal(Vec::new()),
+                queued_prompts: signal(Vec::new()),
+                prompt_nav: signal(None),
+                supports_steering: signal(false),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: signal((0, true)),
+                pending_focus: signal(None),
+                next_image_num: Rc::new(Cell::new(1)),
+                status: signal(AgentStatus::Running),
+                model: signal(None),
+                models: signal(None),
+                modes: signal(None),
+                usage: signal(None),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: signal(Vec::new()),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: signal(None),
+                active_todo_expanded: signal(true),
+                superseded_todos: signal(HashSet::new()),
+                parked_walk: signal(None),
+                paused_walk_badge: signal(None),
+                parked_overlay: signal(None),
+                parked_count: signal(0),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::in_current_owner(),
+            });
+
+            let mk_elic = |id: u64, msg: &str| crate::acp::ElicitationRequest {
+                request_id: serde_json::json!(id),
+                message: msg.into(),
+                fields: vec![crate::acp::ElicitationField {
+                    key: "confirm".into(),
+                    label: msg.into(),
+                    description: None,
+                    required: true,
+                    kind: ElicitationFieldKind::Boolean,
+                }],
+            };
+
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::PermissionRequest(PermissionRequest {
+                    request_id: serde_json::json!(10),
+                    tool_call_id: Some("tc_p".into()),
+                    title: "run cmd".into(),
+                    name: Some("bash".into()),
+                    kind: Some("execute".into()),
+                    locations: Vec::new(),
+                    diffs: Vec::new(),
+                    raw_input: None,
+                    detail: None,
+                    options: vec![PermissionOption {
+                        option_id: "allow".into(),
+                        name: "Allow".into(),
+                        kind: "allow_once".into(),
+                    }],
+                }),
+            );
+            apply_event(shell, tab_id, &live, AcpEvent::ElicitationRequest(mk_elic(20, "First?")));
+            apply_event(shell, tab_id, &live, AcpEvent::ElicitationRequest(mk_elic(21, "Second?")));
+
+            // Answering the permission must keep Permission status while elicitations remain.
+            answer_permission(shell, tab_id, &live, Some("allow"));
+            assert!(live.permission.get_untracked().is_none());
+            assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+            assert_eq!(
+                live.question.get_untracked().unwrap().source,
+                QuestionSource::Elicitation { request_id: serde_json::json!(20) }
+            );
+
+            // Submitting elicitation 20 advances to elicitation 21 and stays in Permission status.
+            submit_question_prompt(shell, tab_id, &live);
+            assert_eq!(live.status.get_untracked(), AgentStatus::Permission);
+            assert_eq!(
+                live.question.get_untracked().unwrap().source,
+                QuestionSource::Elicitation { request_id: serde_json::json!(21) }
+            );
+
+            // Dismissing elicitation 21 drains the last pending interaction -> Running.
+            dismiss_question(shell, tab_id, &live);
+            assert!(live.question.get_untracked().is_none());
+            assert_eq!(live.status.get_untracked(), AgentStatus::Running);
+            assert_eq!(shell.agent(tab_id).unwrap().status, AgentStatus::Running);
+
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("mixed permission and parallel elicitations test passes");
+}
+
+#[test]
+fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
+    assert_eq!(parse_session_command("@rivet/reload"), Some(SessionCommand::Reload));
+    assert_eq!(parse_session_command("  @RIVET/Resume \n"), Some(SessionCommand::Resume));
+    assert_eq!(parse_session_command("@rivet/continue"), Some(SessionCommand::Continue));
+    assert_eq!(parse_session_command("@rivet/reload now"), None);
+    assert_eq!(parse_session_command("/reload"), None);
+    assert_eq!(parse_session_command("please @rivet/reload"), None);
+
+    let server = vec![SlashCommand {
+        name: "reload".into(),
+        description: "server reload".into(),
+        hint: None,
+    }];
+    // `/` lists only the harness's own commands.
+    let slash = slash_suggestions("/rel", 4, &server, false).expect("harness /reload");
+    assert_eq!(slash.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["/reload"]);
+    assert!(slash_suggestions("/q", 2, &server, false).is_none());
+
+    // `@`, `@riv`, and `@rivet/` list Rivet's commands; `@rivet/res` narrows them.
+    for typed in ["@", "@riv", "@rivet/"] {
+        let m = slash_suggestions(typed, typed.len(), &server, false).expect(typed);
+        assert!(m.items.iter().all(|i| i.insert.starts_with("@rivet/")), "{typed}");
+        assert!(m.items.iter().any(|i| i.name == "resume"), "{typed}");
+        assert!(!m.items.iter().any(|i| i.name == "end"), "{typed}");
+    }
+    let m = slash_suggestions("@rivet/res", 10, &server, false).unwrap();
+    assert_eq!(m.items[0].insert, "@rivet/resume");
+    assert!(!slash_menu_matches_exact("@rivet/res", 10, &m, &m.items[0]));
+    let exact_resume = slash_suggestions("@rivet/resume", 13, &server, false).unwrap();
+    assert!(slash_menu_matches_exact("@rivet/resume", 13, &exact_resume, &exact_resume.items[0]));
+    let padded_resume = slash_suggestions("  @rivet/resume", 15, &server, false).unwrap();
+    assert!(slash_menu_matches_exact("  @rivet/resume", 15, &padded_resume, &padded_resume.items[0]));
+    let exact_q = slash_suggestions("@rivet/q", 8, &server, false).unwrap();
+    assert_eq!(exact_q.items[0].insert, "@rivet/q ");
+    assert!(slash_menu_matches_exact("@rivet/q", 8, &exact_q, &exact_q.items[0]));
+    assert!(!slash_menu_matches_exact("/rel", 4, &slash, &slash.items[0]));
+    let exact_slash = slash_suggestions("/reload", 7, &server, false).unwrap();
+    assert!(slash_menu_matches_exact("/reload", 7, &exact_slash, &exact_slash.items[0]));
+    let walk = slash_suggestions("@rivet/", 7, &server, true).unwrap();
+    assert!(walk.items.iter().any(|i| i.name == "end"));
+    let walk_at = slash_suggestions("@", 1, &server, true).unwrap();
+    assert_eq!(
+        walk_at.items.iter().take(5).map(|i| i.insert.as_str()).collect::<Vec<_>>(),
+        ["@q ", "@skip", "@next", "@plan", "@end"]
+    );
+    let walk_q = slash_suggestions("@q", 2, &server, true).unwrap();
+    assert_eq!(walk_q.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@q "]);
+    assert!(slash_menu_matches_exact("@q", 2, &walk_q, &walk_q.items[0]));
+    let walk_skip = slash_suggestions("@sk", 3, &server, true).unwrap();
+    assert_eq!(walk_skip.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@skip"]);
+    let walk_next = slash_suggestions("@ne", 3, &server, true).unwrap();
+    assert_eq!(walk_next.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@next"]);
+    let walk_plan = slash_suggestions("@pl", 3, &server, true).unwrap();
+    assert_eq!(walk_plan.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@plan"]);
+    let walk_end = slash_suggestions("@en", 3, &server, true).unwrap();
+    assert_eq!(walk_end.items.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(), ["@end"]);
+    assert!(slash_suggestions("@note", 5, &server, true).is_none());
+    assert!(slash_suggestions("@q", 2, &server, false).is_none());
+    assert!(slash_suggestions("@skip", 5, &server, false).is_none());
+    assert!(slash_suggestions("@next", 5, &server, false).is_none());
+    assert!(slash_suggestions("@plan", 5, &server, false).is_none());
+    assert!(slash_suggestions("@end", 4, &server, false).is_none());
+    assert!(slash_suggestions("@alice", 6, &server, false).is_none());
+}
+
+#[test]
+fn leading_command_span_marks_harness_and_rivet_commands() {
+    assert_eq!(leading_command_span("/model gpt"), Some((0, 6, false)));
+    assert_eq!(leading_command_span("  @rivet/q fix retry"), Some((2, 10, true)));
+    assert_eq!(leading_command_span("@RIVET/resume"), Some((0, 13, true)));
+    assert_eq!(leading_command_span("@rivet/"), None);
+    assert_eq!(leading_command_span("/"), None);
+    assert_eq!(leading_command_span("@alice hi"), None);
+    assert_eq!(leading_command_span("ask @rivet/reload"), None);
+    assert_eq!(leading_command_span_in("@q fix retry", false), None);
+    assert_eq!(leading_command_span_in("@q fix retry", true), Some((0, 2, CommandSpanTone::Rivet)));
+    assert_eq!(leading_command_span_in("  @Q", true), Some((2, 4, CommandSpanTone::Rivet)));
+    assert_eq!(leading_command_span_in("@query", true), None);
+    assert_eq!(leading_command_span_in("@skip", true), Some((0, 5, CommandSpanTone::WalkSkip)));
+    assert_eq!(leading_command_span_in("@next", true), Some((0, 5, CommandSpanTone::WalkSkip)));
+    assert_eq!(leading_command_span_in("@plan", true), Some((0, 5, CommandSpanTone::WalkPlan)));
+    assert_eq!(leading_command_span_in("@end", true), Some((0, 4, CommandSpanTone::WalkEnd)));
+    assert_eq!(leading_command_span_in("@skip extra", true), None);
+    assert_eq!(leading_command_span_in("@plan extra", true), None);
+    assert_eq!(leading_command_span_in("@end extra", true), None);
+    assert_eq!(leading_command_span_in("@skip", false), None);
+    assert_eq!(leading_command_span_in("@plan", false), None);
+    assert_eq!(leading_command_span_in("@end", false), None);
+}
+
+#[test]
+fn reload_command_restarts_session_with_updated_mcp_json_and_replays_without_duplicates() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("rivet-agent-reload-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mcp_path = tmp_dir.join("mcp.json");
+    let log_path = tmp_dir.join("acp.log");
+    std::fs::write(&mcp_path, "{\n  \"mcpServers\": {}\n}\n").unwrap();
+
+    let script = format!(
+        r#"
+log="{log}"
+while IFS= read -r line; do
+  case "$line" in
+*'"method":"initialize"'*)
+  printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"mock-acp","title":"Mock ACP","version":"0.1"}},"agentCapabilities":{{"loadSession":true,"mcpCapabilities":{{"http":true}}}}}}}}'
+  ;;
+*'"method":"session/new"'*)
+  printf '%s\n' "$line" >> "$log"
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess_reload_1"}}}}'
+  ;;
+*'"method":"session/load"'*)
+  printf '%s\n' "$line" >> "$log"
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":"replayed question"}}}}}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"replayed answer"}}}}}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+  ;;
+  esac
+done
+"#,
+        log = log_path.display()
+    );
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+    let tab_id: u64 = 99210;
+    let shell_holder: Rc<RefCell<Option<Shell>>> = Rc::new(RefCell::new(None));
+    let owner_holder: Rc<RefCell<Option<Owner>>> = Rc::new(RefCell::new(None));
+
+    let mcp_path_start = mcp_path.clone();
+    let script_start = script.clone();
+    let shell_out = shell_holder.clone();
+    let owner_out = owner_holder.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            TEST_MCP_CONFIG_PATH.with(|p| *p.borrow_mut() = Some(mcp_path_start));
+            let owner = Owner::detached();
+            let shell = owner.run(|| Shell {
+                settings: signal(crate::settings::Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: std::collections::BTreeMap::new(),
+                    bookmarks: std::collections::BTreeMap::new(),
+                    commands: std::collections::BTreeMap::new(),
+                    extra: serde_json::Map::new(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![crate::state::AgentTab {
+                    id: tab_id,
+                    cwd: "/tmp".into(),
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), script_start.clone()],
+                    label: "mock".into(),
+                    command: "mock".into(),
+                    status: AgentStatus::Starting,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(std::collections::HashMap::new()),
+                statuses: signal(std::collections::HashMap::new()),
+                pr_refresh: signal(std::collections::HashMap::new()),
+                sidebar_open: signal(false),
+                collapse: signal(crate::collapse::Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+            start(
+                shell,
+                tab_id,
+                "/tmp".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), script_start],
+                "mock".into(),
+                None,
+            );
+            *shell_out.borrow_mut() = Some(shell);
+            *owner_out.borrow_mut() = Some(owner);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("starts mock ACP tab");
+
+    let wait_idle = |core: &mut Core<ApproxTextEngine>, call_base: u32| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut n = 0_u32;
+        loop {
+            core.run_component_tasks();
+            let ready = Rc::new(Cell::new(false));
+            let ready_out = ready.clone();
+            core.apply(Op::Rust(RustOp {
+                call: call_base + n,
+                run: RustCall::Op(Box::new(move |_| {
+                    let st = SESSIONS.with(|s| {
+                        s.borrow()
+                            .get(&tab_id)
+                            .map(|l| l.status.get_untracked())
+                    });
+                    ready_out.set(st == Some(AgentStatus::Idle));
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .unwrap();
+            if ready.get() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for Idle");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            n += 1;
+        }
+    };
+
+    wait_idle(&mut core, 100);
+
+    // Verify initial session/new saw only built-in rivet (not context7).
+    let first_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(first_log.contains("\"method\":\"session/new\""), "got: {first_log}");
+    assert!(!first_log.contains("context7"), "got: {first_log}");
+
+    // Add a new MCP server to mcp.json, seed an existing transcript entry, and run `@rivet/reload`.
+    std::fs::write(
+        &mcp_path,
+        r#"{
+  "mcpServers": {
+"context7": {
+  "command": "npx",
+  "args": ["-y", "@upstash/context7-mcp"]
+}
+  }
+}"#,
+    )
+    .unwrap();
+
+    let shell_for_reload = shell_holder.borrow().unwrap();
+    core.apply(Op::Rust(RustOp {
+        call: 500,
+        run: RustCall::Op(Box::new(move |_| {
+            let live = SESSIONS.with(|s| s.borrow().get(&tab_id).cloned()).unwrap();
+            append_user(&live, "old stale prompt".into());
+            append_assistant(&live, "old stale reply".into());
+            assert_eq!(live.entries.with_untracked(Vec::len), 2);
+            set_composer_plain_text(&live, "@rivet/reload".into(), false);
+            send_draft(shell_for_reload, tab_id, &live);
+            assert!(composer_strictly_empty(live.composer_segments));
+            assert_eq!(live.status.get_untracked(), AgentStatus::Starting);
+            assert_eq!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::Notice("Reloading session…".into()))
+            );
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("triggers @rivet/reload");
+
+    wait_idle(&mut core, 600);
+
+    // Verify reloaded session used session/load with the new MCP server and replaced entries cleanly.
+    let full_log = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = full_log.lines().collect();
+    assert_eq!(lines.len(), 2, "expected session/new then session/load, got: {full_log}");
+    assert!(lines[1].contains("\"method\":\"session/load\""), "got: {}", lines[1]);
+    assert!(lines[1].contains("\"sessionId\":\"sess_reload_1\""), "got: {}", lines[1]);
+    assert!(lines[1].contains("\"name\":\"context7\""), "got: {}", lines[1]);
+
+    core.apply(Op::Rust(RustOp {
+        call: 900,
+        run: RustCall::Op(Box::new(move |_| {
+            let live = SESSIONS.with(|s| s.borrow().get(&tab_id).cloned()).unwrap();
+            let entries: Vec<String> = live.entries.with_untracked(|list| {
+                list.iter()
+                    .map(|e| match e.kind {
+                        EntryKind::User { text, .. } => format!("U:{}", text.get_untracked()),
+                        EntryKind::Assistant { text, .. } => format!("A:{}", text.get_untracked()),
+                        _ => "OTHER".into(),
+                    })
+                    .collect()
+            });
+            assert_eq!(entries, vec!["U:replayed question", "A:replayed answer"]);
+            assert_eq!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::Notice("Reloaded session (2 MCP servers)".into()))
+            );
+            close(tab_id);
+            TEST_MCP_CONFIG_PATH.with(|p| *p.borrow_mut() = None);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("verifies reload state");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let owner = Owner::detached();
+            let tab_id = 99211;
+            let shell = owner.run(|| Shell {
+                settings: signal(crate::settings::Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: std::collections::BTreeMap::new(),
+                    bookmarks: std::collections::BTreeMap::new(),
+                    commands: std::collections::BTreeMap::new(),
+                    extra: serde_json::Map::new(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![crate::state::AgentTab {
+                    id: tab_id,
+                    cwd: "/tmp".into(),
+                    program: "mock".into(),
+                    args: Vec::new(),
+                    label: "mock".into(),
+                    command: "mock".into(),
+                    status: AgentStatus::Starting,
+                    session_id: Some("sess_a".into()),
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: Some("keep me".into()),
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(std::collections::HashMap::new()),
+                statuses: signal(std::collections::HashMap::new()),
+                pr_refresh: signal(std::collections::HashMap::new()),
+                sidebar_open: signal(false),
+                collapse: signal(crate::collapse::Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            });
+            let live = owner.run(|| LiveAgent {
+                owner,
+                agent_name: signal("Mock".into()),
+                harness: "mock".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries: signal(Vec::new()),
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: signal(None),
+                permission_queue_len: signal(0),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: signal(None),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: signal(None),
+                composer_segments: signal(vec![ComposerSegment::new_text(owner, String::new())]),
+                attachments: signal(Vec::new()),
+                queued_prompts: signal(Vec::new()),
+                prompt_nav: signal(None),
+                supports_steering: signal(false),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: signal((0, false)),
+                pending_focus: signal(None),
+                next_image_num: Rc::new(Cell::new(1)),
+                status: signal(AgentStatus::Starting),
+                model: signal(None),
+                models: signal(None),
+                modes: signal(None),
+                usage: signal(Some(ContextUsage { used: 1200, size: Some(10000) })),
+                applied_default_mode: Rc::new(Cell::new(true)),
+                commands: signal(Vec::new()),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: signal(None),
+                active_todo_expanded: signal(true),
+                superseded_todos: signal(HashSet::new()),
+                parked_walk: signal(None),
+                paused_walk_badge: signal(None),
+                parked_overlay: signal(None),
+                parked_count: signal(0),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::in_current_owner(),
+            });
+
+            // 1. Silent session/load (same session_id, zero replay chunks) keeps existing entries.
+            append_user(&live, "kept prompt".into());
+            *live.pending_reload.borrow_mut() = Some(PendingReload {
+                previous_session_id: Some("sess_a".into()),
+                cleared_entries: false,
+                received_usage: false,
+                mcp_count: 1,
+                previous_mode: None,
+                resumed: false,
+            });
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::Ready {
+                    session_id: "sess_a".into(),
+                    agent_name: None,
+                    model: None,
+                    models: None,
+                    modes: None,
+                },
+            );
+            assert_eq!(live.entries.with_untracked(Vec::len), 1);
+            assert_eq!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::Notice("Reloaded session (1 MCP server)".into()))
+            );
+
+            // 2. Fresh-session fallback (different session_id) clears stale entries and usage.
+            *live.pending_reload.borrow_mut() = Some(PendingReload {
+                previous_session_id: Some("sess_a".into()),
+                cleared_entries: false,
+                received_usage: false,
+                mcp_count: 3,
+                previous_mode: None,
+                resumed: false,
+            });
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::Ready {
+                    session_id: "sess_b".into(),
+                    agent_name: None,
+                    model: None,
+                    models: None,
+                    modes: None,
+                },
+            );
+            assert_eq!(live.entries.with_untracked(Vec::len), 0);
+            assert!(live.usage.get_untracked().is_none());
+            assert_eq!(
+                live.parked_overlay.get_untracked(),
+                Some(ParkedOverlay::Notice("Reloaded as fresh session (3 MCP servers)".into()))
+            );
+
+            // 3. Fresh-session fallback preserves fresh usage emitted just before Ready.
+            live.usage.set(Some(ContextUsage { used: 99_000, size: Some(200_000) }));
+            *live.pending_reload.borrow_mut() = Some(PendingReload {
+                previous_session_id: Some("sess_b".into()),
+                cleared_entries: false,
+                received_usage: false,
+                mcp_count: 1,
+                previous_mode: None,
+                resumed: false,
+            });
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::Usage(ContextUsage { used: 0, size: Some(1_000_000) }),
+            );
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::Ready {
+                    session_id: "sess_c".into(),
+                    agent_name: None,
+                    model: Some("gemini-2.5-pro".into()),
+                    models: None,
+                    modes: None,
+                },
+            );
+            assert_eq!(live.usage.get_untracked(), Some(ContextUsage { used: 0, size: Some(1_000_000) }));
+
+            // 4. Switching to a different model clears stale explicit context window size while keeping used.
+            apply_event(
+                shell,
+                tab_id,
+                &live,
+                AcpEvent::Usage(ContextUsage { used: 80_000, size: Some(1_000_000) }),
+            );
+            apply_event(shell, tab_id, &live, AcpEvent::Model("claude-sonnet-4-5".into()));
+            assert_eq!(live.usage.get_untracked(), Some(ContextUsage { used: 80_000, size: None }));
+
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("reload resume/fallback semantics test passes");
+}
+
+#[test]
+fn format_link_chip_label_summarizes_common_urls() {
+    assert_eq!(
+        format_link_chip_label("https://github.com/acme/rivet/pull/42/files?w=1#diff-abc"),
+        "PR #42"
+    );
+    assert_eq!(
+        format_link_chip_label("https://github.com/acme/rivet/issues/108#issuecomment-1"),
+        "Issue #108"
+    );
+    assert_eq!(
+        format_link_chip_label("https://linear.app/acme/issue/ENG-42/inline-link-chips"),
+        "ENG-42"
+    );
+    assert_eq!(
+        format_link_chip_label("http://localhost:3000/api/v1"),
+        "localhost:3000/api/v1"
+    );
+    assert_eq!(
+        format_link_chip_label("https://www.Example.com:443/docs/"),
+        "example.com/docs"
+    );
+    assert_eq!(format_link_chip_label("https://docs.rs/"), "docs.rs");
+    assert_eq!(
+        format_link_chip_label("https://docs.rs/nsh-core/0.6.1/nsh_core/element/struct.Text.html"),
+        "docs.rs/…/struct.Text.html"
+    );
+    let long_label = format_link_chip_label(
+        "https://example.org/a/b/c/super-long-article-slug-that-exceeds-thirty-two-characters",
+    );
+    assert!(long_label.chars().count() <= 32, "too long: {long_label}");
+    assert!(long_label.ends_with('…'), "expected ellipsis: {long_label}");
+}
+
+#[test]
+fn find_urls_in_text_handles_boundaries_punctuation_and_code() {
+    let s = "Check (https://github.com/acme/rivet/pull/42), https://en.wikipedia.org/wiki/Rust_(programming_language). Skip [PR](https://github.com/acme/rivet/pull/9) and `https://code.example.com` and https://.";
+    let urls: Vec<&str> = find_urls_in_text(s).into_iter().map(|(a, b)| &s[a..b]).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://github.com/acme/rivet/pull/42",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+        ]
+    );
+    assert_eq!(
+        standalone_url("  https://example.com/path?a=1#b  "),
+        Some("https://example.com/path?a=1#b")
+    );
+    assert_eq!(standalone_url("see https://example.com"), None);
+    assert_eq!(standalone_url("https://"), None);
+}
+
+#[test]
+fn detect_typed_link_trigger_on_whitespace_and_skips_partial_typing() {
+    // Still typing characters inside URL -> no trigger.
+    assert_eq!(
+        detect_typed_link_trigger("https://example.co", "https://example.com", Some(18)),
+        None
+    );
+    // Typing space finishes URL.
+    let t = detect_typed_link_trigger("see https://example.com/a", "see https://example.com/a ", Some(25))
+        .expect("space triggers link chip");
+    assert_eq!(t.url, "https://example.com/a");
+    assert_eq!((t.url_start, t.url_end, t.caret_after_ws), (4, 25, 26));
+
+    // Typing newline after parenthesized URL with trailing period trims punctuation cleanly.
+    let t2 = detect_typed_link_trigger(
+        "see (https://example.com/a).",
+        "see (https://example.com/a).\n",
+        Some(28),
+    )
+    .expect("newline triggers link chip");
+    assert_eq!(t2.url, "https://example.com/a");
+    assert_eq!((t2.url_start, t2.url_end, t2.caret_after_ws), (5, 26, 29));
+
+    // Typing space before an existing space disambiguates with caret_before.
+    let t3 = detect_typed_link_trigger(
+        "https://example.com world",
+        "https://example.com  world",
+        Some(19),
+    )
+    .expect("space before existing space triggers link chip");
+    assert_eq!(t3.url, "https://example.com");
+    assert_eq!((t3.url_start, t3.url_end, t3.caret_after_ws), (0, 19, 20));
+
+    // Markdown link syntax is preserved.
+    assert_eq!(
+        detect_typed_link_trigger("[doc](https://example.com)", "[doc](https://example.com) ", Some(26)),
+        None
+    );
+}
+
+#[test]
+fn detect_atomic_link_delete_removes_whole_chip_on_single_char_delete() {
+    let att = Attachment {
+        id: 1,
+        tag: "[↗ PR #42]".into(),
+        kind: AttachmentKind::Link {
+            url: "https://github.com/acme/rivet/pull/42".into(),
+        },
+    };
+    // Backspace at end of chip surrounded by spaces removes chip + collapses duplicate space.
+    let prev = "check [↗ PR #42] please";
+    let next = "check [↗ PR #42 please";
+    let caret = "check [↗ PR #42]".len();
+    assert_eq!(
+        detect_atomic_link_delete(prev, next, Some(caret), &[att.clone()]),
+        Some(("check please".to_owned(), 6))
+    );
+    // Backspace at end of chip at end of draft leaves preceding space intact.
+    let prev2 = "check [↗ PR #42]";
+    let next2 = "check [↗ PR #42";
+    assert_eq!(
+        detect_atomic_link_delete(prev2, next2, Some(prev2.len()), &[att.clone()]),
+        Some(("check ".to_owned(), 6))
+    );
+    // Normal backspace outside chip does not trigger atomic delete.
+    assert_eq!(
+        detect_atomic_link_delete("check [↗ PR #42] ok", "check [↗ PR #42] o", Some(19), &[att]),
+        None
+    );
+}
+
+#[test]
+fn expand_link_tags_and_build_prompt_blocks_round_trip() {
+    let link1 = Attachment {
+        id: 1,
+        tag: "[↗ PR #42]".into(),
+        kind: AttachmentKind::Link {
+            url: "https://github.com/acme/rivet/pull/42".into(),
+        },
+    };
+    let link2 = Attachment {
+        id: 2,
+        tag: "[↗ ENG-9]".into(),
+        kind: AttachmentKind::Link {
+            url: "https://linear.app/acme/issue/ENG-9/chips".into(),
+        },
+    };
+    let note = Attachment {
+        id: 3,
+        tag: "[Note: spec]".into(),
+        kind: AttachmentKind::Note {
+            name: "spec".into(),
+            content: "Spec details".into(),
+        },
+    };
+    assert!(!link1.shows_in_strip());
+    assert!(note.shows_in_strip());
+
+    let attachments = vec![link1.clone(), link2.clone(), note.clone()];
+    let serialized = serialize_attachments(&attachments);
+    assert_eq!(deserialize_attachments(serialized), attachments);
+
+    let blocks = build_prompt_blocks(
+        "Compare [↗ PR #42] with [↗ ENG-9] and [↗ PR #42] using [Note: spec]",
+        &attachments,
+    );
+    assert_eq!(blocks.len(), 1);
+    match &blocks[0] {
+        PromptBlock::Text(t) => {
+            assert!(
+                t.starts_with(
+                    "Compare https://github.com/acme/rivet/pull/42 with https://linear.app/acme/issue/ENG-9/chips and https://github.com/acme/rivet/pull/42 using [Note: spec]"
+                ),
+                "got: {t}"
+            );
+            assert!(t.contains("<rivet-note name=\"spec\">\nSpec details\n</rivet-note>"));
+        }
+        other => panic!("expected Text block, got {other:?}"),
+    }
+}
+
+#[test]
+fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{Root, RustCall, RustOp, ToJs},
+    };
+
+    #[component]
+    fn DummyHost() -> impl IntoElement {
+        view()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(400.0), px(200.0)));
+    core.mount_root(&Root::new::<DummyHost>(|| ()));
+    core.commit().expect("mount");
+
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let owner = Owner::detached();
+            let (live, text_sig, selection, force_sel) = owner.run(|| {
+                let seg = ComposerSegment::new_text_in_current_owner(String::new());
+                let text_sig = seg.text_signal();
+                let selection = signal((0_usize, 0_usize));
+                let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+                let live = LiveAgent {
+                    owner,
+                    agent_name: signal("Claude".into()),
+                    harness: "claude".into(),
+                    cwd: "/tmp".into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: signal(Vec::new()),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![seg]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    prompt_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, true)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Idle),
+                    model: signal(None),
+                    models: signal(None),
+                    modes: signal(None),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(true),
+                    superseded_todos: signal(HashSet::new()),
+                    parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                    outage: OutageSignals::in_current_owner(),
+                };
+                (live, text_sig, selection, force_sel)
+            });
+            let active = ActiveInput {
+                seg_id: live.composer_segments.with_untracked(|s| s[0].id),
+                text: text_sig,
+                selection,
+                force_sel,
+            };
+
+            // 1. Pasting a standalone URL creates an inline chip with trailing space and no strip tile.
+            paste_text_into_composer(&live, Some(&active), "https://github.com/acme/rivet/pull/42");
+            assert_eq!(text_sig.get_untracked(), "[↗ PR #42] ");
+            assert_eq!(live.attachments.with_untracked(Vec::len), 1);
+            assert!(!live.attachments.with_untracked(|l| l.iter().any(Attachment::shows_in_strip)));
+
+            // 2. Pasting a different URL with the same label disambiguates to #2.
+            paste_text_into_composer(&live, Some(&active), "https://github.com/other/repo/pull/42");
+            assert_eq!(text_sig.get_untracked(), "[↗ PR #42] [↗ PR #42 #2] ");
+            assert_eq!(live.attachments.with_untracked(Vec::len), 2);
+
+            // 3. Typing a URL + space converts it inline via apply_link_aware_text_change.
+            let prev = text_sig.get_untracked();
+            let typed = format!("{prev}https://docs.rs/tokio");
+            let caret_u16 = utf16_of(&typed, typed.len()) as usize;
+            text_sig.set(typed.clone());
+            selection.set((caret_u16, caret_u16));
+            apply_link_aware_text_change(
+                &live,
+                text_sig,
+                selection,
+                force_sel,
+                &typed,
+                &format!("{typed} "),
+                (caret_u16, caret_u16),
+            );
+            assert_eq!(
+                text_sig.get_untracked(),
+                "[↗ PR #42] [↗ PR #42 #2] [↗ docs.rs/tokio] "
+            );
+            assert_eq!(live.attachments.with_untracked(Vec::len), 3);
+
+            // 4. Backspacing the trailing space then backspacing the chip removes the whole chip & prunes attachment.
+            let before_bs = "[↗ PR #42] [↗ PR #42 #2] [↗ docs.rs/tokio]";
+            let after_bs = "[↗ PR #42] [↗ PR #42 #2] [↗ docs.rs/tokio";
+            let end_u16 = utf16_of(before_bs, before_bs.len()) as usize;
+            text_sig.set(before_bs.to_owned());
+            selection.set((end_u16, end_u16));
+            apply_link_aware_text_change(
+                &live,
+                text_sig,
+                selection,
+                force_sel,
+                before_bs,
+                after_bs,
+                (end_u16, end_u16),
+            );
+            assert_eq!(text_sig.get_untracked(), "[↗ PR #42] [↗ PR #42 #2] ");
+            assert_eq!(live.attachments.with_untracked(Vec::len), 2);
+
+            // 5. Expanding prompt blocks recovers both original full URLs.
+            let blocks = build_prompt_blocks(&serialize_composer(&live), &live.attachments.get_untracked());
+            assert_eq!(
+                blocks,
+                vec![PromptBlock::Text(
+                    "https://github.com/acme/rivet/pull/42 https://github.com/other/repo/pull/42".into()
+                )]
+            );
+
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("composer link chip flow passes");
+}
+
+#[test]
+fn paint_tagged_text_renders_link_chip_pills_and_leaves_unknown_brackets_plain() {
+    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root};
+
+    #[component]
+    fn LinkPillHost() -> impl IntoElement {
+        theme::provide();
+        let links = vec![(
+            "[↗ PR #42]".to_owned(),
+            "https://github.com/acme/rivet/pull/42".to_owned(),
+        )];
+        let opened: Rc<dyn Fn(String)> = Rc::new(|_| {});
+        view().child(paint_tagged_text(
+            "Review [↗ PR #42] and [not a link]",
+            13.0,
+            Some(20.0),
+            None,
+            &links,
+            Some(&opened),
+        ))
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(480.0), px(120.0)));
+    core.mount_root(&Root::new::<LinkPillHost>(|| ()));
+    let batch = core.commit().expect("mount paint_tagged_text");
+    let texts: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    let combined = texts.iter().find(|t| t.text.contains("[↗ PR #42]")).expect("text mounted");
+    assert!(combined.text.contains("[not a link]"));
+    let pill_span = combined
+        .spans
+        .iter()
+        .find(|s| {
+            let a = byte_of(&combined.text, s.start as usize);
+            let b = byte_of(&combined.text, s.end as usize);
+            &combined.text[a..b] == "[↗ PR #42]"
+        })
+        .expect("link chip span");
+    assert!(pill_span.style.background.is_some(), "link chip should have pill background");
+    assert!(!combined.links.is_empty(), "link chip should be pressable");
+    let plain_span = combined
+        .spans
+        .iter()
+        .find(|s| {
+            let a = byte_of(&combined.text, s.start as usize);
+            let b = byte_of(&combined.text, s.end as usize);
+            combined.text[a..b].contains("[not a link]")
+        })
+        .expect("plain bracket span");
+    assert!(plain_span.style.background.is_none(), "unknown bracket should stay plain");
+}
+
+#[test]
+fn stall_detection_ignores_idle_and_active_tools_and_flags_silent_models() {
+    assert_eq!(compute_stall_secs(AgentStatus::Idle, false, 0.0, 100_000.0), None);
+    assert_eq!(compute_stall_secs(AgentStatus::Permission, false, 0.0, 100_000.0), None);
+    assert_eq!(compute_stall_secs(AgentStatus::Exited, false, 0.0, 100_000.0), None);
+    // Running tool calls (e.g. long bash/test command) must not trigger a model stall.
+    assert_eq!(compute_stall_secs(AgentStatus::Running, true, 0.0, 100_000.0), None);
+    // Below thresholds: no stall yet.
+    assert_eq!(compute_stall_secs(AgentStatus::Running, false, 10_000.0, 34_999.0), None);
+    assert_eq!(compute_stall_secs(AgentStatus::Starting, false, 10_000.0, 29_999.0), None);
+    // At/above thresholds: reports elapsed silent seconds.
+    assert_eq!(compute_stall_secs(AgentStatus::Running, false, 10_000.0, 42_500.0), Some(32));
+    assert_eq!(compute_stall_secs(AgentStatus::Starting, false, 10_000.0, 31_000.0), Some(21));
+}
+
+#[test]
+fn outage_banner_merges_provider_incidents_session_errors_stalls_and_dismissals() {
+    let incident = ProviderIncident {
+        provider: Provider::Anthropic,
+        id: "inc_529".into(),
+        severity: OutageSeverity::Major,
+        title: "Elevated errors on Claude API".into(),
+        detail: Some("Investigating 529 errors.".into()),
+        url: "https://status.claude.com/incidents/inc_529".into(),
+    };
+    let state_outage = ProviderCheckState::Outage(incident.clone());
+
+    // 1. Confirmed provider outage combined with stall shows merged detail and Stop action.
+    let merged = resolve_outage_banner(
+        AgentStatus::Running,
+        Some(Provider::Anthropic),
+        &state_outage,
+        None,
+        None,
+        Some(35),
+        false,
+        None,
+    )
+    .expect("merged banner");
+    assert_eq!(merged.badge, "OUTAGE");
+    assert_eq!(merged.severity, OutageSeverity::Major);
+    assert_eq!(merged.title, "Anthropic: Elevated errors on Claude API");
+    assert!(merged.detail.as_deref().unwrap().contains("Model unresponsive for 35s"));
+    assert!(merged.detail.as_deref().unwrap().contains("Investigating 529 errors."));
+    assert!(merged.can_stop);
+    assert_eq!(merged.status_url.as_deref(), Some("https://status.claude.com/incidents/inc_529"));
+
+    // Dismissing that specific incident hides it, while a different incident ID still shows.
+    assert_eq!(
+        resolve_outage_banner(
+            AgentStatus::Running,
+            Some(Provider::Anthropic),
+            &state_outage,
+            None,
+            None,
+            Some(35),
+            false,
+            Some(&merged.key),
+        ),
+        None
+    );
+
+    // 2. Live session retry signal without a status-page outage yet.
+    let retry_sig = outage::classify_error_text("HTTP 529 overloaded_error — retrying in 5s").unwrap();
+    let retrying = resolve_outage_banner(
+        AgentStatus::Running,
+        Some(Provider::Anthropic),
+        &ProviderCheckState::Operational,
+        None,
+        Some(&retry_sig),
+        None,
+        false,
+        None,
+    )
+    .expect("retrying banner");
+    assert_eq!(retrying.badge, "RETRYING");
+    assert!(retrying.can_stop);
+    assert_eq!(retrying.status_url.as_deref(), Some("https://status.claude.com"));
+
+    // 3. Unresponsive model alone: Degraded at 30s, escalates to Major at 65s.
+    let stall_30 = resolve_outage_banner(
+        AgentStatus::Running,
+        Some(Provider::OpenAi),
+        &ProviderCheckState::Operational,
+        None,
+        None,
+        Some(30),
+        false,
+        None,
+    )
+    .expect("stall 30s");
+    assert_eq!(stall_30.badge, "UNRESPONSIVE");
+    assert_eq!(stall_30.severity, OutageSeverity::Degraded);
+    assert_eq!(stall_30.title, "Model not responding (30s)");
+    assert!(stall_30.detail.as_deref().unwrap().contains("OpenAI status reports operational"));
+    assert!(stall_30.can_stop);
+    assert!(!stall_30.can_reload);
+
+    let stall_65 = resolve_outage_banner(
+        AgentStatus::Starting,
+        Some(Provider::Google),
+        &ProviderCheckState::Unknown,
+        None,
+        None,
+        Some(65),
+        true,
+        None,
+    )
+    .expect("stall 65s");
+    assert_eq!(stall_65.severity, OutageSeverity::Major);
+    assert_eq!(stall_65.title, "Session not responding (1m 5s)");
+    assert_eq!(stall_65.detail.as_deref(), Some("Checking Google status…"));
+    assert!(stall_65.can_reload);
+    assert!(!stall_65.can_stop);
+}
+
+#[test]
+fn tail_seek_mount_follows_culled_growth_when_idle_and_running() {
+    // 1. Idle session ("just sitting"): initial mount layout uses estimated height (4200),
+    //    jumps to 3500, then culled bottom views measure taller (4650) and resize_anchor
+    //    nudges y to 3550. Must keep snapping to the true bottom (3950), then settle to Idle.
+    let mut s = TailSeekState::new();
+    assert_eq!(s.seek, BottomSeek::Snap);
+    assert_eq!(s.on_viewport_layout(700.0, true, false).cmd, ScrollCmd::None);
+    let a1 = s.on_content_layout(4200.0, true, false);
+    assert_eq!(a1.cmd, ScrollCmd::SnapToEnd);
+    assert_eq!(a1.optimistic_y, Some(3500.0));
+
+    // Platform reports initial jump to 3500.
+    let (follow, a2) = s.on_scroll(3500.0, 4200.0, 700.0, true);
+    assert!(follow);
+    assert_eq!(a2.cmd, ScrollCmd::None);
+
+    // Unculling measures bottom text for real -> content grows 4200 -> 4650,
+    // and resize_anchor sends ScrollBy(+50) -> y = 3550 with ch = 4650.
+    let (follow, a3) = s.on_scroll(3550.0, 4650.0, 700.0, true);
+    assert!(follow, "resize_anchor ScrollBy must not clear follow_tail while snapping");
+    assert_eq!(a3.cmd, ScrollCmd::SnapToEnd);
+    assert_eq!(a3.optimistic_y, Some(3950.0));
+
+    // Platform jumps to 3950; quiet settle timeout transitions Snap -> Idle.
+    let (follow, _) = s.on_scroll(3950.0, 4650.0, 700.0, true);
+    assert!(follow);
+    let a4 = s.on_settle_timeout();
+    assert_eq!(a4.cmd, ScrollCmd::None);
+    assert_eq!(s.seek, BottomSeek::Idle);
+
+    // Once settled in Idle, expanding a tool card does not yank the viewport.
+    let a5 = s.on_content_layout(4900.0, true, false);
+    assert_eq!(a5.cmd, ScrollCmd::None);
+}
+
+#[test]
+fn tail_seek_down_arrow_retargets_culled_growth_in_one_click() {
+    let mut s = TailSeekState::new();
+    s.on_viewport_layout(700.0, true, false);
+    s.on_content_layout(4200.0, true, false);
+    s.on_scroll(3500.0, 4200.0, 700.0, true);
+    s.on_settle_timeout();
+    assert_eq!(s.seek, BottomSeek::Idle);
+
+    // User scrolls up to top.
+    let (follow, _) = s.on_scroll(0.0, 4200.0, 700.0, true);
+    assert!(!follow);
+
+    // Clicks down-arrow button once.
+    let a0 = s.start_animate_to_bottom();
+    assert_eq!(a0.cmd, ScrollCmd::AnimateToEnd);
+    assert_eq!(s.seek, BottomSeek::Animate);
+
+    // First animation frames are far from max_y; must NOT clear follow_tail.
+    let (follow, a1) = s.on_scroll(400.0, 4200.0, 700.0, true);
+    assert!(follow);
+    assert_eq!(a1.cmd, ScrollCmd::None);
+
+    // Mid-animation, culled bottom text measures taller (4200 -> 4650): retargets!
+    let a2 = s.on_content_layout(4650.0, true, false);
+    assert_eq!(a2.cmd, ScrollCmd::AnimateToEnd);
+
+    // If on_scroll_end still lands short (4500 vs new 4900), keeps animating!
+    s.on_content_layout(4900.0, true, false);
+    let a3 = s.on_scroll_end(3950.0);
+    assert_eq!(a3.cmd, ScrollCmd::AnimateToEnd);
+
+    // Final on_scroll_end arrives at 4200 (4900 - 700): enters Snap settle window.
+    let a4 = s.on_scroll_end(4200.0);
+    assert_eq!(s.seek, BottomSeek::Snap);
+    assert_eq!(a4.arm_settle_ms, Some(BOTTOM_SEEK_SETTLE_MS));
+
+    // Any final paced view growing 4900 -> 4980 right after arrival still snaps!
+    let a5 = s.on_content_layout(4980.0, true, false);
+    assert_eq!(a5.cmd, ScrollCmd::SnapToEnd);
+    assert_eq!(a5.optimistic_y, Some(4280.0));
+}
+
+#[test]
+fn tail_seek_cancels_on_user_drag_or_upward_wheel_but_not_resize_anchor_shrink() {
+    let mut s = TailSeekState::new();
+    s.on_viewport_layout(700.0, true, false);
+    s.on_content_layout(4200.0, true, false);
+    s.on_scroll(3500.0, 4200.0, 700.0, true);
+
+    // resize_anchor shifting y slightly upward while content height changed
+    // (e.g. estimated block above shrank while one below grew) must NOT cancel Snap.
+    let (follow, a) = s.on_scroll(3470.0, 4250.0, 700.0, true);
+    assert!(follow);
+    assert_eq!(s.seek, BottomSeek::Snap);
+    assert_eq!(a.cmd, ScrollCmd::SnapToEnd);
+
+    // Mouse wheel up with unchanged content height IMMEDIATELY cancels Snap & follow_tail.
+    let (follow, a) = s.on_scroll(3400.0, 4250.0, 700.0, true);
+    assert!(!follow);
+    assert_eq!(s.seek, BottomSeek::Idle);
+    assert!(a.cancel_timer);
+
+    // Trackpad/scrollbar drag during Animate immediately cancels seek and clears follow_tail.
+    let (follow, _) = s.on_scroll(0.0, 4250.0, 700.0, false);
+    assert!(!follow);
+    s.start_animate_to_bottom();
+    let (follow, _) = s.on_scroll(1200.0, 4250.0, 700.0, true);
+    assert!(follow);
+    assert_eq!(s.seek, BottomSeek::Animate);
+    let (follow, a) = s.on_scroll_drag_start(true);
+    assert!(!follow);
+    assert_eq!(s.seek, BottomSeek::Idle);
+    assert!(a.cancel_timer);
+}
+
+#[test]
+fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click() {
+    use nsh_core::{
+        ApproxTextEngine, AttachmentAlignments, AttributedText, Command, Core, EventKind, EventPayload,
+        MountItem, Op, PayloadValue, TextEngine, TextLayout,
+        element::{JsEvent, Root, RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+    /// Simulates real platform text metrics (taller than `nsh-core`'s
+    /// `estimate_text` 1.2x heuristic used for culled offscreen text).
+    #[derive(Clone, Copy)]
+    struct TallerMeasuredTextEngine;
+
+    impl TextEngine for TallerMeasuredTextEngine {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            ApproxTextEngine.prepare(text)
+        }
+
+        fn prepare_aligned(&self, text: &AttributedText, alignments: &AttachmentAlignments) -> Self::Prepared {
+            ApproxTextEngine.prepare_aligned(text, alignments)
+        }
+
+        fn first_baseline(&self, prepared: &Self::Prepared, max_width: Points) -> Option<Points> {
+            ApproxTextEngine.first_baseline(prepared, max_width).map(|b| Points(b.0 * 1.45))
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            let sz = ApproxTextEngine.measure(prepared, max_width);
+            Size::new(sz.width, Points((sz.height.0 * 1.45).ceil()))
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            ApproxTextEngine.layout(prepared, size)
+        }
+    }
+
+    const IDLE_TAB_ID: u64 = 999_901;
+    const RUNNING_TAB_ID: u64 = 999_902;
+
+    thread_local! {
+        static ACTIVE_TAB: Cell<Option<Signal<u64>>> = const { Cell::new(None) };
+    }
+
+    fn make_long_live(tag: &str, status: AgentStatus, follow_tail: bool) -> LiveAgent {
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                let mut list = Vec::new();
+                for i in 0..24 {
+                    list.push(ThreadEntry {
+                        key: next_key(),
+                        kind: EntryKind::User {
+                            text: signal(format!("[{tag}] User turn {i}: please inspect module {i} and explain the behavior in detail.")),
+                            attachments: signal(Vec::new()),
+                            animate_in: signal(None),
+                        },
+                    });
+                    list.push(ThreadEntry {
+                        key: next_key(),
+                        kind: EntryKind::Assistant {
+                            text: signal(format!(
+                                "[{tag}] Assistant reply {i}.\n\n[{tag}] Line two for turn {i} with enough prose to wrap across multiple lines in the transcript viewport so estimated culled text height differs meaningfully from real measured text height.\n\n[{tag}] Line three for turn {i} confirming the conclusion and final details."
+                            )),
+                            streaming: signal(false),
+                        },
+                    });
+                }
+                (
+                    signal(list),
+                    signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(status)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(follow_tail)),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(true)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            outage: OutageSignals::new(owner),
+        }
+    }
+
+    #[component]
+    fn TestHost() -> impl IntoElement {
+        theme::provide();
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![
+                AgentTab {
+                    id: IDLE_TAB_ID,
+                    cwd: "/tmp".into(),
+                    program: "omp".into(),
+                    args: vec!["acp".into()],
+                    label: "idle".into(),
+                    command: "omp acp".into(),
+                    status: AgentStatus::Idle,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                },
+                AgentTab {
+                    id: RUNNING_TAB_ID,
+                    cwd: "/tmp".into(),
+                    program: "omp".into(),
+                    args: vec!["acp".into()],
+                    label: "running".into(),
+                    command: "omp acp".into(),
+                    status: AgentStatus::Running,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                },
+            ]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(HashMap::new()),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+
+        SESSIONS.with(|s| {
+            // Start IDLE_TAB with follow_tail=false to verify switching back to it
+            // still lands at the bottom, and RUNNING_TAB with follow_tail=true + spinner.
+            s.borrow_mut().insert(IDLE_TAB_ID, make_long_live("idle", AgentStatus::Idle, false));
+            s.borrow_mut().insert(RUNNING_TAB_ID, make_long_live("running", AgentStatus::Running, true));
+        });
+
+        let active = signal(IDLE_TAB_ID);
+        ACTIVE_TAB.with(|c| c.set(Some(active)));
+
+        view().flex_1().child(each(
+            move || vec![active.get()],
+            |id| *id,
+            move |id, _| agent_view().tab(id.get_untracked() as u32).group(0).flex_1().into_element(),
+        ))
+    }
+
+    struct SimScroll {
+        id: u32,
+        y: f32,
+        content_h: f32,
+        viewport_h: f32,
+        applied: u32,
+        anim_target: Option<f32>,
+        pressable_views: HashSet<u32>,
+        view_sizes: HashMap<u32, Size<Points>>,
+    }
+
+    impl SimScroll {
+        fn new() -> Self {
+            Self {
+                id: 0,
+                y: 0.0,
+                content_h: 0.0,
+                viewport_h: 0.0,
+                applied: 0,
+                anim_target: None,
+                pressable_views: HashSet::new(),
+                view_sizes: HashMap::new(),
+            }
+        }
+
+        fn down_arrow_btn(&self) -> Option<u32> {
+            self.pressable_views.iter().copied().find(|id| {
+                self.view_sizes.get(id).is_some_and(|sz| {
+                    (sz.width.0 - 30.0).abs() < 0.5 && (sz.height.0 - 30.0).abs() < 0.5
+                })
+            })
+        }
+
+        fn max_y(&self) -> f32 {
+            (self.content_h - self.viewport_h).max(0.0)
+        }
+
+        fn scroll_payload(&self) -> EventPayload {
+            EventPayload::Map(vec![
+                ("offset", PayloadValue::Point(point(px(0.0), px(self.y)))),
+                ("contentSize", PayloadValue::Size(Size::new(px(720.0), px(self.content_h)))),
+                ("size", PayloadValue::Size(Size::new(px(720.0), px(self.viewport_h)))),
+                ("zoomScale", PayloadValue::Number(1.0)),
+            ])
+        }
+
+        fn apply_batch(&mut self, batch: &nsh_core::MountBatch, core: &mut Core<TallerMeasuredTextEngine>) -> bool {
+            let mut moved = false;
+            for item in &batch.items {
+                match item {
+                    MountItem::Create { id, kind: nsh_core::ViewKind::Scroll } => {
+                        // The transcript scroll view is the first Scroll created per AgentView.
+                        if self.id == 0 {
+                            self.id = *id;
+                        }
+                    }
+                    MountItem::Delete { id } => {
+                        if *id == self.id {
+                            self.id = 0;
+                            self.y = 0.0;
+                            self.content_h = 0.0;
+                            self.viewport_h = 0.0;
+                            self.applied = 0;
+                            self.anim_target = None;
+                        }
+                        self.pressable_views.remove(id);
+                        self.view_sizes.remove(id);
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            self.pressable_views.insert(*id);
+                        } else {
+                            self.pressable_views.remove(id);
+                        }
+                    }
+                    MountItem::Frame { id, frame } => {
+                        self.view_sizes.insert(*id, frame.size);
+                        if *id == self.id {
+                            self.viewport_h = frame.size.height.0;
+                        }
+                    }
+                    MountItem::ScrollContent { id, size } if *id == self.id => {
+                        self.content_h = size.height.0;
+                    }
+                    MountItem::ScrollBy { id, dy, .. } if *id == self.id => {
+                        self.applied += 1;
+                        let max_y = self.max_y();
+                        self.y = (self.y + dy.0).clamp(0.0, max_y);
+                        if let Some(t) = self.anim_target.as_mut() {
+                            *t = (*t + dy.0).clamp(0.0, max_y);
+                        }
+                        moved = true;
+                    }
+                    MountItem::Command { id, command: Command::ScrollTo { y, animated, .. } } if *id == self.id => {
+                        self.applied += 1;
+                        let target = y.0.clamp(0.0, self.max_y());
+                        if *animated {
+                            self.anim_target = Some(target);
+                        } else {
+                            self.anim_target = None;
+                            self.y = target;
+                            moved = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if moved && self.id != 0 {
+                core.set_scroll_offset(self.id, point(px(0.0), px(self.y)), self.applied);
+                let payload = self.scroll_payload();
+                let _ = core.component_event(self.id, EventKind::Scroll, &payload);
+            }
+            moved
+        }
+
+        fn pump(&mut self, core: &mut Core<TallerMeasuredTextEngine>) {
+            let mut events = Vec::new();
+            for _ in 0..40 {
+                core.begin_mount_turn();
+                let batch = core.commit();
+                let mut activity = false;
+                if let Some(ref b) = batch {
+                    activity |= self.apply_batch(b, core);
+                }
+                events.clear();
+                core.take_events(&mut events);
+                for ev in events.drain(..) {
+                    if let JsEvent::Event(id, kind, payload) = ev {
+                        let _ = core.component_event(id, kind, &payload);
+                        activity = true;
+                    }
+                }
+                // Step an animated scroll in 3 frames, then emit ScrollEnd.
+                if let Some(target) = self.anim_target {
+                    let next_y = if (target - self.y).abs() <= 1.0 {
+                        self.anim_target = None;
+                        target
+                    } else {
+                        self.y + (target - self.y) * 0.45
+                    };
+                    self.y = next_y;
+                    core.set_scroll_offset(self.id, point(px(0.0), px(self.y)), self.applied);
+                    let payload = self.scroll_payload();
+                    let _ = core.component_event(self.id, EventKind::Scroll, &payload);
+                    if self.anim_target.is_none() {
+                        let end_payload = EventPayload::Scroll(point(px(0.0), px(self.y)));
+                        let _ = core.component_event(self.id, EventKind::ScrollEnd, &end_payload);
+                    }
+                    activity = true;
+                }
+                if !activity && !core.has_paced_mounts() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut core = Core::new(TallerMeasuredTextEngine, Size::new(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<TestHost>(|| ()));
+    let mut sim = SimScroll::new();
+
+    // 1. Opening IDLE tab: must land ALL the way at the real measured bottom
+    //    even though culled bottom text expands when measured for real.
+    let initial_batch = core.commit().expect("initial mount commits");
+    sim.apply_batch(&initial_batch, &mut core);
+    let initial_estimated_h = sim.content_h;
+    sim.pump(&mut core);
+    assert!(
+        sim.content_h > initial_estimated_h + 20.0,
+        "expected culled bottom text to grow when measured for real: initial={}, final={}",
+        initial_estimated_h,
+        sim.content_h
+    );
+    assert!(sim.content_h > sim.viewport_h * 2.0, "expected tall scrollable transcript, got ch={} vh={}", sim.content_h, sim.viewport_h);
+    assert!(
+        (sim.max_y() - sim.y).abs() <= 1.0,
+        "idle tab switch must scroll all the way to the bottom: y={}, max_y={}, ch={}, vh={}",
+        sim.y,
+        sim.max_y(),
+        sim.content_h,
+        sim.viewport_h
+    );
+    assert!(sim.down_arrow_btn().is_none(), "down-arrow button must be hidden once settled at bottom");
+
+    // 2. Scroll to top, append fresh never-measured messages far below the viewport,
+    //    then click the down-arrow button ONCE: must retarget mid-animation and reach
+    //    the true bottom in a single click.
+    sim.y = 0.0;
+    core.set_scroll_offset(sim.id, point(px(0.0), px(0.0)), sim.applied);
+    let payload = sim.scroll_payload();
+    let _ = core.component_event(sim.id, EventKind::Scroll, &payload);
+    sim.pump(&mut core);
+    core.apply(Op::Rust(RustOp {
+        call: 10,
+        run: RustCall::Op(Box::new(|_| {
+            let live = SESSIONS
+                .with(|s| s.borrow().get(&IDLE_TAB_ID).cloned())
+                .expect("idle session");
+            for i in 100..112 {
+                append_assistant(
+                    &live,
+                    format!(
+                        "Fresh unmeasured reply {i}.\n\nExtra paragraph {i} long enough to wrap across multiple lines so its real measured height exceeds nsh-core's culled text estimate.\n\nClosing line for {i}."
+                    ),
+                );
+            }
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("append unmeasured replies");
+    sim.pump(&mut core);
+    let pre_click_estimated_h = sim.content_h;
+    let btn = sim.down_arrow_btn().expect("down-arrow button should appear when scrolled to top");
+    assert!(core.component_event(btn, EventKind::Press, &EventPayload::None));
+    sim.pump(&mut core);
+    assert!(
+        sim.content_h > pre_click_estimated_h + 20.0,
+        "expected newly appended culled text to grow during down-arrow scroll: pre={}, post={}",
+        pre_click_estimated_h,
+        sim.content_h
+    );
+    assert!(
+        (sim.max_y() - sim.y).abs() <= 1.0,
+        "single down-arrow click must scroll all the way to the bottom: y={}, max_y={}, ch={}, vh={}",
+        sim.y,
+        sim.max_y(),
+        sim.content_h,
+        sim.viewport_h
+    );
+
+    // 3. Switch to RUNNING tab (with spinner loader): must also land all the way at the bottom.
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            ACTIVE_TAB.with(|c| c.get().expect("active signal").set(RUNNING_TAB_ID));
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("switch tab");
+    let switch_batch = core.commit().expect("tab switch commits");
+    sim.apply_batch(&switch_batch, &mut core);
+    let running_estimated_h = sim.content_h;
+    sim.pump(&mut core);
+    assert!(
+        sim.content_h > running_estimated_h + 20.0,
+        "expected running tab culled text to grow when measured: initial={}, final={}",
+        running_estimated_h,
+        sim.content_h
+    );
+    assert!(sim.content_h > sim.viewport_h * 2.0);
+    assert!(
+        (sim.max_y() - sim.y).abs() <= 1.0,
+        "running tab switch with spinner must scroll all the way to the bottom: y={}, max_y={}, ch={}, vh={}",
+        sim.y,
+        sim.max_y(),
+        sim.content_h,
+        sim.viewport_h
+    );
+
+    // Clean up session state.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(|_| {
+            close(IDLE_TAB_ID);
+            close(RUNNING_TAB_ID);
+            ACTIVE_TAB.with(|c| c.set(None));
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
+#[test]
+fn composer_submit_buttons_do_not_remount_while_typing() {
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, MountItem, Op,
+        element::{Root, RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings};
+
+    thread_local! {
+        static LIVE: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn TestComposerHost() -> impl IntoElement {
+        theme::provide();
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(Vec::new()),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(HashMap::new()),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                (
+                    signal(Vec::new()),
+                    signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        let live = LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Running)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(true)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            outage: OutageSignals::new(owner),
+        };
+        LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
+
+        let composer_focus = ComposerFocus::new(shell, 0, computed(|| true), live.composer_segments, live.pending_focus);
+        view()
+            .w_full()
+            .child(composer(shell, 999_903, live, composer_focus, false))
+    }
+
+    #[derive(Default)]
+    struct ButtonTracker {
+        pressable: HashSet<u32>,
+        sizes: HashMap<u32, Size<Points>>,
+        parents: HashMap<u32, u32>,
+    }
+
+    impl ButtonTracker {
+        fn apply(&mut self, batch: &nsh_core::MountBatch) -> Vec<u32> {
+            let mut deleted = Vec::new();
+            for item in &batch.items {
+                match item {
+                    MountItem::Insert { child, parent, .. } => {
+                        self.parents.insert(*child, *parent);
+                    }
+                    MountItem::Delete { id } => {
+                        deleted.push(*id);
+                        self.pressable.remove(id);
+                        self.sizes.remove(id);
+                        self.parents.remove(id);
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            self.pressable.insert(*id);
+                        } else {
+                            self.pressable.remove(id);
+                        }
+                    }
+                    MountItem::Frame { id, frame } => {
+                        self.sizes.insert(*id, frame.size);
+                    }
+                    _ => {}
+                }
+            }
+            deleted
+        }
+        fn buttons_32h(&self) -> Vec<u32> {
+            let mut ids: Vec<u32> = self
+                .pressable
+                .iter()
+                .copied()
+                .filter(|id| self.sizes.get(id).is_some_and(|sz| (sz.height.0 - 32.0).abs() < 0.5))
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    }
+
+    fn set_text(core: &mut Core<ApproxTextEngine>, next: &str) {
+        let owned = next.to_owned();
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                LIVE.with(|slot| {
+                    let live = slot.borrow().as_ref().expect("live").clone();
+                    let seg = live.composer_segments.with_untracked(|segs| segs[0].text_signal());
+                    seg.set(owned);
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("set composer text");
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<TestComposerHost>(|| ()));
+    let mut tracker = ButtonTracker::default();
+    tracker.apply(&core.commit().expect("initial mount"));
+
+    // Initially busy with empty draft: only the primary stop button is mounted.
+    let initial_btns = tracker.buttons_32h();
+    assert_eq!(initial_btns.len(), 1, "expected only primary button initially");
+    let primary_id = initial_btns[0];
+
+    // First non-empty character mounts the queue submit button once.
+    set_text(&mut core, "h");
+    let deleted = tracker.apply(&core.commit().expect("first char"));
+    assert!(!deleted.contains(&primary_id), "primary button should not remount on first char");
+    let btns = tracker.buttons_32h();
+    assert_eq!(btns.len(), 2, "expected queue submit + primary stop button while busy with draft");
+    let queue_id = btns.into_iter().find(|&id| id != primary_id).expect("queue button id");
+    let queue_holder_id = *tracker.parents.get(&queue_id).expect("queue button holder id");
+
+    // Subsequent keystrokes while busy must NOT unmount/remount either button or the animated holder.
+    for draft in ["he", "hel", "hell", "hello", "hello world"] {
+        set_text(&mut core, draft);
+        if let Some(batch) = core.commit() {
+            let deleted = tracker.apply(&batch);
+            assert!(
+                !deleted.contains(&queue_holder_id),
+                "queue submit button holder remounted while typing {draft:?}"
+            );
+            assert!(
+                !deleted.contains(&queue_id),
+                "queue submit button remounted while typing {draft:?}"
+            );
+            assert!(
+                !deleted.contains(&primary_id),
+                "primary button remounted while typing {draft:?}"
+            );
+        }
+        assert_eq!(
+            tracker.buttons_32h(),
+            {
+                let mut expected = vec![primary_id, queue_id];
+                expected.sort_unstable();
+                expected
+            },
+            "button IDs changed while typing {draft:?}"
+        );
+    }
+
+    // Entering a parked walk and typing `@q` then a note keeps the `+ Enqueue` button stable.
+    core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(|_| {
+            LIVE.with(|slot| {
+                let live = slot.borrow().as_ref().expect("live").clone();
+                live.parked_walk.set(Some(WalkState::new(
+                    vec!["Follow up on retry".into()],
+                    false,
+                )));
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("enter walk");
+    if let Some(batch) = core.commit() {
+        tracker.apply(&batch);
+    }
+
+    set_text(&mut core, "@q");
+    tracker.apply(&core.commit().expect("type @q"));
+    let enqueue_id = tracker
+        .buttons_32h()
+        .into_iter()
+        .find(|&id| id != primary_id)
+        .expect("+ Enqueue button id");
+    for draft in ["@q ", "@q f", "@q fi", "@q fix"] {
+        set_text(&mut core, draft);
+        if let Some(batch) = core.commit() {
+            let deleted = tracker.apply(&batch);
+            assert!(
+                !deleted.contains(&enqueue_id),
+                "+ Enqueue button remounted while typing {draft:?}"
+            );
+        }
+    }
+
+    // Clearing walk and toggling Running -> Idle -> typing -> Running keeps primary button mounted.
+    core.apply(Op::Rust(RustOp {
+        call: 3,
+        run: RustCall::Op(Box::new(|_| {
+            LIVE.with(|slot| {
+                let live = slot.borrow().as_ref().expect("live").clone();
+                live.parked_walk.set(None);
+                live.status.set(AgentStatus::Idle);
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("go idle");
+    if let Some(batch) = core.commit() {
+        let deleted = tracker.apply(&batch);
+        assert!(!deleted.contains(&primary_id), "primary button should survive Running -> Idle");
+    }
+    for draft in ["", "a", "ab", "abc"] {
+        set_text(&mut core, draft);
+        if let Some(batch) = core.commit() {
+            let deleted = tracker.apply(&batch);
+            assert!(
+                !deleted.contains(&primary_id),
+                "primary button remounted while idle typing {draft:?}"
+            );
+        }
+    }
+    core.apply(Op::Rust(RustOp {
+        call: 4,
+        run: RustCall::Op(Box::new(|_| {
+            LIVE.with(|slot| {
+                let live = slot.borrow().as_ref().expect("live").clone();
+                live.status.set(AgentStatus::Running);
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("go running");
+    if let Some(batch) = core.commit() {
+        let deleted = tracker.apply(&batch);
+        assert!(!deleted.contains(&primary_id), "primary button should survive Idle -> Running");
+    }
+
+    // Triggering a semantic block (`>ctx `) while busy keeps the submit and stop buttons mounted
+    // without panicking or dipping `has_draft` to false mid-update.
+    set_text(&mut core, ">ctx");
+    if let Some(batch) = core.commit() {
+        tracker.apply(&batch);
+    }
+    let busy_queue_id = tracker
+        .buttons_32h()
+        .into_iter()
+        .find(|&id| id != primary_id)
+        .expect("busy queue button id");
+    core.apply(Op::Rust(RustOp {
+        call: 5,
+        run: RustCall::Op(Box::new(|_| {
+            LIVE.with(|slot| {
+                let live = slot.borrow().as_ref().expect("live").clone();
+                let seg_id = live.composer_segments.with_untracked(|segs| segs[0].id);
+                let trigger = detect_semantic_trigger(">ctx", ">ctx ", Some(4)).expect("semantic trigger");
+                transform_text_to_semantic_block(&live, seg_id, trigger);
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("transform semantic block");
+    if let Some(batch) = core.commit() {
+        let deleted = tracker.apply(&batch);
+        assert!(
+            !deleted.contains(&busy_queue_id),
+            "queue submit button remounted on semantic block trigger"
+        );
+        assert!(
+            !deleted.contains(&primary_id),
+            "primary stop button remounted on semantic block trigger"
+        );
+    }
+    // Clearing composer resets cleanly without panicking when observers track segments + text.
+    core.apply(Op::Rust(RustOp {
+        call: 6,
+        run: RustCall::Op(Box::new(|_| {
+            LIVE.with(|slot| {
+                let live = slot.borrow().as_ref().expect("live").clone();
+                clear_composer(&live, false);
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("clear composer");
+    if let Some(batch) = core.commit() {
+        tracker.apply(&batch);
+    }
+    assert_eq!(
+        tracker.buttons_32h(),
+        vec![primary_id],
+        "clearing composer while busy leaves only the stop button"
+    );
+
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 7,
+        run: RustCall::Op(Box::new(|_| {
+            LIVE.with(|slot| {
+                if let Some(live) = slot.borrow_mut().take() {
+                    live.owner.dispose();
+                }
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
+#[test]
+fn semantic_block_create_type_click_and_arrow_navigation() {
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, Op, PayloadValue,
+        desktop::{WindowMode, WindowPlacement, WindowState},
+        element::{Environment, Root, RustCall, RustOp, ToJs},
+        keymap::{Key, Keymap, Keystroke, Modifiers},
+        platform::Os,
+    };
+    use crate::{collapse::Collapse, panes::Columns, settings::Settings, state::AgentTab};
+
+    const TEST_TAB_ID: u64 = 999_904;
+
+    thread_local! {
+        static LIVE: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn TestSemanticHost() -> impl IntoElement {
+        theme::provide();
+        let mut cols = Columns::default();
+        cols.add(TEST_TAB_ID, true);
+        let acp_group = cols.active_group;
+        let mut columns = HashMap::new();
+        columns.insert("/tmp".to_owned(), cols);
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![AgentTab {
+                id: TEST_TAB_ID,
+                cwd: "/tmp".into(),
+                program: "omp".into(),
+                args: vec!["acp".into()],
+                label: "omp".into(),
+                command: "omp acp".into(),
+                status: AgentStatus::Idle,
+                session_id: None,
+                daemon_session_id: None,
+                model: None,
+                prompt: None,
+            }]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(columns),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                (
+                    signal(Vec::new()),
+                    signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        let live = LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Idle)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(false)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            outage: OutageSignals::new(owner),
+        };
+        LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
+        SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
+
+        view()
+            .flex_1()
+            .on_press_down(move |_: &PressEvent| shell.focus_column(acp_group))
+            .on_mouse_up(move |_: &MouseEvent| shell.focus_column(acp_group))
+            .child(agent_view().tab(TEST_TAB_ID as u32).group(acp_group as u32).flex_1())
+    }
+
+    let focus_cmds = |batch: Option<&nsh_core::MountBatch>| -> Vec<u32> {
+        batch
+            .into_iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|item| match item {
+                MountItem::Command { id, command: Command::Focus } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+    let update_keymap = |batch: Option<&nsh_core::MountBatch>, km: &mut Option<std::sync::Arc<Keymap>>| {
+        if let Some(b) = batch {
+            for item in &b.items {
+                if let MountItem::Keymap(next) = item {
+                    *km = Some(next.clone());
+                }
+            }
+        }
+    };
+    let dispatch_key = |core: &mut Core<ApproxTextEngine>, km: &Option<std::sync::Arc<Keymap>>, key: Key| -> bool {
+        let Some(km) = km.as_ref() else {
+            return false;
+        };
+        let Some(id) = km.find(Keystroke { modifiers: Modifiers::default(), key }, true, false).fired() else {
+            return false;
+        };
+        core.component_event(nsh_core::ROOT_ID, EventKind::KeyCommand, &EventPayload::Value(PayloadValue::Number(id as f64)))
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+    let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+    state.focused = true;
+    core.set_environment(Environment { os: Os::MacOs, window_state: Some(state), ..Default::default() });
+    core.mount_root(&Root::new::<TestSemanticHost>(|| ()));
+    let batch1 = core.commit().expect("initial mount");
+    let mut keymap = None;
+    update_keymap(Some(&batch1), &mut keymap);
+
+    let column_id = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Insert { parent, child, .. } if *parent == nsh_core::ROOT_ID => Some(*child),
+            _ => None,
+        })
+        .expect("column_id");
+    let agent_root_id = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Insert { parent, child, .. } if *parent == column_id => Some(*child),
+            _ => None,
+        })
+        .expect("agent_root_id");
+    let text_input_id = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Create { id, kind: nsh_core::ViewKind::Input } => Some(*id),
+            _ => None,
+        })
+        .expect("initial text input");
+
+    // 1. Focus initial text input, simulate a multi-line caret geometry, and type `>ctx `.
+    core.component_event(text_input_id, EventKind::Focus, &EventPayload::None);
+    core.component_event(
+        text_input_id,
+        EventKind::ContentSizeChange,
+        &EventPayload::Map(vec![
+            ("width", nsh_core::PayloadValue::Number(400.0)),
+            ("height", nsh_core::PayloadValue::Number(40.0)),
+        ]),
+    );
+    core.component_event(
+        text_input_id,
+        EventKind::CaretMove,
+        &EventPayload::Map(vec![(
+            "bounds",
+            PayloadValue::Bounds(Bounds::new(point(px(10.0), px(28.0)), size(px(2.0), px(18.0)))),
+        )]),
+    );
+    let b = core.commit();
+    update_keymap(b.as_ref(), &mut keymap);
+
+    core.input_changed(text_input_id, ">ctx", 1);
+    core.component_event(text_input_id, EventKind::ChangeText, &EventPayload::Text { text: ">ctx".into(), count: 1 });
+    core.component_event(
+        text_input_id,
+        EventKind::SelectionChange,
+        &EventPayload::Map(vec![
+            ("start", nsh_core::PayloadValue::Number(4.0)),
+            ("end", nsh_core::PayloadValue::Number(4.0)),
+        ]),
+    );
+    let b = core.commit();
+    update_keymap(b.as_ref(), &mut keymap);
+
+    core.input_changed(text_input_id, ">ctx ", 2);
+    core.component_event(text_input_id, EventKind::ChangeText, &EventPayload::Text { text: ">ctx ".into(), count: 2 });
+    let batch_create = core.commit().expect("after >ctx trigger");
+    update_keymap(Some(&batch_create), &mut keymap);
+
+    let mut block_input_id = None;
+    let mut block_auto_focus = false;
+    let mut block_layout = None;
+    let mut press_nodes: Vec<u32> = Vec::new();
+    for item in &batch_create.items {
+        match item {
+            MountItem::Input { id, config } if config.placeholder == "Write ctx…" => {
+                block_input_id = Some(*id);
+                block_auto_focus = config.auto_focus;
+            }
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => {
+                press_nodes.push(*id);
+            }
+            _ => {}
+        }
+    }
+    let block_input_id = block_input_id.expect("semantic block input should mount");
+    for item in &batch_create.items {
+        if let MountItem::Frame { id, frame } = item
+            && *id == block_input_id
+        {
+            block_layout = Some(*frame);
+        }
+    }
+    assert!(block_auto_focus, "newly created semantic block should set auto_focus=true");
+    let block_bounds = block_layout.expect("semantic block input should have layout bounds");
+    assert!(
+        block_bounds.size.width.0 > 0.0 && block_bounds.size.height.0 > 0.0,
+        "semantic block input should have non-zero size, got {block_bounds:?}"
+    );
+    let create_focus = focus_cmds(Some(&batch_create));
+    assert!(
+        !create_focus.contains(&text_input_id),
+        "creating >ctx semantic block must not refocus the trailing text input, got {create_focus:?}"
+    );
+    let card_root_id = press_nodes[0];
+    let header_press_id = press_nodes[1];
+    let remove_btn_id = press_nodes[2];
+
+    // 2. Typing into the semantic block updates its content and serializes as <ctx>…</ctx>.
+    core.component_event(text_input_id, EventKind::Blur, &EventPayload::None);
+    core.component_event(block_input_id, EventKind::Focus, &EventPayload::None);
+    let b = core.commit();
+    update_keymap(b.as_ref(), &mut keymap);
+    core.input_changed(block_input_id, "hello block", 1);
+    core.component_event(
+        block_input_id,
+        EventKind::ChangeText,
+        &EventPayload::Text { text: "hello block".into(), count: 1 },
+    );
+    core.component_event(
+        block_input_id,
+        EventKind::SelectionChange,
+        &EventPayload::Map(vec![
+            ("start", nsh_core::PayloadValue::Number(11.0)),
+            ("end", nsh_core::PayloadValue::Number(11.0)),
+        ]),
+    );
+    let b = core.commit();
+    update_keymap(b.as_ref(), &mut keymap);
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            LIVE.with(|slot| {
+                let live = slot.borrow().as_ref().expect("live").clone();
+                assert_eq!(serialize_composer(&live), "<ctx>hello block</ctx>");
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+
+    // 3. Arrow Down and Arrow Right from the end of the semantic block move into the trailing text input.
+    assert!(dispatch_key(&mut core, &keymap, Key::Down), "Down should be bound at bottom of block");
+    let b_down = core.commit();
+    update_keymap(b_down.as_ref(), &mut keymap);
+    assert_eq!(
+        focus_cmds(b_down.as_ref()),
+        vec![text_input_id],
+        "Down from semantic block should focus trailing text input"
+    );
+    assert!(dispatch_key(&mut core, &keymap, Key::Right), "Right should be bound at end of block");
+    let b_right = core.commit();
+    update_keymap(b_right.as_ref(), &mut keymap);
+    assert_eq!(
+        focus_cmds(b_right.as_ref()),
+        vec![text_input_id],
+        "Right at end of semantic block should focus trailing text input"
+    );
+
+    // 4. Move OS focus to trailing empty text input; Arrow Up and Arrow Left enter the semantic block.
+    core.component_event(block_input_id, EventKind::Blur, &EventPayload::None);
+    core.component_event(text_input_id, EventKind::Focus, &EventPayload::None);
+    core.component_event(
+        text_input_id,
+        EventKind::SelectionChange,
+        &EventPayload::Map(vec![
+            ("start", PayloadValue::Number(0.0)),
+            ("end", PayloadValue::Number(0.0)),
+        ]),
+    );
+    let b = core.commit();
+    update_keymap(b.as_ref(), &mut keymap);
+
+    assert!(dispatch_key(&mut core, &keymap, Key::Up), "Up should be bound in trailing text input");
+    let b_up = core.commit();
+    update_keymap(b_up.as_ref(), &mut keymap);
+    assert_eq!(
+        focus_cmds(b_up.as_ref()),
+        vec![block_input_id],
+        "Up from trailing text input should focus semantic block"
+    );
+    assert!(dispatch_key(&mut core, &keymap, Key::Left), "Left should be bound at offset 0");
+    let b_left = core.commit();
+    update_keymap(b_left.as_ref(), &mut keymap);
+    assert_eq!(
+        focus_cmds(b_left.as_ref()),
+        vec![block_input_id],
+        "Left at offset 0 of trailing text input should focus semantic block"
+    );
+
+    // 5. Clicking the semantic card header or card container inside a column must focus the block
+    //    without `column`'s focus_column or `AgentView`'s on_press stealing focus back to `text_input_id`.
+    let mouse = nsh_core::MouseEvent::released(
+        point(px(20.0), px(20.0)),
+        point(px(20.0), px(20.0)),
+        Modifiers::default(),
+        nsh_core::MouseButton::Left,
+    );
+    core.component_event(card_root_id, EventKind::PressDown, &EventPayload::None);
+    core.component_event(column_id, EventKind::PressDown, &EventPayload::None);
+    core.component_event(column_id, EventKind::MouseUp, &EventPayload::Mouse(mouse));
+    core.component_event(header_press_id, EventKind::Press, &EventPayload::None);
+    core.component_event(agent_root_id, EventKind::Press, &EventPayload::None);
+    let b_click = core.commit();
+    let click_focus = focus_cmds(b_click.as_ref());
+    assert_eq!(
+        click_focus,
+        vec![block_input_id],
+        "clicking semantic card inside column should focus only the semantic block, got {click_focus:?}"
+    );
+
+    // 6. Clicking the card's remove `×` button removes the block and focuses the remaining text input.
+    core.component_event(remove_btn_id, EventKind::Press, &EventPayload::None);
+    core.component_event(card_root_id, EventKind::Press, &EventPayload::None);
+    core.component_event(agent_root_id, EventKind::Press, &EventPayload::None);
+    let b_remove = core.commit();
+    assert_eq!(
+        focus_cmds(b_remove.as_ref()),
+        vec![text_input_id],
+        "removing semantic block should focus the remaining text input"
+    );
+
+    // Clean up.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(|_| {
+            close(TEST_TAB_ID);
+            LIVE.with(|slot| {
+                if let Some(live) = slot.borrow_mut().take() {
+                    live.owner.dispose();
+                }
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}

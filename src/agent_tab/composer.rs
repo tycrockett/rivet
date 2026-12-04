@@ -1,0 +1,3259 @@
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ComposerPart {
+    Text(String),
+    Block { tag: String, content: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SemanticTrigger {
+    pub(super) before: String,
+    pub(super) tag: String,
+    pub(super) after: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct ComposerSegment {
+    pub(super) id: u64,
+    pub(super) kind: ComposerSegmentKind,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum ComposerSegmentKind {
+    Text { text: Signal<String> },
+    Block { tag: SharedString, content: Signal<String> },
+}
+
+#[derive(Clone)]
+pub(super) struct ActiveInput {
+    pub(super) seg_id: u64,
+    pub(super) text: Signal<String>,
+    pub(super) selection: Signal<(usize, usize)>,
+    pub(super) force_sel: Signal<(u32, u32)>,
+}
+
+impl ComposerSegment {
+    pub(super) fn new_text_in_current_owner(initial: String) -> Self {
+        Self {
+            id: next_key(),
+            kind: ComposerSegmentKind::Text { text: signal(initial) },
+        }
+    }
+
+    pub(super) fn new_text(owner: Owner, initial: String) -> Self {
+        owner.run(|| Self::new_text_in_current_owner(initial))
+    }
+
+    pub(super) fn new_block(owner: Owner, tag: impl Into<SharedString>, initial: String) -> Self {
+        owner.run(|| Self {
+            id: next_key(),
+            kind: ComposerSegmentKind::Block {
+                tag: tag.into(),
+                content: signal(initial),
+            },
+        })
+    }
+
+    pub(super) fn text_signal(&self) -> Signal<String> {
+        match &self.kind {
+            ComposerSegmentKind::Text { text } => *text,
+            ComposerSegmentKind::Block { content, .. } => *content,
+        }
+    }
+}
+
+/// Detects when typing a single space immediately after `><tag>` (at start of
+/// input or preceded by whitespace) should transform `><tag> ` into a semantic
+/// block card. Accepts any non-empty, valid XML tag name without whitespace or
+/// angle brackets; ignores bare `> `, `>> `, `>= `, pastes, and deletions.
+pub(super) fn detect_semantic_trigger(prev: &str, next: &str, caret_before: Option<usize>) -> Option<SemanticTrigger> {
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let inserted = &next[prefix..next.len() - suffix];
+    if inserted != " " {
+        return None;
+    }
+    // When typing a space immediately before an existing space (e.g. `>orient` before ` world`),
+    // common-prefix walks past the existing space; disambiguate using the pre-edit caret.
+    let mut space_pos = prefix;
+    if let Some(c) = caret_before {
+        let mut run_start = prefix;
+        while run_start > 0 && next.as_bytes()[run_start - 1] == b' ' {
+            run_start -= 1;
+        }
+        if c >= run_start && c <= prefix {
+            space_pos = c;
+        }
+    }
+    let head = &next[..space_pos];
+    let token_start = head
+        .rfind(char::is_whitespace)
+        .map_or(0, |i| i + head[i..].chars().next().map_or(1, char::len_utf8));
+    let token = &head[token_start..];
+    let tag = token.strip_prefix('>')?;
+    if !is_valid_xml_semantic_tag(tag) || tag.starts_with('=') {
+        return None;
+    }
+    Some(SemanticTrigger {
+        before: next[..token_start].to_owned(),
+        tag: tag.to_owned(),
+        after: next[space_pos + 1..].to_owned(),
+    })
+}
+
+/// Serializes interleaved ordinary text and semantic blocks into a standard
+/// text prompt, rendering each block as `<tag>content</tag>` in position.
+pub(super) fn serialize_composer_parts(parts: &[ComposerPart]) -> String {
+    let mut out = String::new();
+    let mut prev_was_block = false;
+    for part in parts {
+        match part {
+            ComposerPart::Text(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                if prev_was_block && !out.is_empty() && !t.starts_with(char::is_whitespace) {
+                    out.push('\n');
+                }
+                out.push_str(t);
+                prev_was_block = false;
+            }
+            ComposerPart::Block { tag, content } => {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push('\n');
+                }
+                out.push('<');
+                out.push_str(tag);
+                out.push('>');
+                out.push_str(content);
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+                prev_was_block = true;
+            }
+        }
+    }
+    out.trim().to_owned()
+}
+
+pub(super) fn is_valid_xml_semantic_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.starts_with(['/', '!', '?'])
+        && !tag.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>'))
+}
+
+pub(super) fn strip_outer_newlines(s: &str) -> &str {
+    let s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
+}
+
+pub(super) fn find_closing_tag(s: &str, after_open: usize, tag: &str) -> Option<(usize, usize)> {
+    let open_pat = format!("<{tag}>");
+    let close_pat = format!("</{tag}>");
+    let mut pos = after_open;
+    let mut depth = 1usize;
+    while pos < s.len() {
+        let next_close = s[pos..].find(&close_pat).map(|o| pos + o)?;
+        if let Some(next_open_rel) = s[pos..next_close].find(&open_pat) {
+            depth += 1;
+            pos = pos + next_open_rel + open_pat.len();
+        } else {
+            depth -= 1;
+            if depth == 0 {
+                return Some((next_close, next_close + close_pat.len()));
+            }
+            pos = next_close + close_pat.len();
+        }
+    }
+    None
+}
+
+/// Checks whether a line starting at `pos` opens a Markdown fenced code block
+/// (up to 3 leading spaces followed by 3+ backticks or tildes). Returns
+/// `(fence_char, fence_len, after_line_end)` if so.
+pub(super) fn match_code_fence_open(s: &str, pos: usize) -> Option<(u8, usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = pos;
+    let mut spaces = 0;
+    while i < bytes.len() && bytes[i] == b' ' && spaces < 3 {
+        i += 1;
+        spaces += 1;
+    }
+    let ch = *bytes.get(i)?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i] == ch {
+        i += 1;
+    }
+    let len = i - start;
+    if len < 3 {
+        return None;
+    }
+    let line_end = s[i..].find('\n').map_or(s.len(), |o| i + o + 1);
+    // Per CommonMark, backtick fence info strings cannot contain backticks.
+    if ch == b'`' && s[i..line_end].contains('`') {
+        return None;
+    }
+    Some((ch, len, line_end))
+}
+
+pub(super) fn skip_fenced_code_block(s: &str, after_open_line: usize, fence_ch: u8, fence_len: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut pos = after_open_line;
+    while pos < bytes.len() {
+        let line_end = s[pos..].find('\n').map_or(bytes.len(), |o| pos + o + 1);
+        let mut i = pos;
+        let mut spaces = 0;
+        while i < line_end && bytes[i] == b' ' && spaces < 3 {
+            i += 1;
+            spaces += 1;
+        }
+        let run_start = i;
+        while i < line_end && bytes[i] == fence_ch {
+            i += 1;
+        }
+        if i - run_start >= fence_len
+            && s[i..line_end].chars().all(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        {
+            return line_end;
+        }
+        pos = line_end;
+    }
+    bytes.len()
+}
+
+/// Parses `<tag>content</tag>` semantic blocks interleaved with ordinary text.
+/// When `skip_code` is true (for Markdown output), ignores tags inside fenced
+/// code blocks and inline backtick spans.
+pub(super) fn parse_semantic_parts(input: &str, skip_code: bool) -> Vec<ComposerPart> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    if !input.contains("</") {
+        return vec![ComposerPart::Text(input.to_owned())];
+    }
+    let bytes = input.as_bytes();
+    let mut raw = Vec::new();
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+    let mut at_line_start = true;
+    let mut found_block = false;
+
+    while i < bytes.len() {
+        if skip_code {
+            if at_line_start {
+                if let Some((ch, len, after_open)) = match_code_fence_open(input, i) {
+                    i = skip_fenced_code_block(input, after_open, ch, len);
+                    at_line_start = true;
+                    continue;
+                }
+            }
+            if bytes[i] == b'`' {
+                let tick_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - tick_start;
+                let mut j = i;
+                let mut closed = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let run_start = j;
+                        while j < bytes.len() && bytes[j] == b'`' {
+                            j += 1;
+                        }
+                        if j - run_start == ticks {
+                            closed = Some(j);
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                if let Some(end) = closed {
+                    at_line_start = input[..end].ends_with('\n');
+                    i = end;
+                } else {
+                    at_line_start = false;
+                }
+                continue;
+            }
+        }
+
+        if bytes[i] == b'<' {
+            if let Some(rel_close) = input[i + 1..].find('>') {
+                let close_angle = i + 1 + rel_close;
+                let tag = &input[i + 1..close_angle];
+                if is_valid_xml_semantic_tag(tag) {
+                    if let Some((content_end, after_close)) = find_closing_tag(input, close_angle + 1, tag) {
+                        if i > text_start {
+                            raw.push(ComposerPart::Text(input[text_start..i].to_owned()));
+                        }
+                        let body = strip_outer_newlines(&input[close_angle + 1..content_end]);
+                        raw.push(ComposerPart::Block {
+                            tag: tag.to_owned(),
+                            content: body.to_owned(),
+                        });
+                        found_block = true;
+                        i = after_close;
+                        text_start = after_close;
+                        at_line_start = input[..i].ends_with('\n');
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let c = input[i..].chars().next().unwrap();
+        at_line_start = c == '\n';
+        i += c.len_utf8();
+    }
+
+    if !found_block {
+        return vec![ComposerPart::Text(input.to_owned())];
+    }
+    if text_start < input.len() {
+        raw.push(ComposerPart::Text(input[text_start..].to_owned()));
+    }
+
+    // Strip single separator newlines introduced between stacked blocks and surrounding text.
+    let len = raw.len();
+    let mut out = Vec::with_capacity(len);
+    for (idx, part) in raw.iter().enumerate() {
+        match part {
+            ComposerPart::Block { .. } => out.push(part.clone()),
+            ComposerPart::Text(t) => {
+                let prev_is_block = idx > 0 && matches!(raw[idx - 1], ComposerPart::Block { .. });
+                let next_is_block = idx + 1 < len && matches!(raw[idx + 1], ComposerPart::Block { .. });
+                let mut s = t.as_str();
+                if prev_is_block {
+                    s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
+                }
+                if next_is_block {
+                    s = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
+                }
+                if !s.is_empty() && !(prev_is_block && next_is_block && s.trim().is_empty()) {
+                    out.push(ComposerPart::Text(s.to_owned()));
+                }
+            }
+        }
+    }
+    out
+}
+
+
+pub(super) fn prepend_walk_focus_if_needed(live: &LiveAgent, text: String) -> String {
+    let needs_focus = live
+        .parked_walk
+        .with_untracked(|w| w.as_ref().is_some_and(|s| s.last_sent_cursor != Some(s.cursor)));
+    if !needs_focus {
+        return text;
+    }
+    let trimmed = text.trim();
+    // Don't break harness slash commands (`/compact`, `/clear`, ...) or
+    // duplicate an existing `<q-item>` block (e.g., from pulling back a sent prompt).
+    if matches!(
+        leading_command_span_in(trimmed, false),
+        Some((_, _, CommandSpanTone::Harness))
+    ) {
+        return text;
+    }
+    let open_tag = format!("<{}>", parked_queue::WALK_FOCUS_TAG);
+    if trimmed.contains(&open_tag) {
+        return text;
+    }
+    let mut block = None;
+    live.parked_walk.update(|w| {
+        if let Some(state) = w.as_mut() {
+            block = state.take_focus_block();
+        }
+    });
+    match block {
+        Some(b) if trimmed.is_empty() => b,
+        Some(b) => format!("{b}\n{text}"),
+        None => text,
+    }
+}
+
+pub(super) fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
+    live.prompt_nav.set(None);
+    let status = live.status.get_untracked();
+    if status == AgentStatus::Permission {
+        if let Some(plain) = composer_single_plain_text(live) {
+            if let Some(req) = live.permission.get_untracked() {
+                if let Ok(idx) = plain.trim().parse::<usize>() {
+                    if let Some(opt) = idx.checked_sub(1).and_then(|i| req.options.get(i)) {
+                        clear_composer(live, true);
+                        answer_permission(shell, id, live, Some(&opt.option_id));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let attachments = live.attachments.get_untracked();
+    if try_handle_session_command(shell, id, live, !attachments.is_empty()) {
+        return;
+    }
+    if try_handle_parked_command(shell, id, live, &attachments) {
+        return;
+    }
+    if try_handle_unknown_rivet_command(live, !attachments.is_empty()) {
+        return;
+    }
+    if status == AgentStatus::Exited {
+        return;
+    }
+    let text = serialize_composer(live);
+    if text.is_empty() && attachments.is_empty() {
+        return;
+    }
+    let sent_cursor_before = live
+        .parked_walk
+        .with_untracked(|w| w.as_ref().and_then(|s| s.last_sent_cursor));
+    let text = prepend_walk_focus_if_needed(live, text);
+    let sent_cursor_after = live
+        .parked_walk
+        .with_untracked(|w| w.as_ref().and_then(|s| s.last_sent_cursor));
+    if sent_cursor_before != sent_cursor_after {
+        persist_active_walk(shell, id, live);
+    }
+    if live
+        .parked_overlay
+        .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(_))))
+    {
+        live.parked_overlay.set(None);
+    }
+    clear_composer(live, true);
+    live.attachments.set(Vec::new());
+    live.next_image_num.set(1);
+    let direct_send = status == AgentStatus::Idle;
+    live.submit_pulse.update(|(n, direct)| {
+        *n = n.wrapping_add(1);
+        *direct = direct_send;
+    });
+    if direct_send {
+        let _ = send_prompt_with_attachments(shell, id, &text, attachments);
+    } else {
+        enqueue_prompt(live, text, attachments);
+    }
+}
+
+
+pub(super) fn set_mode(live: &LiveAgent, mode_id: &str) {
+    let Some(client) = live.client() else {
+        return;
+    };
+    match client.set_mode(mode_id) {
+        Ok(()) => live.error.set(None),
+        Err(e) => live.error.set(Some(e)),
+    }
+}
+
+pub(super) fn set_model(live: &LiveAgent, config_id: Option<&str>, model_id: &str) {
+    let Some(client) = live.client() else {
+        return;
+    };
+    match client.set_model(config_id, model_id) {
+        Ok(()) => live.error.set(None),
+        Err(e) => live.error.set(Some(e)),
+    }
+}
+
+pub(super) fn mode_tone(mode_id: &str) -> Rgba {
+    match mode_id {
+        "auto" => success(),
+        "accept-edits" | "accept_edits" => rgb(0x38bdf8),
+        "plan" => warning(),
+        _ => muted(),
+    }
+}
+
+pub(super) fn friendly_agent_name(reported: Option<&str>, harness: &str) -> String {
+    let h = harness.trim().to_lowercase();
+    let r_raw = reported.map(str::trim).filter(|s| !s.is_empty());
+    let r_lower = r_raw.map(str::to_lowercase);
+
+    let matches_any = |needles: &[&str]| {
+        needles.iter().any(|&n| h == n || r_lower.as_deref() == Some(n))
+    };
+    if matches_any(&["agy", "antigravity"]) || r_lower.as_deref().is_some_and(|r| r.contains("antigravity")) {
+        return "Antigravity".into();
+    }
+    if matches_any(&["omp", "oh-my-pi", "oh my pi"]) {
+        return "Oh My Pi".into();
+    }
+    if matches_any(&["claude", "claude-code", "claude-code-acp"])
+        || r_lower.as_deref().is_some_and(|r| r.contains("claude"))
+    {
+        return "Claude".into();
+    }
+    if matches_any(&["codex", "codex-acp"]) || r_lower.as_deref().is_some_and(|r| r.contains("codex")) {
+        return "Codex".into();
+    }
+    if matches_any(&["opencode", "open-code"]) {
+        return "OpenCode".into();
+    }
+    if matches_any(&["gemini", "gemini-cli"]) {
+        return "Gemini".into();
+    }
+    if matches_any(&["goose"]) {
+        return "Goose".into();
+    }
+    if matches_any(&["rho"]) {
+        return "Rho".into();
+    }
+
+    if let Some(raw) = r_raw {
+        let cleaned = strip_agent_suffix(raw);
+        if !cleaned.is_empty() {
+            return cleaned.to_owned();
+        }
+    }
+    let cleaned = strip_agent_suffix(harness.trim());
+    let base = if cleaned.is_empty() { harness.trim() } else { cleaned };
+    if base.chars().all(|c| !c.is_uppercase()) {
+        let mut chars = base.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_uppercase(), chars.as_str());
+        }
+    }
+    base.to_owned()
+}
+
+pub(super) fn strip_agent_suffix(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        let lower = cur.to_lowercase();
+        let next = [" acp server", " acp", "-acp", "_acp", " cli", " server"]
+            .iter()
+            .find_map(|suf| lower.ends_with(suf).then(|| cur[..cur.len() - suf.len()].trim_end()));
+        match next {
+            Some(trimmed) if !trimmed.is_empty() => cur = trimmed,
+            _ => return cur,
+        }
+    }
+}
+
+/// Pill chip matching `src/hub/palette/cards.rs::chip`.
+pub(super) fn chip(icon: impl IntoReactive<SharedString>, label: impl IntoReactive<SharedString>, tone: impl Fn() -> Rgba + Copy + 'static) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.0))
+        .rounded_full()
+        .px_2()
+        .py(px(2.0))
+        .bg(rgba(0xffffff24))
+        .child(text(icon).flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
+        .child(
+            text(label)
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tone),
+        )
+}
+
+/// Returns `(from_hex, to_hex, text_hex)` for the composer's agent pill gradient,
+/// matching well-known harnesses and deterministically picking a cohesive pair for
+/// any other ACP agent name.
+pub(super) fn agent_chip_palette(name: &str) -> (u32, u32, u32) {
+    match name.trim().to_lowercase().as_str() {
+        "antigravity" => (0x3b82f6, 0x8b5cf6, 0xe0e7ff),
+        "oh my pi" => (0xf59e0b, 0xea580c, 0xfef3c7),
+        "claude" => (0xd97757, 0xb45309, 0xffedd5),
+        "codex" => (0x10b981, 0x0d9488, 0xd1fae5),
+        "gemini" => (0x38bdf8, 0xa855f7, 0xe0f2fe),
+        "opencode" => (0x06b6d4, 0x3b82f6, 0xcffafe),
+        "goose" => (0xf43f5e, 0x9333ea, 0xffe4e6),
+        "rho" => (0x8b5cf6, 0xd946ef, 0xf3e8ff),
+        other => {
+            const FALLBACKS: &[(u32, u32, u32)] = &[
+                (0x38bdf8, 0x6366f1, 0xe0f2fe),
+                (0x14b8a6, 0x22c55e, 0xccfbf1),
+                (0xf59e0b, 0xf43f5e, 0xfef3c7),
+                (0xa855f7, 0xec4899, 0xf3e8ff),
+                (0x0ea5e9, 0x10b981, 0xe0f2fe),
+                (0xf97316, 0xeab308, 0xffedd5),
+            ];
+            let hash = other.bytes().fold(5381_usize, |h, b| h.wrapping_mul(33).wrapping_add(b as usize));
+            FALLBACKS[hash % FALLBACKS.len()]
+        }
+    }
+}
+
+/// Dynamic gradient pill chip for the active ACP harness.
+pub(super) fn agent_chip(agent_name: Signal<String>) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .min_w(px(0.0))
+        .rounded_full()
+        .px(px(9.0))
+        .py(px(4.0))
+        .bg_linear_to_br()
+        .gradient_from(move || Hsla::from(rgb(agent_chip_palette(&agent_name.get()).0)).opacity(0.36))
+        .gradient_to(move || Hsla::from(rgb(agent_chip_palette(&agent_name.get()).1)).opacity(0.16))
+        .child(
+            text(move || SharedString::from(agent_name.get()))
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || Hsla::from(rgb(agent_chip_palette(&agent_name.get()).2))),
+        )
+}
+
+/// Condenses a user prompt into a single-line snippet for the workspace strip chip.
+pub(super) fn prompt_preview(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 80;
+    if collapsed.chars().count() <= MAX_CHARS {
+        Some(collapsed)
+    } else {
+        let mut out: String = collapsed.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+pub(super) fn has_model_token(m: &str, token: &str) -> bool {
+    m.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == token)
+}
+
+/// Fallback context window size inferred from a reported model name or ID when
+/// an ACP harness emits token usage without an explicit `size` / `contextWindow`.
+pub(super) fn inferred_context_window(model: &str) -> Option<u64> {
+    let m = model.trim().to_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+    if has_model_token(&m, "1m") || has_model_token(&m, "1000k") {
+        return Some(1_000_000);
+    }
+    if has_model_token(&m, "200k") {
+        return Some(200_000);
+    }
+    if has_model_token(&m, "128k") {
+        return Some(128_000);
+    }
+    if m.contains("gemini") || m.contains("gpt-4.1") || m.contains("gpt-5.4") {
+        return Some(1_000_000);
+    }
+    if m.contains("gpt-5") || m.contains("codex") {
+        return Some(400_000);
+    }
+    if m.contains("gpt-4o") {
+        return Some(128_000);
+    }
+    if m.contains("claude")
+        || m.contains("sonnet")
+        || m.contains("opus")
+        || m.contains("haiku")
+        || has_model_token(&m, "o1")
+        || has_model_token(&m, "o3")
+        || has_model_token(&m, "o4")
+    {
+        return Some(200_000);
+    }
+    None
+}
+
+pub(super) fn resolve_context_usage_with_model_id(
+    usage: Option<ContextUsage>,
+    model: Option<&str>,
+    model_id: Option<&str>,
+) -> (u64, Option<u64>, f64) {
+    let used = usage.map_or(0, |u| u.used);
+    // Prefer an explicit agent-reported size. When inferring from the active
+    // model, check both the raw model ID (which may carry tags like `[1m]`)
+    // and the display name, preferring the larger window if one carries a
+    // specific tier qualifier (e.g. `claude-opus-4-6[1m]` vs `"Opus 4.6"`).
+    let inferred = match (model.and_then(inferred_context_window), model_id.and_then(inferred_context_window)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let size = usage.and_then(|u| u.size).or(inferred);
+    let pct = match size {
+        Some(cap) if cap > 0 => (used as f64 / cap as f64).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    (used, size, pct)
+}
+
+#[cfg(test)]
+pub(super) fn resolve_context_usage(usage: Option<ContextUsage>, model: Option<&str>) -> (u64, Option<u64>, f64) {
+    resolve_context_usage_with_model_id(usage, model, None)
+}
+
+pub(super) fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        let s = format!("{m:.1}");
+        format!("{}M", s.trim_end_matches(".0"))
+    } else if n >= 100_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        let s = format!("{k:.1}");
+        format!("{}k", s.trim_end_matches(".0"))
+    } else {
+        n.to_string()
+    }
+}
+
+pub(super) fn format_context_chip_label(used: u64, size: Option<u64>, pct: f64) -> String {
+    if size.is_some() {
+        format!("{}%", (pct * 100.0).round() as u32)
+    } else if used > 0 {
+        format_tokens(used)
+    } else {
+        "0%".to_owned()
+    }
+}
+
+pub(super) fn format_context_tooltip(used: u64, size: Option<u64>, pct: f64) -> String {
+    match size {
+        Some(cap) => format!(
+            "Context: {} / {} tokens ({}%)",
+            format_tokens(used),
+            format_tokens(cap),
+            (pct * 100.0).round() as u32
+        ),
+        None if used > 0 => format!("Context: {} tokens used", format_tokens(used)),
+        None => "Context usage: 0%".to_owned(),
+    }
+}
+
+pub(super) fn context_usage_tone(used: u64, size: Option<u64>, pct: f64) -> Rgba {
+    if used == 0 {
+        muted()
+    } else if size.is_none() {
+        muted()
+    } else if pct >= 0.85 {
+        error_tone()
+    } else if pct >= 0.65 {
+        warning()
+    } else {
+        success()
+    }
+}
+
+/// Compact pill chip in the ACP composer displaying a mini context usage
+/// progress bar and percentage (with exact token counts on hover).
+pub(super) fn context_usage_chip(
+    usage: Signal<Option<ContextUsage>>,
+    model: Signal<Option<String>>,
+    models: Signal<Option<SessionModels>>,
+) -> impl IntoElement {
+    const TRACK_W: f32 = 36.0;
+    let resolved = move || {
+        let u = usage.get();
+        let m = model.get();
+        let mid = models.with(|ms| ms.as_ref().map(|s| s.current_id.clone()).filter(|s| !s.is_empty()));
+        resolve_context_usage_with_model_id(u, m.as_deref(), mid.as_deref())
+    };
+    let bar_tone = move || {
+        let (used, size, pct) = resolved();
+        context_usage_tone(used, size, pct)
+    };
+    let label_tone = move || {
+        let (used, size, pct) = resolved();
+        if used == 0 || size.is_none() || pct < 0.65 {
+            muted()
+        } else {
+            context_usage_tone(used, size, pct)
+        }
+    };
+    let fill_w = move || {
+        let (used, size, pct) = resolved();
+        if used == 0 {
+            0.0
+        } else if size.is_some() {
+            (pct as f32 * TRACK_W).clamp(2.0, TRACK_W)
+        } else {
+            4.0
+        }
+    };
+    let label = move || {
+        let (used, size, pct) = resolved();
+        SharedString::from(format_context_chip_label(used, size, pct))
+    };
+    let tip = move || {
+        let (used, size, pct) = resolved();
+        SharedString::from(format_context_tooltip(used, size, pct))
+    };
+
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .px_2()
+        .py(px(4.0))
+        .bg(rgba(0xffffff24))
+        .tooltip(
+            view()
+                .px_2()
+                .py_1()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(move || Hsla::from(rgb(theme::current().vars.border)))
+                .bg(move || Hsla::from(rgb(theme::current().vars.bg_widget)))
+                .child(
+                    text(tip)
+                        .text_size(px(11.0))
+                        .text_color(move || Hsla::from(rgb(theme::current().vars.fg))),
+                )
+                .into_element(),
+        )
+        .child(
+            view()
+                .w(px(TRACK_W))
+                .h(px(4.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgba(0xffffff24))
+                .child(
+                    view()
+                        .h_full()
+                        .w(move || px(fill_w()))
+                        .rounded_full()
+                        .bg(bar_tone),
+                ),
+        )
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .tabular_nums()
+                .text_color(label_tone),
+        )
+}
+
+
+pub(super) fn composer_snapshot(live: &LiveAgent) -> Vec<ComposerPart> {
+    live.composer_segments.with_untracked(|segs| {
+        segs.iter()
+            .map(|seg| match &seg.kind {
+                ComposerSegmentKind::Text { text } => ComposerPart::Text(text.get_untracked()),
+                ComposerSegmentKind::Block { tag, content } => ComposerPart::Block {
+                    tag: tag.to_string(),
+                    content: content.get_untracked(),
+                },
+            })
+            .collect()
+    })
+}
+
+pub(super) fn serialize_composer(live: &LiveAgent) -> String {
+    serialize_composer_parts(&composer_snapshot(live))
+}
+
+pub(super) fn composer_is_empty_untracked(live: &LiveAgent) -> bool {
+    live.composer_segments.with_untracked(|segs| {
+        segs.len() == 1
+            && matches!(
+                &segs[0].kind,
+                ComposerSegmentKind::Text { text } if text.with_untracked(|t| t.trim().is_empty())
+            )
+    })
+}
+
+pub(super) fn composer_has_draft(segments: Signal<Vec<ComposerSegment>>, attachments: Signal<Vec<Attachment>>) -> bool {
+    if !attachments.with(Vec::is_empty) {
+        return true;
+    }
+    segments.with(|segs| {
+        segs.iter().any(|seg| match &seg.kind {
+            ComposerSegmentKind::Text { text } => text.with(|t| !t.trim().is_empty()),
+            ComposerSegmentKind::Block { .. } => true,
+        })
+    })
+}
+
+pub(super) fn composer_strictly_empty(segments: Signal<Vec<ComposerSegment>>) -> bool {
+    segments.with(|segs| {
+        segs.len() == 1
+            && matches!(
+                &segs[0].kind,
+                ComposerSegmentKind::Text { text } if text.with(String::is_empty)
+            )
+    })
+}
+
+pub(super) fn composer_single_plain_text(live: &LiveAgent) -> Option<String> {
+    live.composer_segments.with_untracked(|segs| {
+        if segs.len() != 1 {
+            return None;
+        }
+        match &segs[0].kind {
+            ComposerSegmentKind::Text { text } => Some(text.get_untracked()),
+            ComposerSegmentKind::Block { .. } => None,
+        }
+    })
+}
+
+pub(super) fn composer_contains_untracked(live: &LiveAgent, needle: &str) -> bool {
+    live.composer_segments.with_untracked(|segs| {
+        segs.iter()
+            .any(|seg| seg.text_signal().with_untracked(|t| t.contains(needle)))
+    })
+}
+
+pub(super) fn composer_trailing_text_signal(live: &LiveAgent) -> Option<(u64, Signal<String>)> {
+    live.composer_segments.with_untracked(|segs| {
+        segs.iter().rev().find_map(|seg| match &seg.kind {
+            ComposerSegmentKind::Text { text } => Some((seg.id, *text)),
+            ComposerSegmentKind::Block { .. } => None,
+        })
+    })
+}
+
+pub(super) fn request_segment_focus(live: &LiveAgent, seg_id: u64, offset: Option<u32>) {
+    live.pending_focus.set(Some((next_key(), seg_id, offset)));
+}
+
+pub(super) fn clear_composer(live: &LiveAgent, focus: bool) {
+    let mut keep_id = None;
+    let owner = live.owner;
+    batch(|| {
+        let mut reset_text: Option<Signal<String>> = None;
+        live.composer_segments.update(|segs| {
+            if let Some(last) = segs.pop() {
+                if let ComposerSegmentKind::Text { text } = last.kind {
+                    reset_text = Some(text);
+                    keep_id = Some(last.id);
+                    segs.clear();
+                    segs.push(last);
+                    return;
+                }
+            }
+            segs.clear();
+            let fresh = ComposerSegment::new_text(owner, String::new());
+            keep_id = Some(fresh.id);
+            segs.push(fresh);
+        });
+        if let Some(text) = reset_text {
+            text.set(String::new());
+        }
+    });
+    if focus {
+        if let Some(id) = keep_id {
+            request_segment_focus(live, id, Some(0));
+        }
+    }
+}
+
+pub(super) fn set_composer_plain_text(live: &LiveAgent, text_val: String, focus_end: bool) {
+    let parts = parse_semantic_parts(&text_val, false);
+    let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
+    let owner = live.owner;
+    if has_blocks {
+        let mut next_segs = Vec::with_capacity(parts.len() + 1);
+        for part in parts {
+            match part {
+                ComposerPart::Text(t) => next_segs.push(ComposerSegment::new_text(owner, t)),
+                ComposerPart::Block { tag, content } => {
+                    next_segs.push(ComposerSegment::new_block(owner, tag, content));
+                }
+            }
+        }
+        if !matches!(next_segs.last(), Some(s) if matches!(s.kind, ComposerSegmentKind::Text { .. })) {
+            next_segs.push(ComposerSegment::new_text(owner, String::new()));
+        }
+        let focus_id = next_segs.last().map(|s| s.id);
+        if focus_end {
+            if let Some(id) = focus_id {
+                request_segment_focus(live, id, None);
+            }
+        }
+        live.composer_segments.set(next_segs);
+        return;
+    }
+    let end_u16 = utf16_of(&text_val, text_val.len());
+    let mut keep_id = None;
+    batch(|| {
+        let mut reuse_text: Option<(Signal<String>, String)> = None;
+        let mut text_val = Some(text_val);
+        live.composer_segments.update(|segs| {
+            if let Some(last) = segs.pop() {
+                if let ComposerSegmentKind::Text { text } = last.kind {
+                    reuse_text = Some((text, text_val.take().unwrap_or_default()));
+                    keep_id = Some(last.id);
+                    segs.clear();
+                    segs.push(last);
+                    return;
+                }
+            }
+            segs.clear();
+            let fresh = ComposerSegment::new_text(owner, text_val.take().unwrap_or_default());
+            keep_id = Some(fresh.id);
+            segs.push(fresh);
+        });
+        if let Some((text, val)) = reuse_text {
+            text.set(val);
+        }
+    });
+    if focus_end {
+        if let Some(id) = keep_id {
+            request_segment_focus(live, id, Some(end_u16));
+        }
+    }
+}
+
+pub(super) fn transform_text_to_semantic_block(live: &LiveAgent, seg_id: u64, trigger: SemanticTrigger) {
+    let block = ComposerSegment::new_block(live.owner, trigger.tag, String::new());
+    let block_id = block.id;
+    let owner = live.owner;
+    // Set pending_focus before mutating segments so mount-time auto_focus sees it
+    // regardless of whether `each` mounts synchronously or on flush.
+    request_segment_focus(live, block_id, Some(0));
+    let mut transformed = false;
+    batch(|| {
+        let mut update_text: Option<(Signal<String>, String)> = None;
+        let mut parts = Some((trigger.before, trigger.after));
+        let mut block = Some(block);
+        live.composer_segments.update(|segs| {
+            let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
+                return;
+            };
+            let ComposerSegmentKind::Text { text } = segs[idx].kind else {
+                return;
+            };
+            let Some((before, after)) = parts.take() else {
+                return;
+            };
+            let Some(block) = block.take() else {
+                return;
+            };
+            transformed = true;
+            let is_last = idx + 1 == segs.len();
+            if !before.is_empty() {
+                update_text = Some((text, before));
+                segs.insert(idx + 1, block);
+                if !after.is_empty() || is_last {
+                    segs.insert(idx + 2, ComposerSegment::new_text(owner, after));
+                }
+            } else if !after.is_empty() || is_last {
+                update_text = Some((text, after));
+                segs.insert(idx, block);
+            } else {
+                segs[idx] = block;
+            }
+        });
+        if let Some((text, next_val)) = update_text {
+            text.set(next_val);
+        }
+    });
+    if !transformed {
+        live.pending_focus.set(None);
+    }
+}
+
+pub(super) fn remove_semantic_block(live: &LiveAgent, block_id: u64) {
+    let mut focus_target: Option<(u64, Option<u32>)> = None;
+    batch(|| {
+        let mut merge_text: Option<(Signal<String>, String)> = None;
+        live.composer_segments.update(|segs| {
+            let Some(idx) = segs.iter().position(|s| s.id == block_id) else {
+                return;
+            };
+            if !matches!(segs[idx].kind, ComposerSegmentKind::Block { .. }) {
+                return;
+            }
+            let prev_text = idx.checked_sub(1).and_then(|p| match &segs[p].kind {
+                ComposerSegmentKind::Text { text } => Some((segs[p].id, *text)),
+                ComposerSegmentKind::Block { .. } => None,
+            });
+            let next_text = segs.get(idx + 1).and_then(|s| match &s.kind {
+                ComposerSegmentKind::Text { text } => Some((s.id, *text)),
+                ComposerSegmentKind::Block { .. } => None,
+            });
+            match (prev_text, next_text) {
+                (Some((prev_id, prev_sig)), Some((_, next_sig))) => {
+                    let left = prev_sig.get_untracked();
+                    let right = next_sig.get_untracked();
+                    let join_u16 = utf16_of(&left, left.len());
+                    merge_text = Some((prev_sig, format!("{left}{right}")));
+                    segs.drain(idx..=idx + 1);
+                    focus_target = Some((prev_id, Some(join_u16)));
+                }
+                _ => {
+                    segs.remove(idx);
+                    if let Some(prev) = idx.checked_sub(1).and_then(|p| segs.get(p)) {
+                        focus_target = Some((prev.id, None));
+                    } else if let Some(next) = segs.get(idx) {
+                        focus_target = Some((next.id, Some(0)));
+                    }
+                }
+            }
+        });
+        if let Some((prev_sig, merged)) = merge_text {
+            prev_sig.set(merged);
+        }
+    });
+    if let Some((target_id, offset)) = focus_target {
+        request_segment_focus(live, target_id, offset);
+    }
+    prune_removed_tags(live);
+}
+
+pub(super) fn prune_empty_text_segment(live: &LiveAgent, seg_id: u64) {
+    live.composer_segments.update(|segs| {
+        if segs.len() <= 1 {
+            return;
+        }
+        let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
+            return;
+        };
+        if idx + 1 >= segs.len() {
+            return;
+        }
+        if matches!(&segs[idx].kind, ComposerSegmentKind::Text { text } if text.with_untracked(String::is_empty)) {
+            segs.remove(idx);
+        }
+    });
+}
+
+pub(super) fn focus_prev_from_empty_text(live: &LiveAgent, seg_id: u64) {
+    let mut target_id = None;
+    live.composer_segments.update(|segs| {
+        let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
+            return;
+        };
+        let Some(prev_idx) = idx.checked_sub(1) else {
+            return;
+        };
+        target_id = Some(segs[prev_idx].id);
+        if idx + 1 < segs.len() {
+            segs.remove(idx);
+        }
+    });
+    if let Some(prev_id) = target_id {
+        request_segment_focus(live, prev_id, None);
+    }
+}
+
+/// Returns `(at_top, at_bottom)` for a composer segment's current text, UTF-16 selection,
+/// and optional visual caret geometry `(caret_y, caret_h, content_h, top_pad)`.
+pub(super) fn caret_at_segment_edges(
+    text: &str,
+    selection: (usize, usize),
+    visual: Option<(f32, f32, f32, f32)>,
+) -> (bool, bool) {
+    if selection.0 != selection.1 {
+        return (false, false);
+    }
+    if text.is_empty() {
+        return (true, true);
+    }
+    let caret_byte = byte_of(text, selection.0).min(text.len());
+    let mut at_top = !text[..caret_byte].contains('\n');
+    let mut at_bottom = !text[caret_byte..].contains('\n');
+    if let Some((caret_y, caret_h, content_h, top_pad)) = visual {
+        if caret_h > 0.0 && content_h > caret_h * 1.5 {
+            if caret_y > top_pad + caret_h * 0.5 {
+                at_top = false;
+            }
+            if (caret_y - top_pad) + caret_h < content_h - caret_h * 0.5 {
+                at_bottom = false;
+            }
+        }
+    }
+    (at_top, at_bottom)
+}
+
+/// Handles pressing Up from the top line of composer segment `focused_seg_id`:
+/// - Moves to the end of the previous segment when `idx > 0`.
+/// - Highlights the bottom-most queued prompt when queued prompts are present.
+/// - Otherwise, if segment 0 is a semantic block, inserts a leading empty text
+///   segment above it and focuses it so the user can leave the block upward.
+/// - Otherwise highlights the most recent sent user prompt in the transcript.
+pub(super) fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let seg_info = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
+        let prev_id = idx.checked_sub(1).map(|p| segs[p].id);
+        let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
+        Some((idx, prev_id, is_block))
+    });
+    let Some((idx, prev_id, is_block)) = seg_info else {
+        return false;
+    };
+    if let Some(prev_id) = prev_id {
+        request_segment_focus(live, prev_id, None);
+        return true;
+    }
+    debug_assert_eq!(idx, 0);
+    if !live.queued_prompts.with_untracked(Vec::is_empty) {
+        return move_prompt_nav_vertical(live, -1);
+    }
+    if is_block {
+        let leading = ComposerSegment::new_text(live.owner, String::new());
+        let leading_id = leading.id;
+        request_segment_focus(live, leading_id, Some(0));
+        live.composer_segments.update(|segs| {
+            segs.insert(0, leading);
+        });
+        return true;
+    }
+    move_prompt_nav_vertical(live, -1)
+}
+
+/// Handles pressing Down from the bottom line of composer segment `focused_seg_id`:
+/// - Moves to the start of the next segment when `idx + 1 < len`.
+/// - If the last segment is a semantic block with no trailing text segment, appends
+///   a fresh text segment below it and focuses it so the user can leave the block downward.
+pub(super) fn navigate_composer_down(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let seg_info = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
+        let next_id = segs.get(idx + 1).map(|s| s.id);
+        let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
+        Some((next_id, is_block))
+    });
+    let Some((next_id, is_block)) = seg_info else {
+        return false;
+    };
+    if let Some(next_id) = next_id {
+        request_segment_focus(live, next_id, Some(0));
+        return true;
+    }
+    if is_block {
+        let trailing = ComposerSegment::new_text(live.owner, String::new());
+        let trailing_id = trailing.id;
+        request_segment_focus(live, trailing_id, Some(0));
+        live.composer_segments.update(|segs| {
+            segs.push(trailing);
+        });
+        return true;
+    }
+    false
+}
+
+/// Handles pressing Left from offset 0 of composer segment `focused_seg_id`,
+/// moving focus to the end of the preceding segment when one exists.
+pub(super) fn navigate_composer_left(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let prev_id = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
+        idx.checked_sub(1).map(|p| segs[p].id)
+    });
+    if let Some(prev_id) = prev_id {
+        request_segment_focus(live, prev_id, None);
+        return true;
+    }
+    false
+}
+
+/// Handles pressing Right from the end of composer segment `focused_seg_id`,
+/// moving focus to the start of the next segment when one exists.
+pub(super) fn navigate_composer_right(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let next_id = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
+        segs.get(idx + 1).map(|s| s.id)
+    });
+    if let Some(next_id) = next_id {
+        request_segment_focus(live, next_id, Some(0));
+        return true;
+    }
+    false
+}
+
+/// Coordinates focusing the ACP composer's active/last-used/trailing input
+/// when the ACP pane is clicked, its column becomes active, or the Rivet OS
+/// window regains focus — without disturbing caret position or selection when
+/// an input inside the composer already has focus.
+#[derive(Clone)]
+pub(super) struct ComposerFocus {
+    pub(super) shell: Shell,
+    pub(super) group: u64,
+    pub(super) column_active: Memo<bool>,
+    pub(super) focused_seg: Signal<Option<u64>>,
+    pub(super) requested_seg: Rc<Cell<Option<u64>>>,
+    pub(super) last_focused_seg: Rc<Cell<Option<u64>>>,
+    pub(super) segment_refs: Rc<RefCell<HashMap<u64, ElementRef>>>,
+    pub(super) segments: Signal<Vec<ComposerSegment>>,
+    pub(super) pending_focus: Signal<Option<(u64, u64, Option<u32>)>>,
+}
+
+impl ComposerFocus {
+    pub(super) fn new(
+        shell: Shell,
+        group: u64,
+        column_active: Memo<bool>,
+        segments: Signal<Vec<ComposerSegment>>,
+        pending_focus: Signal<Option<(u64, u64, Option<u32>)>>,
+    ) -> Self {
+        Self {
+            shell,
+            group,
+            column_active,
+            focused_seg: signal(None),
+            requested_seg: Rc::new(Cell::new(None)),
+            last_focused_seg: Rc::new(Cell::new(None)),
+            segment_refs: Rc::new(RefCell::new(HashMap::new())),
+            segments,
+            pending_focus,
+        }
+    }
+
+    pub(super) fn register(&self, seg_id: u64, input_ref: ElementRef) {
+        self.segment_refs.borrow_mut().insert(seg_id, input_ref);
+        let refs = self.segment_refs.clone();
+        let requested = self.requested_seg.clone();
+        let last = self.last_focused_seg.clone();
+        cleanup(move || {
+            refs.borrow_mut().remove(&seg_id);
+            if requested.get() == Some(seg_id) {
+                requested.set(None);
+            }
+            if last.get() == Some(seg_id) {
+                last.set(None);
+            }
+        });
+    }
+
+    pub(super) fn note_requested(&self, seg_id: u64) {
+        if self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == seg_id)) {
+            self.requested_seg.set(Some(seg_id));
+            self.last_focused_seg.set(Some(seg_id));
+        }
+    }
+
+    pub(super) fn has_active_or_requested_focus(&self) -> bool {
+        self.focused_seg.get_untracked().is_some()
+            || self.requested_seg.get().is_some()
+            || self.pending_focus.with_untracked(Option::is_some)
+    }
+
+    pub(super) fn on_segment_focus(&self, seg_id: u64) {
+        self.requested_seg.set(None);
+        self.last_focused_seg.set(Some(seg_id));
+        if !self.column_active.get_untracked() {
+            self.shell.focus_column(self.group);
+        }
+    }
+
+    pub(super) fn focus_segment(&self, seg_id: u64) {
+        if !self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == seg_id)) {
+            return;
+        }
+        let was_active = self.column_active.get_untracked();
+        let already_focused = self.focused_seg.get_untracked() == Some(seg_id);
+        if already_focused {
+            self.requested_seg.set(None);
+            self.last_focused_seg.set(Some(seg_id));
+        } else {
+            self.note_requested(seg_id);
+        }
+        if !was_active {
+            self.shell.focus_column(self.group);
+        }
+        if self.shell.focus_pending.get_untracked() {
+            self.shell.focus_pending.set(false);
+        }
+        if !was_active || !already_focused {
+            let input_ref = self.segment_refs.borrow().get(&seg_id).copied();
+            if let Some(input_ref) = input_ref {
+                input_ref.focus();
+            }
+        }
+    }
+
+    pub(super) fn focus(&self) {
+        let pending_target = self.pending_focus.with_untracked(|p| p.map(|(_, seg_id, _)| seg_id));
+        let input_ref = {
+            let refs = self.segment_refs.borrow();
+            let valid = |seg_id: &u64| {
+                refs.contains_key(seg_id)
+                    && self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == *seg_id))
+            };
+            if let Some(pid) = pending_target {
+                // If a segment focus transition is pending for a newly mounting segment,
+                // do not steal focus back to a previously focused segment while it mounts.
+                refs.get(&pid).copied()
+            } else {
+                let target = self
+                    .requested_seg
+                    .get()
+                    .filter(valid)
+                    .or_else(|| self.focused_seg.get_untracked().filter(valid))
+                    .or_else(|| self.last_focused_seg.get().filter(valid))
+                    .or_else(|| self.segments.with_untracked(|segs| segs.last().map(|s| s.id)));
+                target.and_then(|seg_id| refs.get(&seg_id).copied())
+            }
+        };
+        if let Some(input_ref) = input_ref {
+            input_ref.focus();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ComposerCtx {
+    pub(super) shell: Shell,
+    pub(super) id: u64,
+    pub(super) live: LiveAgent,
+    pub(super) composer_focus: ComposerFocus,
+    pub(super) focused_seg: Signal<Option<u64>>,
+    pub(super) focused_selection: Signal<(usize, usize)>,
+    pub(super) focused_visual: Signal<Option<(f32, f32, f32, f32)>>,
+    pub(super) active_input: Rc<RefCell<Option<ActiveInput>>>,
+    pub(super) open: Memo<Option<SlashMenu>>,
+    pub(super) sel: Signal<usize>,
+    pub(super) dismissed: Signal<Option<usize>>,
+    pub(super) mode_menu_open: Signal<bool>,
+    pub(super) model_menu_open: Signal<bool>,
+    pub(super) question_keys_active: Memo<bool>,
+    pub(super) send_submit: Rc<dyn Fn()>,
+    pub(super) accept_slash: Rc<dyn Fn(&SlashSuggestion)>,
+    pub(super) handle_escape: Rc<dyn Fn()>,
+    pub(super) initial_focus_id: Option<u64>,
+}
+
+/// Editable ordinary text segment inside the composer, preserving inline
+/// `[Image #N]` / `[Note: ...]` / `[↗ ...]` pill rendering, Bolt block caret,
+/// and `><tag> ` semantic block trigger detection.
+pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>) -> AnyElement {
+    let segments = ctx.live.composer_segments;
+    let attachments = ctx.live.attachments;
+    let pending_focus = ctx.live.pending_focus;
+    let prompt_nav = ctx.live.prompt_nav;
+    let status = ctx.live.status;
+    let question = ctx.live.question;
+    let parked_walk = ctx.live.parked_walk;
+    let focused = signal(false);
+    let caret_focused = computed(move || focused.get() && prompt_nav.get().is_none());
+    let collapsed = signal(true);
+    let selection = signal((0_usize, 0_usize));
+    let caret = computed(move || selection.get().0);
+    let caret_at = signal((0.0_f32, 0.0_f32, 0.0_f32));
+    let content_h = signal(0.0_f32);
+    let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+    let input_ref = element_ref();
+    ctx.composer_focus.register(seg_id, input_ref);
+    let composer_focus_on_focus = ctx.composer_focus.clone();
+    let composer_focus_on_pending = ctx.composer_focus.clone();
+    let composer_focus_on_down = ctx.composer_focus.clone();
+    let composer_focus_on_press = ctx.composer_focus.clone();
+    let has_blocks = move || segments.with(|s| s.len() > 1);
+    let is_last = move || segments.with(|s| s.last().is_some_and(|last| last.id == seg_id));
+    let height = signal(if segments.with_untracked(|s| s.len() > 1) { 36.0_f32 } else { 44.0_f32 });
+
+    let last_focus_seq = Rc::new(Cell::new(0_u64));
+    let mount_focus = pending_focus.with_untracked(|p| match *p {
+        Some((seq, tid, offset)) if tid == seg_id => Some((seq, offset)),
+        _ => None,
+    });
+    let auto_focus = if let Some((seq, offset)) = mount_focus {
+        last_focus_seq.set(seq);
+        pending_focus.set(None);
+        let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|t| utf16_of(t, t.len())));
+        selection.set((pos as usize, pos as usize));
+        force_sel.set((pos, pos));
+        ctx.composer_focus.note_requested(seg_id);
+        true
+    } else {
+        pending_focus.with_untracked(Option::is_none) && ctx.initial_focus_id == Some(seg_id)
+    };
+
+    {
+        let last_focus_seq = last_focus_seq.clone();
+        effect(move || {
+            let Some((seq, tid, offset)) = pending_focus.get() else {
+                return;
+            };
+            if tid != seg_id || seq == last_focus_seq.get() {
+                return;
+            }
+            last_focus_seq.set(seq);
+            pending_focus.set(None);
+            let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|t| utf16_of(t, t.len())));
+            selection.set((pos as usize, pos as usize));
+            force_sel.set((pos, pos));
+            composer_focus_on_pending.note_requested(seg_id);
+            input_ref.focus();
+        });
+    }
+
+    let live_change = ctx.live.clone();
+    let live_blur = ctx.live.clone();
+    let live_key = ctx.live.clone();
+    let live_submit = ctx.live.clone();
+    let active_on_focus = ctx.active_input.clone();
+    let active_on_blur = ctx.active_input.clone();
+    let send_submit = ctx.send_submit.clone();
+    let accept_slash = ctx.accept_slash.clone();
+    let handle_escape = ctx.handle_escape.clone();
+    let shell = ctx.shell;
+    let id = ctx.id;
+    let focused_seg = ctx.focused_seg;
+    let focused_selection = ctx.focused_selection;
+    let focused_visual = ctx.focused_visual;
+    let open = ctx.open;
+    let sel = ctx.sel;
+    let dismissed = ctx.dismissed;
+    let mode_menu_open = ctx.mode_menu_open;
+    let model_menu_open = ctx.model_menu_open;
+    let question_keys_active = ctx.question_keys_active;
+
+    view()
+        .relative()
+        .w_full()
+        .overflow_hidden()
+        .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(seg_id))
+        .on_press(move || composer_focus_on_press.focus_segment(seg_id))
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .px(px(10.0))
+                .py(px(8.0))
+                .pointer_events(PointerEvents::None)
+                .child(dynamic(move || {
+                    let v = text_sig.get();
+                    let sz = shell.font_size_tracked();
+                    if v.is_empty() {
+                        return view().into_element();
+                    }
+                    let links = attachments.with(|list| link_tags_from_attachments(list));
+                    let in_walk = parked_walk.with(Option::is_some);
+                    untracked(|| paint_tagged_text_in(&v, sz, None, None, &links, None, in_walk))
+                })),
+        )
+        .child(block_caret(shell, text_sig, caret, caret_at, caret_focused, collapsed))
+        .child(
+            input()
+                .element_ref(&input_ref)
+                .multiline(true)
+                .submit_behavior(SubmitBehavior::Submit)
+                .value(move || text_sig.get())
+                .on_change(move |t: &str| {
+                    if prompt_nav.get_untracked().is_some() {
+                        prompt_nav.set(None);
+                    }
+                    let prev = text_sig.get_untracked();
+                    let sel_before = selection.get_untracked();
+                    let caret_before = byte_of(&prev, sel_before.0);
+                    dismissed.set(None);
+                    mode_menu_open.set(false);
+                    model_menu_open.set(false);
+                    sel.set(0);
+                    if let Some(trigger) = detect_semantic_trigger(&prev, t, Some(caret_before)) {
+                        transform_text_to_semantic_block(&live_change, seg_id, trigger);
+                        focused_visual.set(None);
+                        prune_removed_tags(&live_change);
+                        return;
+                    }
+                    apply_link_aware_text_change(&live_change, text_sig, selection, force_sel, &prev, t, sel_before);
+                })
+                .on_submit(move |_: &str| {
+                    if prompt_nav.get_untracked().is_some() {
+                        activate_prompt_nav(shell, id, &live_submit);
+                        return;
+                    }
+                    if let Some(m) = open.get_untracked() {
+                        let item = m.items[sel.get_untracked().min(m.items.len() - 1)].clone();
+                        let v = text_sig.get_untracked();
+                        let at = byte_of(&v, caret.get_untracked()).min(v.len());
+                        if !slash_menu_matches_exact(&v, at, &m, &item) {
+                            accept_slash(&item);
+                            return;
+                        }
+                    }
+                    if question_keys_active.get_untracked() {
+                        activate_question_cursor(shell, id, &live_submit);
+                        return;
+                    }
+                    send_submit();
+                })
+                .on_focus(move || {
+                    focused.set(true);
+                    if prompt_nav.get_untracked().is_some() {
+                        prompt_nav.set(None);
+                    }
+                    focused_seg.set(Some(seg_id));
+                    focused_selection.set(selection.get_untracked());
+                    focused_visual.set(None);
+                    *active_on_focus.borrow_mut() = Some(ActiveInput {
+                        seg_id,
+                        text: text_sig,
+                        selection,
+                        force_sel,
+                    });
+                    composer_focus_on_focus.on_segment_focus(seg_id);
+                })
+                .on_blur(move || {
+                    focused.set(false);
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_seg.set(None);
+                        focused_visual.set(None);
+                    }
+                    if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
+                        *active_on_blur.borrow_mut() = None;
+                    }
+                    prune_empty_text_segment(&live_blur, seg_id);
+                })
+                .on_selection_change(move |s: &Selection| {
+                    let range = (s.start as usize, s.end as usize);
+                    selection.set(range);
+                    if prompt_nav.get_untracked().is_some() {
+                        prompt_nav.set(None);
+                    }
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_selection.set(range);
+                    }
+                    collapsed.set(s.start == s.end);
+                    sel.set(0);
+                })
+                .selected_range(move || force_sel.get())
+                .on_caret_move(move |c: &CaretEvent| {
+                    let y = c.bounds.origin.y.0;
+                    let h = c.bounds.size.height.0;
+                    caret_at.set((c.bounds.origin.x.0, y, h));
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_visual.set(Some((y, h, content_h.get_untracked(), 8.0)));
+                    }
+                })
+                .on_key_press(move |key: &str| match key {
+                    "Escape" => handle_escape(),
+                    "Backspace" if text_sig.with_untracked(String::is_empty) => {
+                        focus_prev_from_empty_text(&live_key, seg_id);
+                    }
+                    _ => {}
+                })
+                .on_content_size_change(move |s: &Size<Points>| {
+                    content_h.set(s.height.0);
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_visual.update(|v| {
+                            if let Some((_, _, ch, _)) = v {
+                                *ch = s.height.0;
+                            }
+                        });
+                    }
+                    let min_h = if segments.with_untracked(|segs| segs.len() > 1) { 36.0 } else { 44.0 };
+                    height.set((s.height.0 + 16.0).clamp(min_h, 160.0));
+                })
+                .auto_focus(auto_focus)
+                .auto_correct(false)
+                .auto_capitalize(AutoCapitalize::None)
+                .placeholder(move || {
+                    if has_blocks() {
+                        if !is_last() {
+                            return "";
+                        }
+                        return match status.get() {
+                            AgentStatus::Exited => "Session exited — type @rivet/reload to restart",
+                            _ => "Continue typing or >tag…",
+                        };
+                    }
+                    if let Some(is_elicit) = question.with(|q| q.as_ref().map(QuestionPrompt::is_elicitation)) {
+                        return if is_elicit {
+                            "Use ↑↓ and Enter above, or Esc to cancel…"
+                        } else {
+                            "Use ↑↓ and Enter above, or type a reply…"
+                        };
+                    }
+                    if parked_walk.with(Option::is_some) && status.get() != AgentStatus::Exited {
+                        return "Ask about this item, @q, @skip, @next, @plan, or @end…";
+                    }
+                    match status.get() {
+                        AgentStatus::Starting => "Starting… (type to queue)",
+                        AgentStatus::Idle => "Message…",
+                        AgentStatus::Running => "Queue a follow-up…",
+                        AgentStatus::Permission => "Type option number + Enter, or queue a follow-up…",
+                        AgentStatus::Exited => "Session exited — type @rivet/reload to restart",
+                    }
+                })
+                .placeholder_color(rgba(0xffffff80))
+                .caret_color(rgba(0xffffff00))
+                .selection_color(rgba(0xffffff40))
+                .text_color(rgba(0xffffff00))
+                .font_family(terminals::font_family())
+                .text_size(move || px(shell.font_size_tracked()))
+                .px(px(10.0))
+                .py(px(8.0))
+                .w_full()
+                .h(move || px(height.get())),
+        )
+        .into_element()
+}
+
+/// Editable semantic block card inside the composer (`><tag> ` → card titled `<tag>`).
+/// Serialized client-side as `<tag>content</tag>` on prompt submission.
+pub(super) fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, content: Signal<String>) -> AnyElement {
+    let attachments = ctx.live.attachments;
+    let pending_focus = ctx.live.pending_focus;
+    let prompt_nav = ctx.live.prompt_nav;
+    let selection = signal((0_usize, 0_usize));
+    let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+    let input_ref = element_ref();
+    ctx.composer_focus.register(seg_id, input_ref);
+    let composer_focus_on_focus = ctx.composer_focus.clone();
+    let composer_focus_on_pending = ctx.composer_focus.clone();
+    let composer_focus_on_down = ctx.composer_focus.clone();
+    let composer_focus_on_card = ctx.composer_focus.clone();
+    let composer_focus_on_header = ctx.composer_focus.clone();
+    let content_h = signal(0.0_f32);
+    let height = signal(34.0_f32);
+
+    let last_focus_seq = Rc::new(Cell::new(0_u64));
+    let mount_focus = pending_focus.with_untracked(|p| match *p {
+        Some((seq, tid, offset)) if tid == seg_id => Some((seq, offset)),
+        _ => None,
+    });
+    let auto_focus = if let Some((seq, offset)) = mount_focus {
+        last_focus_seq.set(seq);
+        pending_focus.set(None);
+        let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
+        selection.set((pos as usize, pos as usize));
+        force_sel.set((pos, pos));
+        ctx.composer_focus.note_requested(seg_id);
+        true
+    } else {
+        pending_focus.with_untracked(Option::is_none) && ctx.initial_focus_id == Some(seg_id)
+    };
+
+    {
+        let last_focus_seq = last_focus_seq.clone();
+        effect(move || {
+            let Some((seq, tid, offset)) = pending_focus.get() else {
+                return;
+            };
+            if tid != seg_id || seq == last_focus_seq.get() {
+                return;
+            }
+            last_focus_seq.set(seq);
+            pending_focus.set(None);
+            let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
+            selection.set((pos as usize, pos as usize));
+            force_sel.set((pos, pos));
+            composer_focus_on_pending.note_requested(seg_id);
+            input_ref.focus();
+        });
+    }
+
+    let live_change = ctx.live.clone();
+    let live_remove_btn = ctx.live.clone();
+    let live_remove_key = ctx.live.clone();
+    let live_submit = ctx.live.clone();
+    let active_on_focus = ctx.active_input.clone();
+    let active_on_blur = ctx.active_input.clone();
+    let send_submit = ctx.send_submit.clone();
+    let handle_escape = ctx.handle_escape.clone();
+    let shell = ctx.shell;
+    let id = ctx.id;
+    let focused_seg = ctx.focused_seg;
+    let focused_selection = ctx.focused_selection;
+    let focused_visual = ctx.focused_visual;
+    let mode_menu_open = ctx.mode_menu_open;
+    let model_menu_open = ctx.model_menu_open;
+    let placeholder = format!("Write {tag}…");
+
+    view()
+        .w_full()
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(rgb(SEMANTIC_CARD_BG))
+        .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(seg_id))
+        .on_press(move || composer_focus_on_card.focus_segment(seg_id))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px(px(10.0))
+                .pt(px(7.0))
+                .pb(px(2.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_press(move || composer_focus_on_header.focus_segment(seg_id))
+                        .child(
+                            text(tag)
+                                .font_family(terminals::font_family())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .number_of_lines(1)
+                                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(4.0))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff1a)))
+                        .on_press(move || remove_semantic_block(&live_remove_btn, seg_id))
+                        .child(
+                            text("×")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(faint()),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .relative()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .px(px(10.0))
+                        .pt(px(2.0))
+                        .pb(px(7.0))
+                        .pointer_events(PointerEvents::None)
+                        .child(dynamic(move || {
+                            let v = content.get();
+                            let sz = shell.font_size_tracked();
+                            if v.is_empty() {
+                                return view().into_element();
+                            }
+                            let links = attachments.with(|list| link_tags_from_attachments(list));
+                            untracked(|| paint_tagged_text(&v, sz, None, None, &links, None))
+                        })),
+                )
+                .child(
+                    input()
+                        .element_ref(&input_ref)
+                        .multiline(true)
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .value(move || content.get())
+                        .on_change(move |t: &str| {
+                            if prompt_nav.get_untracked().is_some() {
+                                prompt_nav.set(None);
+                            }
+                            let prev = content.get_untracked();
+                            let sel_before = selection.get_untracked();
+                            mode_menu_open.set(false);
+                            model_menu_open.set(false);
+                            apply_link_aware_text_change(
+                                &live_change,
+                                content,
+                                selection,
+                                force_sel,
+                                &prev,
+                                t,
+                                sel_before,
+                            );
+                        })
+                        .on_submit(move |_: &str| {
+                            if prompt_nav.get_untracked().is_some() {
+                                activate_prompt_nav(shell, id, &live_submit);
+                                return;
+                            }
+                            send_submit();
+                        })
+                        .on_focus(move || {
+                            if prompt_nav.get_untracked().is_some() {
+                                prompt_nav.set(None);
+                            }
+                            focused_seg.set(Some(seg_id));
+                            focused_selection.set(selection.get_untracked());
+                            focused_visual.set(None);
+                            *active_on_focus.borrow_mut() = Some(ActiveInput {
+                                seg_id,
+                                text: content,
+                                selection,
+                                force_sel,
+                            });
+                            composer_focus_on_focus.on_segment_focus(seg_id);
+                        })
+                        .on_blur(move || {
+                            if focused_seg.get_untracked() == Some(seg_id) {
+                                focused_seg.set(None);
+                                focused_visual.set(None);
+                            }
+                            if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
+                                *active_on_blur.borrow_mut() = None;
+                            }
+                        })
+                        .on_selection_change(move |s: &Selection| {
+                            let range = (s.start as usize, s.end as usize);
+                            selection.set(range);
+                            if prompt_nav.get_untracked().is_some() {
+                                prompt_nav.set(None);
+                            }
+                            if focused_seg.get_untracked() == Some(seg_id) {
+                                focused_selection.set(range);
+                            }
+                        })
+                        .selected_range(move || force_sel.get())
+                        .on_caret_move(move |c: &CaretEvent| {
+                            if focused_seg.get_untracked() == Some(seg_id) {
+                                focused_visual.set(Some((
+                                    c.bounds.origin.y.0,
+                                    c.bounds.size.height.0,
+                                    content_h.get_untracked(),
+                                    2.0,
+                                )));
+                            }
+                        })
+                        .on_key_press(move |key: &str| match key {
+                            "Escape" => handle_escape(),
+                            "Backspace" if content.with_untracked(String::is_empty) => {
+                                remove_semantic_block(&live_remove_key, seg_id);
+                            }
+                            _ => {}
+                        })
+                        .on_content_size_change(move |s: &Size<Points>| {
+                            content_h.set(s.height.0);
+                            if focused_seg.get_untracked() == Some(seg_id) {
+                                focused_visual.update(|v| {
+                                    if let Some((_, _, ch, _)) = v {
+                                        *ch = s.height.0;
+                                    }
+                                });
+                            }
+                            height.set((s.height.0 + 12.0).clamp(34.0, 140.0));
+                        })
+                        .auto_focus(auto_focus)
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder(placeholder)
+                        .placeholder_color(rgba(0xffffff55))
+                        .text_color(rgba(0xffffff00))
+                        .caret_color(move || if prompt_nav.get().is_some() { rgba(0xffffff00) } else { rgb(FG) })
+                        .selection_color(rgba(0xffffff40))
+                        .font_family(terminals::font_family())
+                        .text_size(move || px(shell.font_size_tracked()))
+                        .px(px(10.0))
+                        .pt(px(2.0))
+                        .pb(px(7.0))
+                        .w_full()
+                        .h(move || px(height.get())),
+                ),
+        )
+        .into_element()
+}
+
+
+pub(super) fn composer(
+    shell: Shell,
+    id: u64,
+    live: LiveAgent,
+    composer_focus: ComposerFocus,
+    should_auto_focus: bool,
+) -> impl IntoElement {
+    let composer_h = signal(88.0_f32);
+    let focused_seg = composer_focus.focused_seg;
+    let focused_selection = signal((0_usize, 0_usize));
+    let focused_visual = signal(None::<(f32, f32, f32, f32)>);
+    let active_input: Rc<RefCell<Option<ActiveInput>>> = Rc::new(RefCell::new(None));
+    let sel = signal(0_usize);
+    let dismissed = signal(None::<usize>);
+
+    let agent_name = live.agent_name;
+    let model = live.model;
+    let models = live.models;
+    let modes = live.modes;
+    let usage = live.usage;
+    let mode_menu_open = signal(false);
+    let model_menu_open = signal(false);
+    let segments = live.composer_segments;
+    let attachments = live.attachments;
+    let entries = live.entries;
+    let queued = live.queued_prompts;
+    let prompt_nav = live.prompt_nav;
+    let commands = live.commands;
+    let status = live.status;
+    let question = live.question;
+    let parked_walk = live.parked_walk;
+    let paused_walk_badge = live.paused_walk_badge;
+    let parked_overlay = live.parked_overlay;
+    let parked_count = live.parked_count;
+    let submit_pulse = live.submit_pulse;
+    let cwd_for_keys = live.cwd.clone();
+    let cwd_for_queue_keys = live.cwd.clone();
+    let cwd_for_branch = live.cwd.clone();
+    let branch_live = live.clone();
+    let hub_ctx = use_context::<crate::hub::Hub>();
+    let initial_focus_id = should_auto_focus
+        .then(|| segments.with_untracked(|segs| segs.last().map(|s| s.id)))
+        .flatten();
+
+    {
+        let last_branch: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        effect(move || {
+            let cur_branch = shell
+                .statuses
+                .with(|m| m.get(&cwd_for_branch).map(|s| s.branch.clone()));
+            let mut prev = last_branch.borrow_mut();
+            if *prev != cur_branch {
+                *prev = cur_branch;
+                refresh_parked_count_async(branch_live.clone());
+            }
+        });
+    }
+
+    // Tactile submit feedback: brief accent glow across the composer and a
+    // crisp button scale pulse whenever a prompt is sent or queued.
+    let submit_glow = animated_value(0.0);
+    let btn_scale = animated_value(1.0);
+    let last_pulse = Rc::new(Cell::new(submit_pulse.get_untracked().0));
+    let pulse_anim: Rc<RefCell<Option<Animation>>> = Rc::new(RefCell::new(None));
+    {
+        let last_pulse = last_pulse.clone();
+        let pulse_anim = pulse_anim.clone();
+        effect(move || {
+            let (n, direct_send) = submit_pulse.get();
+            if n == last_pulse.get() {
+                return;
+            }
+            last_pulse.set(n);
+            if reduce_motion() {
+                return;
+            }
+            submit_glow.set(1.0);
+            let _ = submit_glow.timing(0.0, SUBMIT_GLOW_MS, Easing::EaseOut);
+            if direct_send {
+                if let Some(prev) = pulse_anim.borrow_mut().take() {
+                    prev.stop();
+                }
+                let pop = Animation::sequence([
+                    Animation::timing(&btn_scale, 0.86, Timing::new(70.0, Easing::EaseOut)),
+                    Animation::timing(&btn_scale, 1.0, Timing::new(150.0, Easing::Bezier(0.16, 1.0, 0.3, 1.0))),
+                ]);
+                let _ = pop.start();
+                *pulse_anim.borrow_mut() = Some(pop);
+            }
+        });
+    }
+    cleanup(move || {
+        if let Some(anim) = pulse_anim.borrow_mut().take() {
+            anim.stop();
+        }
+        submit_glow.stop();
+        btn_scale.stop();
+    });
+
+    let any_focused = computed(move || focused_seg.get().is_some());
+    let has_blocks = computed(move || segments.with(|segs| segs.len() > 1));
+
+    let menu = computed(move || {
+        let v = segments.with(|segs| {
+            if segs.len() != 1 {
+                return None;
+            }
+            match &segs[0].kind {
+                ComposerSegmentKind::Text { text } => Some(text.get()),
+                ComposerSegmentKind::Block { .. } => None,
+            }
+        })?;
+        let at = byte_of(&v, focused_selection.get().0).min(v.len());
+        let in_walk = parked_walk.with(Option::is_some);
+        commands.with(|cmds| slash_suggestions(&v, at, cmds, in_walk))
+    });
+    let open = computed(move || {
+        let m = menu.get()?;
+        (any_focused.get() && !m.items.is_empty() && dismissed.get() != Some(m.from)).then_some(m)
+    });
+    let question_keys_active = computed(move || {
+        if !question.with(Option::is_some)
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || prompt_nav.get().is_some()
+        {
+            return false;
+        }
+        if !composer_strictly_empty(segments) {
+            return false;
+        }
+        if shell.panes_overlay.get() {
+            return false;
+        }
+        if hub_ctx.is_some_and(|h| h.palette_focused.get()) {
+            return false;
+        }
+        shell.directory() == cwd_for_keys && shell.shown(&cwd_for_keys) == Some(id)
+    });
+    let prompt_nav_keys_active = computed(move || {
+        if prompt_nav.get().is_none()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+        {
+            return false;
+        }
+        if shell.panes_overlay.get() {
+            return false;
+        }
+        if hub_ctx.is_some_and(|h| h.palette_focused.get()) {
+            return false;
+        }
+        shell.directory() == cwd_for_queue_keys && shell.shown(&cwd_for_queue_keys) == Some(id)
+    });
+    let segment_edges = computed(move || {
+        let cid = focused_seg.get()?;
+        let selection = focused_selection.get();
+        let visual = focused_visual.get();
+        segments.with(|segs| {
+            let idx = segs.iter().position(|s| s.id == cid)?;
+            let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
+            let (at_top, at_bottom, at_start, at_end) = segs[idx].text_signal().with(|t| {
+                let (at_top, at_bottom) = caret_at_segment_edges(t, selection, visual);
+                let collapsed = selection.0 == selection.1;
+                let caret_byte = byte_of(t, selection.0).min(t.len());
+                (at_top, at_bottom, collapsed && caret_byte == 0, collapsed && caret_byte == t.len())
+            });
+            Some((idx, segs.len(), is_block, at_top, at_bottom, at_start, at_end))
+        })
+    });
+    let can_up_from_composer = computed(move || {
+        if !any_focused.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || question_keys_active.get()
+            || prompt_nav.get().is_some()
+        {
+            return false;
+        }
+        let Some((idx, _, is_block, at_top, _, _, _)) = segment_edges.get() else {
+            return false;
+        };
+        if !at_top {
+            return false;
+        }
+        if idx > 0 {
+            return true;
+        }
+        let has_queue = !queued.with(Vec::is_empty);
+        let has_sent = has_sent_prompts_tracked(entries);
+        has_queue || is_block || has_sent
+    });
+    let can_down_from_composer = computed(move || {
+        if !any_focused.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || question_keys_active.get()
+            || prompt_nav.get().is_some()
+        {
+            return false;
+        }
+        let Some((idx, len, is_block, _, at_bottom, _, _)) = segment_edges.get() else {
+            return false;
+        };
+        at_bottom && (idx + 1 < len || is_block)
+    });
+    let can_left_from_composer = computed(move || {
+        if !any_focused.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || question_keys_active.get()
+            || prompt_nav.get().is_some()
+        {
+            return false;
+        }
+        let Some((idx, _, _, _, _, at_start, _)) = segment_edges.get() else {
+            return false;
+        };
+        at_start && idx > 0
+    });
+    let can_right_from_composer = computed(move || {
+        if !any_focused.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || question_keys_active.get()
+            || prompt_nav.get().is_some()
+        {
+            return false;
+        }
+        let Some((idx, len, _, _, _, _, at_end)) = segment_edges.get() else {
+            return false;
+        };
+        at_end && idx + 1 < len
+    });
+
+    let accept_slash: Rc<dyn Fn(&SlashSuggestion)> = Rc::new({
+        let live = live.clone();
+        move |item: &SlashSuggestion| {
+            let Some(m) = open.get_untracked() else {
+                return;
+            };
+            let seg = segments.with_untracked(|segs| {
+                if segs.len() != 1 {
+                    return None;
+                }
+                match &segs[0].kind {
+                    ComposerSegmentKind::Text { text } => Some((segs[0].id, *text)),
+                    ComposerSegmentKind::Block { .. } => None,
+                }
+            });
+            let Some((seg_id, text_sig)) = seg else {
+                return;
+            };
+            let v = text_sig.get_untracked();
+            let at = byte_of(&v, focused_selection.get_untracked().0).min(v.len());
+            let next = format!("{}{}{}", &v[..m.from], item.insert, &v[at..]);
+            let to = m.from + item.insert.len();
+            let units = utf16_of(&next, to);
+            text_sig.set(next);
+            dismissed.set(Some(m.from));
+            sel.set(0);
+            request_segment_focus(&live, seg_id, Some(units));
+        }
+    });
+
+    let send_submit: Rc<dyn Fn()> = Rc::new({
+        let live = live.clone();
+        move || send_draft(shell, id, &live)
+    });
+    let handle_escape: Rc<dyn Fn()> = Rc::new({
+        let esc_live = live.clone();
+        move || {
+            if esc_live.prompt_nav.get_untracked().is_some() {
+                esc_live.prompt_nav.set(None);
+                esc_live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+            } else if mode_menu_open.get_untracked() {
+                mode_menu_open.set(false);
+            } else if model_menu_open.get_untracked() {
+                model_menu_open.set(false);
+            } else if let Some(m) = open.get_untracked() {
+                dismissed.set(Some(m.from));
+            } else if esc_live.parked_overlay.with_untracked(Option::is_some) {
+                esc_live.parked_overlay.set(None);
+            } else if esc_live.parked_walk.with_untracked(|w| w.as_ref().is_some_and(|s| s.expanded)) {
+                esc_live.parked_walk.update(|w| {
+                    if let Some(state) = w.as_mut() {
+                        state.expanded = false;
+                    }
+                });
+                persist_active_walk(shell, id, &esc_live);
+            } else if esc_live.active_todo_expanded.get_untracked()
+                && esc_live
+                    .active_todo
+                    .get_untracked()
+                    .is_some_and(is_todo_tool_anchored_untracked)
+            {
+                esc_live.active_todo_expanded.set(false);
+            } else if question.with_untracked(Option::is_some) {
+                dismiss_question(shell, id, &esc_live);
+            } else if matches!(status.get_untracked(), AgentStatus::Running | AgentStatus::Permission)
+                && (nsh_core::time::unix_ms() - esc_live.last_question_dismiss_ms.get()) > 150.0
+            {
+                cancel_turn(shell, id, &esc_live);
+            }
+        }
+    });
+
+    let send_btn = send_submit.clone();
+    let queue_btn = send_submit.clone();
+    let accept_for_keys = accept_slash.clone();
+    let accept_for_menu = accept_slash.clone();
+    let q_down_live = live.clone();
+    let q_up_live = live.clone();
+    let q_enter_live = live.clone();
+    let q_space_live = live.clone();
+    let q_esc_live = live.clone();
+    let paste_live = live.clone();
+    let drop_live = live.clone();
+    let remove_live = live.clone();
+    let mode_pick_live = live.clone();
+    let model_pick_live = live.clone();
+    let tab_live = live.clone();
+    let shift_tab_live = live.clone();
+    let nav_up_live = live.clone();
+    let nav_down_live = live.clone();
+    let nav_left_live = live.clone();
+    let nav_right_live = live.clone();
+    let qn_left_live = live.clone();
+    let qn_right_live = live.clone();
+    let qn_up_live = live.clone();
+    let qn_down_live = live.clone();
+    let qn_esc_live = live.clone();
+    let qn_enter_live = live.clone();
+    let seg_ctx = ComposerCtx {
+        shell,
+        id,
+        live: live.clone(),
+        composer_focus,
+        focused_seg,
+        focused_selection,
+        focused_visual,
+        active_input: active_input.clone(),
+        open,
+        sel,
+        dismissed,
+        mode_menu_open,
+        model_menu_open,
+        question_keys_active,
+        send_submit: send_submit.clone(),
+        accept_slash,
+        handle_escape,
+        initial_focus_id,
+    };
+    let parked_header_live = live.clone();
+    let parked_chip_live = live.clone();
+    let resume_chip_live = live.clone();
+    let dismiss_chip_live = live.clone();
+    let stop_live = live;
+
+    let has_draft = computed(move || composer_has_draft(segments, attachments));
+    let walk_action = computed(move || {
+        if !parked_walk.with(Option::is_some)
+            || attachments.with(|list| list.iter().any(Attachment::shows_in_strip))
+        {
+            return None;
+        }
+        let plain = segments.with(|segs| {
+            if segs.len() != 1 {
+                return None;
+            }
+            match &segs[0].kind {
+                ComposerSegmentKind::Text { text } => Some(text.get()),
+                ComposerSegmentKind::Block { .. } => None,
+            }
+        })?;
+        parked_queue::walk_draft_action(&plain, true)
+    });
+    let walk_button_action = computed(move || {
+        walk_action.get().map(|action| match action {
+            WalkDraftAction::Enqueue { .. } => WalkDraftAction::Enqueue { has_note: false },
+            other => other,
+        })
+    });
+    let is_busy = computed(move || matches!(status.get(), AgentStatus::Running | AgentStatus::Permission));
+    let can_submit = computed(move || {
+        if !has_draft.get() {
+            return false;
+        }
+        if status.get() != AgentStatus::Exited {
+            return true;
+        }
+        if walk_action.get().is_some() {
+            return true;
+        }
+        attachments.with(Vec::is_empty)
+            && segments.with(|segs| {
+                segs.len() == 1
+                    && match &segs[0].kind {
+                        ComposerSegmentKind::Text { text } => text.with(|t| {
+                            parse_session_command(t).is_some() || parked_queue::parse_command(t, false).is_some()
+                        }),
+                        ComposerSegmentKind::Block { .. } => false,
+                    }
+            })
+    });
+    let primary_walk_button = computed(move || (!is_busy.get()).then(|| walk_button_action.get()).flatten());
+
+    // Intercept Cmd+V while any composer input has focus. Leave Cmd+Enter
+    // unbound so the app-level `hints.activate` keybinding (⌘⏎) still works.
+    {
+        let active_paste = active_input.clone();
+        effect(move || {
+            if !any_focused.get() {
+                return;
+            }
+            let live = paste_live.clone();
+            let active_paste = active_paste.clone();
+            on_key_with("cmd+v", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                let live = live.clone();
+                let target = active_paste.borrow().clone();
+                spawn(async move {
+                    handle_paste(&live, target).await;
+                });
+            });
+        });
+    }
+
+    // Tab / Shift+Tab cycle keyboard focus between composer segments when semantic blocks exist.
+    effect(move || {
+        if !any_focused.get()
+            || !has_blocks.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || prompt_nav.get().is_some()
+        {
+            return;
+        }
+        let live_next = tab_live.clone();
+        on_key_with("tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            let cur = focused_seg.get_untracked();
+            let next_id = segments.with_untracked(|segs| {
+                if segs.len() < 2 {
+                    return None;
+                }
+                let pos = cur.and_then(|cid| segs.iter().position(|s| s.id == cid)).unwrap_or(0);
+                Some(segs[(pos + 1) % segs.len()].id)
+            });
+            if let Some(target_id) = next_id {
+                request_segment_focus(&live_next, target_id, None);
+            }
+        });
+        let live_prev = shift_tab_live.clone();
+        on_key_with("shift+tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            let cur = focused_seg.get_untracked();
+            let prev_id = segments.with_untracked(|segs| {
+                if segs.len() < 2 {
+                    return None;
+                }
+                let pos = cur.and_then(|cid| segs.iter().position(|s| s.id == cid)).unwrap_or(0);
+                Some(segs[(pos + segs.len() - 1) % segs.len()].id)
+            });
+            if let Some(target_id) = prev_id {
+                request_segment_focus(&live_prev, target_id, None);
+            }
+        });
+    });
+
+    // Up / Down / Left / Right arrows move across semantic blocks (and Up moves from the chat composer into queued and sent prompts).
+    effect(move || {
+        if !can_up_from_composer.get() {
+            return;
+        }
+        let live_up = nav_up_live.clone();
+        on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if let Some(cid) = focused_seg.get_untracked() {
+                navigate_composer_up(&live_up, cid);
+            }
+        });
+    });
+    effect(move || {
+        if !can_down_from_composer.get() {
+            return;
+        }
+        let live_down = nav_down_live.clone();
+        on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if let Some(cid) = focused_seg.get_untracked() {
+                navigate_composer_down(&live_down, cid);
+            }
+        });
+    });
+    effect(move || {
+        if !can_left_from_composer.get() {
+            return;
+        }
+        let live_left = nav_left_live.clone();
+        on_key_with("left", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if let Some(cid) = focused_seg.get_untracked() {
+                navigate_composer_left(&live_left, cid);
+            }
+        });
+    });
+    effect(move || {
+        if !can_right_from_composer.get() {
+            return;
+        }
+        let live_right = nav_right_live.clone();
+        on_key_with("right", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if let Some(cid) = focused_seg.get_untracked() {
+                navigate_composer_right(&live_right, cid);
+            }
+        });
+    });
+
+    // Keyboard navigation while highlighting a queued or sent prompt (Up/Down move between prompts,
+    // Left/Right cycle Edit/Steer/Force/Send/Cancel on queued prompts, Enter edits or runs action, Esc returns to chat).
+    effect(move || {
+        if !prompt_nav_keys_active.get() {
+            return;
+        }
+        let live_left = qn_left_live.clone();
+        on_key_with("left", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            move_queue_action(&live_left, -1);
+        });
+        let live_right = qn_right_live.clone();
+        on_key_with("right", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            move_queue_action(&live_right, 1);
+        });
+        let live_up = qn_up_live.clone();
+        on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            move_prompt_nav_vertical(&live_up, -1);
+        });
+        let live_down = qn_down_live.clone();
+        on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if !move_prompt_nav_vertical(&live_down, 1) && !any_focused.get_untracked() {
+                if let Some(first_id) = segments.with_untracked(|segs| segs.first().map(|s| s.id)) {
+                    request_segment_focus(&live_down, first_id, Some(0));
+                }
+            }
+        });
+        let live_esc = qn_esc_live.clone();
+        on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            live_esc.prompt_nav.set(None);
+            live_esc.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
+        });
+        if !any_focused.get() {
+            let live_enter = qn_enter_live.clone();
+            on_key_with("enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                activate_prompt_nav(shell, id, &live_enter);
+            });
+        }
+    });
+
+    // Slash-command autocomplete navigation (Up, Down, Tab, Escape) while the popup is open.
+    effect(move || {
+        if open.get().is_none() {
+            return;
+        }
+        on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            let n = open.get_untracked().map_or(1, |m| m.items.len()).max(1);
+            sel.update(|s| *s = (*s + 1) % n);
+        });
+        on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            let n = open.get_untracked().map_or(1, |m| m.items.len()).max(1);
+            sel.update(|s| *s = (*s + n - 1) % n);
+        });
+        let accept_key = accept_for_keys.clone();
+        on_key_with("tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            if let Some(m) = open.get_untracked() {
+                let item = m.items[sel.get_untracked().min(m.items.len() - 1)].clone();
+                accept_key(&item);
+            }
+        });
+        on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            if let Some(m) = open.get_untracked() {
+                dismissed.set(Some(m.from));
+            }
+        });
+    });
+
+    // Dismiss mode / model pickers on Escape.
+    effect(move || {
+        if !mode_menu_open.get() && !model_menu_open.get() {
+            return;
+        }
+        on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            mode_menu_open.set(false);
+            model_menu_open.set(false);
+        });
+    });
+
+    // Keyboard navigation for the stacked question picker (Up, Down, Enter, Space, Escape).
+    effect(move || {
+        if !question_keys_active.get() {
+            return;
+        }
+        let live_down = q_down_live.clone();
+        on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            move_question_cursor(&live_down, 1);
+        });
+        let live_up = q_up_live.clone();
+        on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            move_question_cursor(&live_up, -1);
+        });
+        let live_esc = q_esc_live.clone();
+        on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+            dismiss_question(shell, id, &live_esc);
+        });
+        if question.with(|q| q.as_ref().is_some_and(QuestionPrompt::has_multi_select)) {
+            let live_space = q_space_live.clone();
+            on_key_with("space", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                toggle_question_cursor(&live_space);
+            });
+        }
+        if !any_focused.get() {
+            let live_enter = q_enter_live.clone();
+            on_key_with("enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                activate_question_cursor(shell, id, &live_enter);
+            });
+        }
+    });
+
+    let active_drop = active_input;
+    view()
+        .relative()
+        .gap_2()
+        .rounded(px(RADIUS))
+        .px_2()
+        .pt_2()
+        .pb(px(6.0))
+        .bg(rgba(0x00000059))
+        .on_layout(move |b: &Bounds<Points>| composer_h.set(b.size.height.0))
+        .on_file_drop(move |ev: &FileDropEvent| {
+            let target = active_drop.borrow().clone();
+            for uri in &ev.uris {
+                attach_image_file_uri(&drop_live, target.as_ref(), uri);
+            }
+        })
+        .child(dynamic(move || {
+            let action = walk_button_action.get()?;
+            let (border_alpha, bg_alpha, tone) = match action {
+                WalkDraftAction::Enqueue { .. } => (0.55_f32, 0.08_f32, rgb(theme::current().vars.info)),
+                WalkDraftAction::Skip { .. } => (0.48_f32, 0.06_f32, warning()),
+                WalkDraftAction::Plan => (0.52_f32, 0.07_f32, success()),
+                WalkDraftAction::End => (0.28_f32, 0.04_f32, rgb(FG)),
+            };
+            Some(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(Rgba { a: border_alpha, ..tone })
+                    .bg(Rgba { a: bg_alpha, ..tone })
+                    .pointer_events(PointerEvents::None),
+            )
+        }))
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .rounded(px(RADIUS))
+                .border_1()
+                .border_color(move || Hsla::from(rgb(theme::current().vars.accent)).opacity(0.45))
+                .bg(move || Hsla::from(rgb(theme::current().vars.accent)).opacity(0.12))
+                .bind_opacity(&submit_glow)
+                .pointer_events(PointerEvents::None),
+        )
+        .child(when(move || model_menu_open.get() && open.get().is_none(), move || {
+            let live_pick = model_pick_live.clone();
+            view()
+                .absolute()
+                .bottom(move || px(composer_h.get() + 6.0))
+                .left_0()
+                .right_0()
+                .max_w(px(440.0))
+                .rounded(px(RADIUS))
+                .overflow_hidden()
+                .bg(move || ui_theme().popover)
+                .border_1()
+                .border_color(move || ui_theme().border)
+                .child(
+                    scroll()
+                        .max_h(px(280.0))
+                        .child(dynamic(move || {
+                            let m = models.get()?;
+                            let cur = m.current_id.clone();
+                            let config_id = (!m.config_id.is_empty()).then_some(m.config_id.clone());
+                            let mut col = view().w_full();
+                            for opt in m.available {
+                                let active = !cur.is_empty() && opt.id == cur;
+                                let opt_id = opt.id.clone();
+                                let cid = config_id.clone();
+                                let live_opt = live_pick.clone();
+                                let mut body = view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(opt.name)
+                                            .text_xs()
+                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                            .text_color(if active { rgb(FG) } else { muted() }),
+                                    );
+                                if let Some(desc) = opt.description {
+                                    body = body.child(
+                                        text(desc)
+                                            .text_size(px(10.0))
+                                            .text_color(move || ui_theme().muted_foreground),
+                                    );
+                                }
+                                col = col.child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_3()
+                                        .py(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(move || {
+                                            if active { ui_theme().accent } else { ui_theme().popover.opacity(0.0) }
+                                        })
+                                        .hover(|s| s.bg(rgba(0xffffff14)))
+                                        .on_press_down(move || {
+                                            model_menu_open.set(false);
+                                            set_model(&live_opt, cid.as_deref(), &opt_id);
+                                        })
+                                        .child(
+                                            text(if active { "✓" } else { " " })
+                                                .w(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(move || rgb(theme::current().vars.accent)),
+                                        )
+                                        .child(body),
+                                );
+                            }
+                            Some(col)
+                        })),
+                )
+        }))
+        .child(when(move || mode_menu_open.get() && open.get().is_none(), move || {
+            let live_pick = mode_pick_live.clone();
+            view()
+                .absolute()
+                .bottom(move || px(composer_h.get() + 6.0))
+                .left_0()
+                .right_0()
+                .max_w(px(420.0))
+                .rounded(px(RADIUS))
+                .overflow_hidden()
+                .bg(move || ui_theme().popover)
+                .border_1()
+                .border_color(move || ui_theme().border)
+                .child(dynamic(move || {
+                    let m = modes.get()?;
+                    let cur = m.current_id.clone();
+                    let harness = live_pick.harness.clone();
+                    let saved_default = shell.settings.with(|s| crate::acp::default_mode_for(s, &harness));
+                    let mut col = view().w_full();
+                    for opt in m.available {
+                        let active = opt.id == cur;
+                        let is_default = saved_default
+                            .as_deref()
+                            .is_some_and(|d| d.eq_ignore_ascii_case(&opt.id) || d.eq_ignore_ascii_case(&opt.name));
+                        let opt_id = opt.id.clone();
+                        let opt_id_def = opt.id.clone();
+                        let harness_def = harness.clone();
+                        let live_opt = live_pick.clone();
+                        let live_def = live_pick.clone();
+                        let tone = mode_tone(&opt.id);
+                        let mut body = view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                text(opt.name)
+                                    .text_xs()
+                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                    .text_color(if active { rgb(FG) } else { muted() }),
+                            );
+                        if let Some(desc) = opt.description {
+                            body = body.child(
+                                text(desc)
+                                    .text_size(px(10.0))
+                                    .text_color(move || ui_theme().muted_foreground),
+                            );
+                        }
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py(px(7.0))
+                                .bg(move || if active { ui_theme().accent } else { ui_theme().popover.opacity(0.0) })
+                                .hover(|s| s.bg(rgba(0xffffff14)))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .on_press_down(move || {
+                                            mode_menu_open.set(false);
+                                            set_mode(&live_opt, &opt_id);
+                                        })
+                                        .child(
+                                            text(if active { "✓" } else { " " })
+                                                .w(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(tone),
+                                        )
+                                        .child(body),
+                                )
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .cursor_pointer()
+                                        .bg(if is_default { rgba(0xffffff24) } else { rgba(0xffffff0f) })
+                                        .hover(|s| s.bg(rgba(0xffffff33)))
+                                        .on_press_down(move || {
+                                            if is_default {
+                                                crate::acp::set_default_mode(shell, &harness_def, None);
+                                            } else {
+                                                crate::acp::set_default_mode(shell, &harness_def, Some(&opt_id_def));
+                                                if !active {
+                                                    set_mode(&live_def, &opt_id_def);
+                                                }
+                                            }
+                                        })
+                                        .child(
+                                            text(if is_default { "default" } else { "set default" })
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_default { tone } else { faint() }),
+                                        ),
+                                ),
+                        );
+                    }
+                    Some(col)
+                }))
+        }))
+        .child(when(move || open.get().is_some(), move || {
+            let items = move || open.get().map(|m| m.items).unwrap_or_default();
+            let accept_menu = accept_for_menu.clone();
+            view()
+                .absolute()
+                .bottom(move || px(composer_h.get() + 6.0))
+                .left_0()
+                .right_0()
+                .max_w(px(520.0))
+                .rounded(px(RADIUS))
+                .overflow_hidden()
+                .bg(move || ui_theme().popover)
+                .border_1()
+                .border_color(move || ui_theme().border)
+                .child(
+                    scroll()
+                        .max_h(px(260.0))
+                        .child(each(items, |s| s.insert.clone(), move |item, i| {
+                            let accept_row = accept_menu.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py(px(6.0))
+                                .bg(move || if sel.get() == i.get() { ui_theme().accent } else { ui_theme().popover.opacity(0.0) })
+                                .on_mouse_enter(move |_: &_| sel.set(i.get_untracked()))
+                                .on_press_down(move || accept_row(&item.get_untracked()))
+                                .child(
+                                    text(move || item.get().insert.trim_end().to_owned())
+                                        .font_family(terminals::font_family())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .flex_shrink_0()
+                                        .text_color(move || {
+                                            let vars = theme::current().vars;
+                                            let tone = item.with(|i| {
+                                                let ins = i.insert.trim_end();
+                                                if ins.eq_ignore_ascii_case("@skip") || ins.eq_ignore_ascii_case("@next") {
+                                                    warning()
+                                                } else if ins.eq_ignore_ascii_case("@plan") {
+                                                    success()
+                                                } else if ins.eq_ignore_ascii_case("@end") {
+                                                    muted()
+                                                } else if ins.starts_with(RIVET_COMMAND_PREFIX)
+                                                    || ins.eq_ignore_ascii_case("@q")
+                                                {
+                                                    rgb(vars.info)
+                                                } else {
+                                                    rgb(vars.accent)
+                                                }
+                                            });
+                                            Hsla::from(tone)
+                                        }),
+                                )
+                                .child(dynamic(move || {
+                                    let hint = item.get().hint?;
+                                    Some(
+                                        text(hint)
+                                            .font_family(terminals::font_family())
+                                            .text_xs()
+                                            .number_of_lines(1)
+                                            .flex_shrink_0()
+                                            .text_color(faint()),
+                                    )
+                                }))
+                                .child(
+                                    text(move || item.get().description)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_xs()
+                                        .number_of_lines(1)
+                                        .text_color(move || ui_theme().muted_foreground),
+                                )
+                        })),
+                )
+        }))
+        .child(active_todo_header(parked_header_live.clone()))
+        .child(parked_queue_header(shell, id, parked_header_live, walk_action))
+        .child(
+            scroll()
+                .w_full()
+                .max_h(px(340.0))
+                .child(
+                    view()
+                        .w_full()
+                        .gap(px(6.0))
+                        .child(each(
+                            move || segments.get(),
+                            |s| s.id,
+                            move |item, _| {
+                                let seg = item.get_untracked();
+                                match seg.kind {
+                                    ComposerSegmentKind::Text { text } => {
+                                        composer_text_segment(seg_ctx.clone(), seg.id, text)
+                                    }
+                                    ComposerSegmentKind::Block { tag, content } => {
+                                        composer_semantic_card(seg_ctx.clone(), seg.id, tag, content)
+                                    }
+                                }
+                            },
+                        )),
+                ),
+        )
+        .child(when(
+            move || attachments.with(|list| list.iter().any(Attachment::shows_in_strip)),
+            move || {
+                let live = remove_live.clone();
+                attachment_strip(
+                    attachments,
+                    Some(Rc::new(move |att_id: u64| remove_attachment(&live, att_id))),
+                )
+            },
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(agent_chip(agent_name))
+                        .child(dynamic(move || {
+                            let ms = models.get();
+                            let selectable = ms.as_ref().is_some_and(|m| {
+                                m.available.len() >= 2 || (!m.available.is_empty() && m.current_id.is_empty())
+                            });
+                            if selectable {
+                                let ms = ms?;
+                                let current_label = model
+                                    .get()
+                                    .or_else(|| ms.current_name().map(str::to_owned));
+                                let unselected = current_label.is_none();
+                                let label = format!("{} ▾", current_label.unwrap_or_else(|| "Select model".into()));
+                                let tone = if unselected { warning() } else { muted() };
+                                let enabled = !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited);
+                                return Some(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w(px(0.0))
+                                        .rounded_full()
+                                        .px_2()
+                                        .py(px(4.0))
+                                        .bg(move || {
+                                            if model_menu_open.get() { rgba(0xffffff38) } else { rgba(0xffffff24) }
+                                        })
+                                        .hover(|s| s.bg(rgba(0xffffff33)))
+                                        .cursor_pointer()
+                                        .opacity(if enabled { 1.0_f32 } else { 0.5_f32 })
+                                        .on_press(move || {
+                                            if enabled {
+                                                mode_menu_open.set(false);
+                                                model_menu_open.update(|v| *v = !*v);
+                                            }
+                                        })
+                                        .child(text("◈").flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
+                                        .child(
+                                            text(label)
+                                                .min_w(px(0.0))
+                                                .number_of_lines(1)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tone),
+                                        ),
+                                );
+                            }
+                            let m = model.get()?;
+                            Some(chip("◈", m, muted).py(px(4.0)))
+                        }))
+                        .child(dynamic(move || {
+                            let m = modes.get()?;
+                            if m.available.len() < 2 {
+                                return None;
+                            }
+                            let label = format!("{} ▾", m.current_name());
+                            let tone = mode_tone(&m.current_id);
+                            let enabled = !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited);
+                            Some(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w(px(0.0))
+                                    .rounded_full()
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .bg(move || if mode_menu_open.get() { rgba(0xffffff38) } else { rgba(0xffffff24) })
+                                    .hover(|s| s.bg(rgba(0xffffff33)))
+                                    .cursor_pointer()
+                                    .opacity(if enabled { 1.0_f32 } else { 0.5_f32 })
+                                    .on_press(move || {
+                                        if enabled {
+                                            model_menu_open.set(false);
+                                            mode_menu_open.update(|v| *v = !*v);
+                                        }
+                                    })
+                                    .child(text("◐").flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
+                                    .child(
+                                        text(label)
+                                            .min_w(px(0.0))
+                                            .number_of_lines(1)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tone),
+                                    ),
+                            )
+                        }))
+                        .child(context_usage_chip(usage, model, models))
+                        .child(dynamic(move || {
+                            let count = parked_count.get();
+                            if count == 0 {
+                                return None;
+                            }
+                            let live_chip = parked_chip_live.clone();
+                            let active = parked_overlay.with(|o| matches!(o, Some(ParkedOverlay::List { .. })));
+                            Some(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .rounded_full()
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .bg(if active { rgba(0xffffff38) } else { rgba(0xffffff1a) })
+                                    .hover(|s| s.bg(rgba(0xffffff2e)))
+                                    .cursor_pointer()
+                                    .on_press(move || toggle_parked_list(&live_chip))
+                                    .child(
+                                        text(format!("q · {count}"))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if active { rgb(FG) } else { muted() }),
+                                    ),
+                            )
+                        }))
+                        .child(dynamic(move || {
+                            if parked_walk.with(Option::is_some) {
+                                return None;
+                            }
+                            let (cur, total) = paused_walk_badge.get()?;
+                            let live_resume = resume_chip_live.clone();
+                            let live_dismiss = dismiss_chip_live.clone();
+                            Some(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .rounded_full()
+                                    .bg(rgba(0xffffff1a))
+                                    .child(
+                                        view()
+                                            .pl_2()
+                                            .pr_1()
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .hover(|s| s.bg(rgba(0xffffff24)))
+                                            .cursor_pointer()
+                                            .on_press(move || resume_parked_walk(shell, id, &live_resume))
+                                            .child(
+                                                text(format!("resume q · {cur}/{total}"))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(muted()),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .pl(px(2.0))
+                                            .pr_2()
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .hover(|s| s.bg(rgba(0xffffff24)))
+                                            .cursor_pointer()
+                                            .on_press(move || dismiss_paused_walk(shell, id, &live_dismiss))
+                                            .child(
+                                                text("×")
+                                                    .text_size(px(10.5))
+                                                    .text_color(faint()),
+                                            ),
+                                    ),
+                            )
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(when(
+                            move || is_busy.get() && has_draft.get(),
+                            move || {
+                                let queue_btn = queue_btn.clone();
+                                let holder = view().flex_shrink_0().child(dynamic(move || {
+                                    let queue_btn = queue_btn.clone();
+                                    if let Some(action) = walk_button_action.get() {
+                                        walk_action_button(action, queue_btn).into_element()
+                                    } else {
+                                        view()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .bg(rgb(FG))
+                                            .cursor_pointer()
+                                            .on_press(move || queue_btn())
+                                            .child(
+                                                text("↑")
+                                                    .text_size(px(16.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(move || rgb(theme::current().xterm.background)),
+                                            )
+                                            .into_element()
+                                    }
+                                }));
+                                if !reduce_motion() {
+                                    let p = animated_value(0.0);
+                                    let s = p.interpolate(&[0.0, 1.0], &[0.82, 1.0]);
+                                    let _ = p.timing(1.0, 150.0, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+                                    cleanup(move || p.stop());
+                                    holder.bind_opacity(&p).bind_scale(&s)
+                                } else {
+                                    holder
+                                }
+                            },
+                        ))
+                        .child(dynamic(move || {
+                            if let Some(action) = primary_walk_button.get() {
+                                return walk_action_button(action, send_btn.clone())
+                                    .bind_scale(&btn_scale)
+                                    .into_element();
+                            }
+                            let send_btn = send_btn.clone();
+                            let stop_live = stop_live.clone();
+                            view()
+                                .flex_shrink_0()
+                                .w(px(32.0))
+                                .h(px(32.0))
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(move || if is_busy.get() { error_tone() } else { rgb(FG) })
+                                .opacity(move || if is_busy.get() || can_submit.get() { 1.0_f32 } else { 0.4_f32 })
+                                .cursor_pointer()
+                                .bind_scale(&btn_scale)
+                                .on_press(move || {
+                                    if is_busy.get_untracked() {
+                                        cancel_turn(shell, id, &stop_live);
+                                    } else if can_submit.get_untracked() {
+                                        send_btn();
+                                    }
+                                })
+                                .child(
+                                    text(move || if is_busy.get() { "■" } else { "↑" })
+                                        .text_size(move || if is_busy.get() { px(12.0) } else { px(16.0) })
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || {
+                                            if is_busy.get() {
+                                                rgb(FG)
+                                            } else {
+                                                rgb(theme::current().xterm.background)
+                                            }
+                                        }),
+                                )
+                                .into_element()
+                        })),
+                ),
+        )
+}
+
+
+/// A UTF-16 offset (what the input reports) as a byte offset in `s`.
+pub(super) fn byte_of(s: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in s.char_indices() {
+        if units >= utf16 {
+            return i;
+        }
+        units += c.len_utf16();
+    }
+    s.len()
+}
+
+/// The Bolt/Rivet palette's terminal block caret: white cell one character wide
+/// matching the input's line height, inverting the glyph under it to black.
+pub(super) fn block_caret(
+    shell: Shell,
+    value: Signal<String>,
+    caret: Memo<usize>,
+    caret_at: Signal<(f32, f32, f32)>,
+    focused: Memo<bool>,
+    collapsed: Signal<bool>,
+) -> impl IntoElement {
+    let under = move || {
+        let v = value.get();
+        let at = byte_of(&v, caret.get()).min(v.len());
+        v[at..].chars().next().filter(|c| *c != '\n').map(String::from).unwrap_or_default()
+    };
+    let font_size = move || shell.font_size_tracked();
+    let cell = move || measure_text(&format!("{}px {}", font_size(), terminals::font_family()), "0").0;
+    view()
+        .absolute()
+        .opacity(move || if focused.get() && collapsed.get() && caret_at.get().2 > 0.0 { 1.0_f32 } else { 0.0 })
+        .left(move || px(caret_at.get().0))
+        .top(move || px(caret_at.get().1))
+        .w(move || px(cell()))
+        .h(move || px(caret_at.get().2))
+        .bg(white())
+        .pointer_events(PointerEvents::None)
+        .child(
+            text(under)
+                .font_family(terminals::font_family())
+                .text_size(move || px(font_size()))
+                .number_of_lines(1)
+                .text_color(rgb(0x000000)),
+        )
+}
+
+

@@ -1,0 +1,814 @@
+use super::*;
+
+pub(super) fn tool_glyph(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Pending => "○",
+        ToolStatus::InProgress => "◐",
+        ToolStatus::Completed => "✓",
+        ToolStatus::Failed => "✕",
+        ToolStatus::Cancelled => "■",
+    }
+}
+
+pub(super) fn tool_tone(status: ToolStatus) -> Rgba {
+    match status {
+        ToolStatus::Pending => faint(),
+        ToolStatus::InProgress => rgb(FG),
+        ToolStatus::Completed => success(),
+        ToolStatus::Failed => error_tone(),
+        ToolStatus::Cancelled => muted(),
+    }
+}
+
+pub(super) fn semantic_text_card(
+    tag: String,
+    content: String,
+    font_size: f32,
+    max_lines: Option<u32>,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+) -> View {
+    let mut card = view()
+        .max_w(px(520.0))
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(rgb(SEMANTIC_CARD_BG))
+        .px(px(12.0))
+        .py(px(8.0))
+        .gap(px(4.0))
+        .child(
+            text(tag)
+                .font_family(terminals::font_family())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .number_of_lines(1)
+                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+        );
+    if !content.is_empty() {
+        card = card.child(paint_tagged_text(
+            &content,
+            font_size,
+            Some(font_size * 1.55),
+            max_lines,
+            links,
+            on_open_link,
+        ));
+    }
+    card
+}
+
+pub(super) fn render_user_prompt_body(
+    body: &str,
+    font_size: f32,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+) -> AnyElement {
+    let parts = parse_semantic_parts(body, false);
+    let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
+    if !has_blocks {
+        return view()
+            .max_w(px(520.0))
+            .rounded(px(RADIUS))
+            .px(px(14.0))
+            .py_2()
+            .bg_linear_to_br()
+            .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
+            .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
+            .child(paint_tagged_text(body, font_size, Some(font_size * 1.65), None, links, on_open_link))
+            .into_element();
+    }
+    let mut col = view().items_end().gap(px(6.0));
+    for part in parts {
+        match part {
+            ComposerPart::Text(txt) => {
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    col = col.child(
+                        view()
+                            .max_w(px(520.0))
+                            .rounded(px(RADIUS))
+                            .px(px(14.0))
+                            .py_2()
+                            .bg_linear_to_br()
+                            .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
+                            .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
+                            .child(paint_tagged_text(
+                                trimmed,
+                                font_size,
+                                Some(font_size * 1.65),
+                                None,
+                                links,
+                                on_open_link,
+                            )),
+                    );
+                }
+            }
+            ComposerPart::Block { tag, content } => {
+                col = col.child(semantic_text_card(tag, content, font_size, None, links, on_open_link));
+            }
+        }
+    }
+    col.into_element()
+}
+
+pub(super) fn assistant_markdown_view(
+    shell: Shell,
+    md_cwd: String,
+    click_cwd: String,
+    streaming: Signal<bool>,
+    markdown: impl Fn() -> String + 'static,
+) -> AnyElement {
+    text_view()
+        .w_full()
+        .markdown(move || Some(SharedString::from(linkify_files(&markdown(), &md_cwd))))
+        .styles(move || markdown_styles())
+        .options(move || MarkdownOptions {
+            streaming: streaming.get(),
+            ..MarkdownOptions::default()
+        })
+        .selectable(true)
+        .code_block_actions(vec![TextViewCodeAction::new("copy").with_label("Copy")])
+        .on_link_press(move |ev: &TextViewLinkPressEvent| {
+            handle_link_press(shell, &click_cwd, ev.url.as_ref());
+        })
+        .into_element()
+}
+
+/// Mounts a single thread entry once; all streaming/status updates flow
+/// directly into leaf text/style signals without tearing down views.
+pub(super) fn entry_row(
+    shell: Shell,
+    id: u64,
+    live: LiveAgent,
+    entry: ThreadEntry,
+    user_bounds: Signal<HashMap<u64, (f32, f32)>>,
+    sticky_prompt: Memo<Option<(u64, Signal<String>, Signal<Vec<Attachment>>)>>,
+) -> AnyElement {
+    let cwd = live.cwd.clone();
+    let active_todo = live.active_todo;
+    let superseded_todos = live.superseded_todos;
+    let prompt_nav = live.prompt_nav;
+    let size = move || shell.font_size_tracked();
+    match entry.kind {
+        // Right-aligned user bubble: dark with light diagonal gradient and inline tag pills,
+        // with 40×40 rounded attachment squares outside and below the bubble.
+        EntryKind::User { text: body, attachments, animate_in } => {
+            let entry_key = entry.key;
+            let submitted_at = animate_in.get_untracked();
+            if submitted_at.is_some() {
+                animate_in.set(None);
+            }
+            let animate = should_animate_prompt(submitted_at, nsh_core::time::unix_ms(), reduce_motion());
+            let is_sel = move || matches!(prompt_nav.get(), Some(PromptNav::Sent { entry_key: k }) if k == entry_key);
+
+            let open_link: Rc<dyn Fn(String)> = Rc::new({
+                let cwd = cwd.clone();
+                move |url: String| handle_link_press(shell, &cwd, &url)
+            });
+
+            let content = view()
+                .items_end()
+                .gap(px(6.0))
+                .child(when(
+                    move || !body.with(String::is_empty),
+                    move || {
+                        let open_link = open_link.clone();
+                        dynamic(move || {
+                            let t = body.get();
+                            if t.is_empty() {
+                                return None;
+                            }
+                            let links = attachments.with(|list| link_tags_from_attachments(list));
+                            Some(render_user_prompt_body(&t, size(), &links, Some(&open_link)))
+                        })
+                    },
+                ))
+                .child(when(
+                    move || attachments.with(|list| list.iter().any(Attachment::shows_in_strip)),
+                    move || attachment_strip(attachments, None),
+                ));
+
+            let framed = view()
+                .items_end()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .items_end()
+                        .rounded(px(RADIUS + 3.0))
+                        .p(px(2.0))
+                        .border_1()
+                        .border_color(move || {
+                            if is_sel() {
+                                Hsla::from(rgb(theme::current().vars.accent)).opacity(0.80)
+                            } else {
+                                rgba(0x00000000).into()
+                            }
+                        })
+                        .bg(move || {
+                            if is_sel() {
+                                Hsla::from(rgb(theme::current().vars.accent)).opacity(0.10)
+                            } else {
+                                rgba(0x00000000).into()
+                            }
+                        })
+                        .child(content),
+                )
+                .child(when(is_sel, move || {
+                    let live_edit = live.clone();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text("↑↓ select · Esc")
+                                .text_size(px(10.0))
+                                .text_color(faint()),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .h(px(20.0))
+                                .px_2()
+                                .rounded_full()
+                                .bg(move || Hsla::from(rgb(theme::current().vars.accent)))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    live_edit.prompt_nav.set(None);
+                                    pull_sent_prompt_to_draft(shell, id, &live_edit, entry_key);
+                                })
+                                .child(
+                                    text("↵ Edit")
+                                        .number_of_lines(1)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || rgb(theme::current().xterm.background)),
+                                ),
+                        )
+                }));
+
+            let bubble = if animate {
+                let progress = animated_value(0.0);
+                let scale = progress.interpolate(&[0.0, 1.0], &[PROMPT_ENTER_SCALE, 1.0]);
+                let offset_y = progress.interpolate(&[0.0, 1.0], &[PROMPT_ENTER_OFFSET_Y, 0.0]);
+                let _ = progress.timing(1.0, PROMPT_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+                cleanup(move || progress.stop());
+                framed
+                    .bind_opacity(&progress)
+                    .bind_scale(&scale)
+                    .bind_translate_y(&offset_y)
+            } else {
+                framed
+            };
+
+            view()
+                .w_full()
+                .items_end()
+                .opacity(move || {
+                    if sticky_prompt.get().is_some_and(|(k, _, _)| k == entry_key) {
+                        0.0_f32
+                    } else {
+                        1.0_f32
+                    }
+                })
+                .on_layout(move |b: &Bounds<Points>| {
+                    let next = (b.origin.y.0, b.size.height.0);
+                    let same = user_bounds.with_untracked(|m| {
+                        m.get(&entry_key)
+                            .is_some_and(|&(py, ph)| (py - next.0).abs() < 0.5 && (ph - next.1).abs() < 0.5)
+                    });
+                    if !same {
+                        user_bounds.update(|m| {
+                            m.insert(entry_key, next);
+                        });
+                    }
+                })
+                .child(bubble)
+                .into_element()
+        }
+
+        // Assistant response: streaming Markdown rendered natively via `nsh_base::text_view`,
+        // with Rivet-themed inline code colors and clickable underlined file links.
+        EntryKind::Assistant { text: body, streaming } => {
+            let shape = computed(move || {
+                body.with(|s| {
+                    if !s.contains("</") {
+                        return Vec::new();
+                    }
+                    let parts = parse_semantic_parts(s, true);
+                    if !parts.iter().any(|p| matches!(p, ComposerPart::Block { .. })) {
+                        return Vec::new();
+                    }
+                    parts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, p)| match p {
+                            ComposerPart::Text(_) => (idx, None),
+                            ComposerPart::Block { tag, .. } => (idx, Some(tag)),
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
+            let has_blocks = computed(move || !shape.with(Vec::is_empty));
+            view()
+                .w_full()
+                .px_1()
+                .py(px(2.0))
+                .child(dynamic(move || {
+                    if !has_blocks.get() {
+                        let md_cwd = cwd.clone();
+                        let click_cwd = cwd.clone();
+                        return assistant_markdown_view(shell, md_cwd, click_cwd, streaming, move || body.get());
+                    }
+                    let row_cwd = cwd.clone();
+                    view()
+                        .w_full()
+                        .gap(px(8.0))
+                        .child(each(
+                            move || shape.get(),
+                            |(idx, tag)| (*idx, tag.clone()),
+                            move |item, _| {
+                                let (idx, tag) = item.get_untracked();
+                                let md_cwd = row_cwd.clone();
+                                let click_cwd = row_cwd.clone();
+                                match tag {
+                                    None => assistant_markdown_view(shell, md_cwd, click_cwd, streaming, move || {
+                                        body.with(|s| match parse_semantic_parts(s, true).into_iter().nth(idx) {
+                                            Some(ComposerPart::Text(t)) => t,
+                                            _ => String::new(),
+                                        })
+                                    }),
+                                    Some(tag_name) => {
+                                        let md_cwd_body = md_cwd.clone();
+                                        let click_cwd_body = click_cwd.clone();
+                                        view()
+                                            .w_full()
+                                            .rounded(px(8.0))
+                                            .overflow_hidden()
+                                            .bg(rgb(SEMANTIC_CARD_BG))
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .gap(px(4.0))
+                                            .child(
+                                                text(tag_name)
+                                                    .font_family(terminals::font_family())
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .number_of_lines(1)
+                                                    .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                            )
+                                            .child(when(
+                                                move || {
+                                                    body.with(|s| {
+                                                        match parse_semantic_parts(s, true).into_iter().nth(idx) {
+                                                            Some(ComposerPart::Block { content, .. }) => !content.is_empty(),
+                                                            _ => false,
+                                                        }
+                                                    })
+                                                },
+                                                move || {
+                                                    let md_cwd = md_cwd_body.clone();
+                                                    let click_cwd = click_cwd_body.clone();
+                                                    assistant_markdown_view(
+                                                        shell,
+                                                        md_cwd,
+                                                        click_cwd,
+                                                        streaming,
+                                                        move || {
+                                                            body.with(|s| {
+                                                                match parse_semantic_parts(s, true).into_iter().nth(idx) {
+                                                                    Some(ComposerPart::Block { content, .. }) => content,
+                                                                    _ => String::new(),
+                                                                }
+                                                            })
+                                                        },
+                                                    )
+                                                },
+                                            ))
+                                            .into_element()
+                                    }
+                                }
+                            },
+                        ))
+                        .into_element()
+                }))
+                .into_element()
+        }
+
+        // Thinking card: dark borderless card showing italicized Markdown thought directly.
+        EntryKind::Thought { text: body, streaming } => {
+            let md_cwd = cwd.clone();
+            let click_cwd = cwd;
+            view()
+                .w_full()
+                .p_3()
+                .rounded(px(RADIUS))
+                .overflow_hidden()
+                .bg(rgba(0x0000004d))
+                .child(
+                    text_view()
+                        .w_full()
+                        .markdown(move || Some(SharedString::from(linkify_files(&body.get(), &md_cwd))))
+                        .styles(move || thought_markdown_styles(shell))
+                        .options(move || MarkdownOptions {
+                            streaming: streaming.get(),
+                            ..MarkdownOptions::default()
+                        })
+                        .selectable(true)
+                        .code_block_actions(vec![TextViewCodeAction::new("copy").with_label("Copy")])
+                        .on_link_press(move |ev: &TextViewLinkPressEvent| {
+                            handle_link_press(shell, &click_cwd, ev.url.as_ref());
+                        }),
+                )
+                .into_element()
+        }
+
+        // Consecutive tool calls rendered as compact 52×52 square tiles (plus a
+        // detail drawer) and full-width job cards for execution/subagent tools.
+        EntryKind::ToolGroup(group) => tool_group_row(shell, cwd, group, active_todo, superseded_todos),
+    }
+}
+
+
+/// Rivet-themed Markdown typography and part colors for `nsh_base::text_view`,
+/// tracking `theme::current().vars` and `fontSize` live.
+pub(super) fn markdown_parts(shell: Shell) -> TextViewParts {
+    let color = |pick: fn(&theme::Vars) -> u32| move || Hsla::from(rgb(pick(&theme::current().vars)));
+    let prose = move || shell.font_size_tracked() + 1.0;
+    let code_size = move || shell.font_size_tracked();
+    TextViewParts::new()
+        .part(TextViewPart::Root, move |s| {
+            s.font_family(terminals::font_family())
+                .text_color(color(|v| v.fg))
+                .text_size(move || px(prose()))
+                .line_height(move || px(prose() * 1.6))
+        })
+        .part(TextViewPart::Heading, move |s| {
+            s.text_color(color(|v| v.fg)).font_weight(FontWeight::SEMIBOLD)
+        })
+        .part(TextViewPart::Heading1, move |s| s.text_size(move || px(prose() + 6.0)))
+        .part(TextViewPart::Heading2, move |s| s.text_size(move || px(prose() + 4.0)))
+        .part(TextViewPart::Heading3, move |s| s.text_size(move || px(prose() + 2.0)))
+        .part(TextViewPart::Heading4, move |s| s.text_size(move || px(prose() + 1.0)))
+        .part(TextViewPart::Strong, move |s| s.text_color(color(|v| v.fg)).font_weight(FontWeight::SEMIBOLD))
+        .part(TextViewPart::Code, move |s| {
+            s.font_family(terminals::font_family())
+                .text_size(move || px(code_size()))
+                .bg(color(|v| v.bg_surface))
+                .text_color(color(|v| v.accent))
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+        })
+        .part(TextViewPart::CodeBlock, move |s| {
+            s.bg(color(|v| v.bg_widget))
+                .border_1()
+                .border_color(color(|v| v.border))
+                .rounded(px(RADIUS))
+        })
+        .part(TextViewPart::CodeBlockCode, move |s| {
+            s.font_family(terminals::font_family())
+                .text_size(move || px(code_size()))
+                .line_height(move || px(code_size() * terminals::CODE_LINE))
+        })
+        .part(TextViewPart::Blockquote, move |s| {
+            s.border_l_color(color(|v| v.accent)).text_color(color(|v| v.fg_muted))
+        })
+        .part(TextViewPart::Link, move |s| s.text_color(color(|v| v.info)))
+        .part(TextViewPart::Rule, move |s| s.border_t_color(color(|v| v.border)))
+        .part(TextViewPart::TableHead, move |s| s.bg(color(|v| v.bg_surface)))
+        .part(TextViewPart::TableRow, move |s| s.border_b_color(color(|v| v.border)))
+        .part(TextViewPart::ListMarker, move |s| s.text_color(color(|v| v.fg_muted)))
+}
+
+/// Inline part styles applied directly over `TextView`'s defaults so backtick
+/// code spans and file/web links always render in Rivet's active theme colors.
+pub(super) fn markdown_styles() -> TextViewStyles {
+    let v = theme::current().vars;
+    let font = FontFamily::new(terminals::font_family());
+    let root = ElementStyle::default().with(StyleKey::FontFamily, PropertyValue::FontFamily(Some(font.clone())));
+    let code = ElementStyle::default()
+        .with(StyleKey::FontFamily, PropertyValue::FontFamily(Some(font)))
+        .with(StyleKey::Color, PropertyValue::Color(Some(rgb(v.accent).into())))
+        .with(StyleKey::BackgroundColor, PropertyValue::Color(Some(rgb(v.bg_surface).into())))
+        .with(StyleKey::BorderRadius, PropertyValue::Points(px(4.0)));
+
+    let link = ElementStyle::default()
+        .with(StyleKey::Color, PropertyValue::Color(Some(rgb(v.info).into())))
+        .with(
+            StyleKey::TextDecorationLine,
+            PropertyValue::TextDecoration(Some(TextDecoration { underline: true, line_through: false })),
+        )
+        .with(StyleKey::Cursor, PropertyValue::Cursor(Cursor::Pointer));
+
+    let mut styles = TextViewStyles::default();
+    styles.root = Some(PartStyle(root));
+    styles.code = Some(PartStyle(code));
+    styles.link = Some(PartStyle(link));
+    styles
+}
+
+/// Muted Markdown styles for the Thinking card (uses `fg_muted` for prose while
+/// keeping themed inline code and clickable underlined file links).
+pub(super) fn thought_markdown_styles(shell: Shell) -> TextViewStyles {
+    let v = theme::current().vars;
+    let sz = shell.font_size_tracked();
+    let mut styles = markdown_styles();
+    let root = ElementStyle::default()
+        .with(StyleKey::FontFamily, PropertyValue::FontFamily(Some(FontFamily::new(terminals::font_family()))))
+        .with(StyleKey::Color, PropertyValue::Color(Some(rgb(v.fg_muted).into())))
+        .with(StyleKey::FontSize, PropertyValue::FontSize(Some(px(sz)), None))
+        .with(StyleKey::FontStyle, PropertyValue::OptBool(Some(true)));
+    styles.root = Some(PartStyle(root));
+    styles
+}
+
+/// Compact Markdown styles for an expanded subagent card's response section.
+pub(super) fn subagent_markdown_styles(shell: Shell) -> TextViewStyles {
+    let v = theme::current().vars;
+    let sz = (shell.font_size_tracked() - 1.0).max(11.0);
+    let mut styles = markdown_styles();
+    let root = ElementStyle::default()
+        .with(StyleKey::FontFamily, PropertyValue::FontFamily(Some(FontFamily::new(terminals::font_family()))))
+        .with(StyleKey::Color, PropertyValue::Color(Some(rgb(v.fg).into())))
+        .with(StyleKey::FontSize, PropertyValue::FontSize(Some(px(sz)), None));
+    styles.root = Some(PartStyle(root));
+    styles
+}
+
+pub(super) const FILE_SCHEME: &str = "rivet-file://";
+
+pub(super) fn handle_link_press(shell: Shell, cwd: &str, url: &str) {
+    if let Some((path, line, col)) = decode_file_url(url) {
+        open_file_in_rivet(shell, cwd, &path, line, col);
+        return;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        shell.open_web(cwd.to_owned(), url.to_owned());
+        return;
+    }
+    if let Some((path, line, col)) = parse_file_target(url, cwd) {
+        open_file_in_rivet(shell, cwd, &path, line, col);
+    }
+}
+
+pub(super) fn open_file_in_rivet(shell: Shell, cwd: &str, path: &Path, line: Option<u32>, col: Option<u32>) {
+    let select = line.map(|l| {
+        let pos = (l.saturating_sub(1), col.unwrap_or(1).saturating_sub(1));
+        Select { anchor: pos, head: pos }
+    });
+    shell.open_editable_at(cwd.to_owned(), path.to_string_lossy().into_owned(), select);
+}
+
+pub(super) fn encode_file_url(path: &Path, line: Option<u32>, col: Option<u32>) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(FILE_SCHEME.len() + raw.len() + 16);
+    out.push_str(FILE_SCHEME);
+    for b in raw.bytes() {
+        match b {
+            b'%' | b' ' | b'#' | b'?' | b'(' | b')' | b'[' | b']' => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+            _ => out.push(b as char),
+        }
+    }
+    if let Some(l) = line {
+        out.push_str(&format!("?line={l}"));
+        if let Some(c) = col {
+            out.push_str(&format!("&col={c}"));
+        }
+    }
+    out
+}
+
+pub(super) fn decode_file_url(url: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+    let rest = url.strip_prefix(FILE_SCHEME)?;
+    let (encoded_path, query) = rest.split_once('?').map_or((rest, ""), |(p, q)| (p, q));
+    let bytes = encoded_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    decoded.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let path_str = String::from_utf8(decoded).ok()?;
+    let mut line = None;
+    let mut col = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "line" => line = v.parse::<u32>().ok(),
+                "col" => col = v.parse::<u32>().ok(),
+                _ => {}
+            }
+        }
+    }
+    Some((PathBuf::from(path_str), line, col))
+}
+
+/// Splits optional `:line`, `:line:col`, `:line-end`, or `#Lline` off `raw`
+/// and resolves it against `cwd`, returning `Some` only if the file exists.
+pub(super) fn parse_file_target(raw: &str, cwd: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+    let s = raw.trim().trim_matches(|c| matches!(c, '`' | '"' | '\''));
+    if s.is_empty() || s.contains("://") && !s.starts_with("file://") || s.starts_with("mailto:") {
+        return None;
+    }
+    let s = s.strip_prefix("file://").unwrap_or(s);
+    let (s, hash_line) = match s.split_once("#L") {
+        Some((p, rest)) => {
+            let num = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|d| d.parse::<u32>().ok());
+            (p, num)
+        }
+        None => (s, None),
+    };
+
+    let (path_part, line, col) = split_line_col(s);
+    let line = line.or(hash_line);
+    if path_part.is_empty() || path_part == "." || path_part == ".." {
+        return None;
+    }
+    if !path_part.contains('/') && !path_part.contains('.') {
+        return None;
+    }
+    let candidate = if let Some(rest) = path_part.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest)
+    } else {
+        let p = Path::new(path_part);
+        if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) }
+    };
+    candidate.is_file().then_some((candidate, line, col))
+}
+
+pub(super) fn split_line_col(s: &str) -> (&str, Option<u32>, Option<u32>) {
+    let Some((prefix, last)) = s.rsplit_once(':') else {
+        return (s, None, None);
+    };
+    if let Some((start, _end)) = last.split_once('-') {
+        if let Ok(line) = start.parse::<u32>() {
+            return (prefix, Some(line), None);
+        }
+    }
+    if let Ok(n) = last.parse::<u32>() {
+        if let Some((p2, prev)) = prefix.rsplit_once(':') {
+            if let Ok(line) = prev.parse::<u32>() {
+                return (p2, Some(line), Some(n));
+            }
+        }
+        return (prefix, Some(n), None);
+    }
+    (s, None, None)
+}
+
+pub(super) fn extract_file_from_title(title: &str, cwd: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+    for tok in title.split_whitespace().rev() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';'));
+        if let Some(found) = parse_file_target(cleaned, cwd) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Rewrites existing workspace file references (both `` `path` `` and bare `path`)
+/// outside fenced code blocks and existing Markdown links into clickable
+/// `rivet-file://` links so `TextView` renders them underlined and colored.
+pub(super) fn linkify_files(markdown: &str, cwd: &str) -> String {
+    if cwd.is_empty() || markdown.is_empty() {
+        return markdown.to_owned();
+    }
+    let mut out = String::with_capacity(markdown.len() + 64);
+    let mut fence: Option<(char, usize)> = None;
+
+    for segment in markdown.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        let trimmed = line.trim_start();
+        if let Some((fc, flen)) = fence {
+            out.push_str(line);
+            out.push_str(nl);
+            let count = trimmed.chars().take_while(|c| *c == fc).count();
+            if count >= flen && trimmed[count * fc.len_utf8()..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fc = trimmed.chars().next().unwrap();
+            let count = trimmed.chars().take_while(|c| *c == fc).count();
+            if count >= 3 {
+                fence = Some((fc, count));
+                out.push_str(line);
+                out.push_str(nl);
+                continue;
+            }
+        }
+        linkify_line(line, cwd, &mut out);
+        out.push_str(nl);
+    }
+    out
+}
+
+pub(super) fn linkify_line(line: &str, cwd: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                if let Some(close_bracket) = line[i + 1..].find(']') {
+                    let after_bracket = i + 1 + close_bracket + 1;
+                    if bytes.get(after_bracket) == Some(&b'(') {
+                        if let Some(close_paren) = line[after_bracket + 1..].find(')') {
+                            let end = after_bracket + 1 + close_paren + 1;
+                            out.push_str(&line[i..end]);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+                out.push('[');
+                i += 1;
+            }
+            b'`' => {
+                let ticks = bytes[i..].iter().take_while(|b| **b == b'`').count();
+                let start = i + ticks;
+                let needle = &line[i..start];
+                if let Some(rel_end) = line[start..].find(needle) {
+                    let end = start + rel_end;
+                    let inner = &line[start..end];
+                    if ticks == 1 {
+                        if let Some((abs, l, c)) = parse_file_target(inner, cwd) {
+                            let url = encode_file_url(&abs, l, c);
+                            out.push('[');
+                            out.push_str(inner);
+                            out.push_str("](");
+                            out.push_str(&url);
+                            out.push(')');
+                            i = end + ticks;
+                            continue;
+                        }
+                    }
+                    out.push_str(&line[i..end + ticks]);
+                    i = end + ticks;
+                } else {
+                    out.push_str(&line[i..]);
+                    break;
+                }
+            }
+            b if is_path_start(b, i.checked_sub(1).and_then(|p| bytes.get(p).copied())) => {
+                let start = i;
+                let mut end = i;
+                while end < bytes.len() && is_path_byte(bytes[end]) {
+                    end += 1;
+                }
+                let raw = &line[start..end];
+                let core = raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '!' | '?' | ':'));
+                let suffix = &raw[core.len()..];
+                if !core.is_empty() && !core.contains("://") && !core.contains('@') {
+                    if let Some((abs, l, c)) = parse_file_target(core, cwd) {
+                        let url = encode_file_url(&abs, l, c);
+                        out.push('[');
+                        out.push_str(core);
+                        out.push_str("](");
+                        out.push_str(&url);
+                        out.push(')');
+                        out.push_str(suffix);
+                        i = end;
+                        continue;
+                    }
+                }
+                out.push_str(raw);
+                i = end;
+            }
+            _ => {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+}
+
+pub(super) fn is_path_start(b: u8, prev: Option<u8>) -> bool {
+    let ok_prev = match prev {
+        None => true,
+        Some(p) => matches!(p, b' ' | b'\t' | b'(' | b'[' | b'"' | b'\'' | b',' | b':' | b';'),
+    };
+    ok_prev && (b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'~' | b'_'))
+}
+
+pub(super) fn is_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'~' | b'#')
+}
+
+

@@ -1,0 +1,1441 @@
+use super::*;
+
+/// Full-bleed GPU dot-wave loader rendered behind the ACP session while starting.
+///
+/// Uses a point-space dot lattice driven by interfering Gerstner-style swells
+/// plus an upward ripple from the composer area. Both `uniforms.intensity`
+/// (wave energy 0..1) and `uniforms.phase` (integrated wave clock in
+/// centi-seconds) animate natively so the waves accelerate smoothly on start
+/// and physically coast, flatten, cool in color, and dissolve on cooldown.
+pub(super) const DOT_WAVE_WGSL: &str = r#"
+struct Uniforms {
+    fg: vec4f,
+    accent: vec4f,
+    info: vec4f,
+    intensity: f32,
+    phase: f32,
+}
+
+fn dot_wave_field(pos: vec2f, t: f32, origin: vec2f) -> vec4f {
+    // Primary diagonal ocean swell (bottom-left -> top-right)
+    let p1 = dot(pos, vec2f(0.88, -0.47)) * 0.024 - t * 2.4;
+    let s1 = sin(p1);
+    let c1 = cos(p1);
+
+    // Secondary cross-swell creating organic interference crests
+    let p2 = dot(pos, vec2f(0.38, 0.92)) * 0.019 - t * 1.65 + 1.2;
+    let s2 = sin(p2);
+
+    // Upward radial ripple originating near the bottom-center composer
+    let p3 = length(pos - origin) * 0.027 - t * 2.9;
+    let s3 = sin(p3);
+
+    // Combined wave height in [-1, 1], plus orbital horizontal phase and tint phase
+    let raw = 0.50 * s1 + 0.30 * s2 + 0.20 * s3;
+    return vec4f(raw, c1, s2, s3);
+}
+
+fn shade(uv: vec2f) -> vec4f {
+    let amp = clamp(uniforms.intensity, 0.0, 1.0);
+    if (amp <= 0.001) {
+        return vec4f(0.0);
+    }
+
+    let size = max(nsh.size, vec2f(1.0));
+    let half_size = size * 0.5;
+    let rel = uv * size - half_size;
+    let origin = vec2f(0.0, half_size.y * 0.78);
+    let max_dist = max(length(size), 1.0);
+
+    let spacing = 22.0;
+    let base_cell = round(rel / spacing);
+    let aa = 0.8 / max(nsh.scale, 1.0);
+    let t = uniforms.phase * 0.01;
+
+    var accum_rgb = vec3f(0.0);
+    var accum_a = 0.0;
+
+    // 3x3 neighborhood guarantees displaced dots and crest halos never clip at cell edges.
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+            let cell = base_cell + vec2f(f32(ox), f32(oy));
+            let anchor = cell * spacing;
+
+            // Staggered warm-up / cooldown radiating from the bottom-center composer.
+            let dist_norm = clamp(length(anchor - origin) / max_dist, 0.0, 1.0);
+            let e = smoothstep(dist_norm * 0.45, dist_norm * 0.45 + 0.55, amp);
+            if (e <= 0.001) {
+                continue;
+            }
+
+            let w = dot_wave_field(anchor, t, origin);
+            let raw = w.x;
+            let c1 = w.y;
+            let s2 = w.z;
+
+            // Normalized [0, 1] wave height and sharpened crest curve
+            let h = clamp(raw * 0.5 + 0.5, 0.0, 1.0);
+            let crest = h * h;
+
+            // Multi-stage physical emergence & dissolve:
+            // 1. Calm dot lattice fades in softly first (dissolves last),
+            // 2. Wave lift & swelling scale quadratically,
+            // 3. Theme heat & luminous crest halos bloom last (subside first).
+            let motion_amp = e * e;
+            let heat_amp = smoothstep(0.18, 0.90, e);
+            let halo_amp = motion_amp * e;
+            let vis_amp = smoothstep(0.0, 0.72, e) * smoothstep(0.0, 0.25, amp);
+
+            // Gerstner-style orbital dot motion: crests lift up and drift along the swell
+            let disp = vec2f(c1 * 1.5 + s2 * 0.6, -raw * 4.8) * motion_amp;
+            let center = anchor + disp;
+            let d = length(rel - center);
+
+            // Dot radius swells smoothly from fine pinpoints as crests roll past
+            let r = mix(0.35, mix(1.05, 2.65, crest * motion_amp), smoothstep(0.0, 0.65, e));
+
+            // Crisp Retina-sharp anti-aliased dot core
+            let core = 1.0 - smoothstep(r - aa, r + aa, d);
+
+            // Soft luminous halo around elevated crest dots
+            let glow_sigma = r * 1.7 + 0.4;
+            let halo = exp(-(d * d) / (2.0 * glow_sigma * glow_sigma)) * crest * 0.16 * halo_amp;
+
+            // Theme-native palette: neutral fg in troughs, cooling from info/accent on crests
+            let tint = mix(uniforms.info.rgb, uniforms.accent.rgb, smoothstep(-0.65, 0.65, s2));
+            let col = mix(uniforms.fg.rgb, tint, smoothstep(0.10, 0.80, crest) * heat_amp);
+
+            let alpha = core * mix(0.06, 0.44, crest * e) * vis_amp + halo;
+            accum_rgb = accum_rgb + col * alpha;
+            accum_a = accum_a + alpha;
+        }
+    }
+
+    let out_a = clamp(accum_a, 0.0, 1.0);
+    if (out_a <= 0.0001) {
+        return vec4f(0.0);
+    }
+    return vec4f(accum_rgb / max(accum_a, 0.0001), out_a);
+}
+"#;
+
+/// Wave clock speed while cruising (centi-seconds per real second).
+pub(super) const WAVE_CRUISE_SPEED: f32 = 100.0;
+/// Duration of smooth warm-up fade and acceleration from rest (ms).
+pub(super) const WAVE_WARMUP_MS: f32 = 1000.0;
+/// Duration of full-swell wave cruise between warm-up and cooldown (ms).
+pub(super) const WAVE_HOLD_MS: f32 = 600.0;
+/// Duration of smooth cooldown coast and dissolve back to stillness (ms).
+pub(super) const WAVE_COOLDOWN_MS: f32 = 1400.0;
+/// Total duration of the `/r` load dot-wave animation (3 seconds).
+pub(super) const WAVE_TOTAL_MS: f32 = WAVE_WARMUP_MS + WAVE_HOLD_MS + WAVE_COOLDOWN_MS;
+/// Post-mount beat before starting the animation clock so the view paints its
+/// initial transparent frame before the wave emerges from zero.
+pub(super) const WAVE_START_DELAY_MS: u64 = 32;
+
+pub(super) static DOT_WAVE_SHADER: LazyLock<Option<Shader>> = LazyLock::new(|| match Shader::compile(DOT_WAVE_WGSL) {
+    Ok(s) => Some(s),
+    Err(err) => {
+        eprintln!("rivet: failed to compile ACP dot-wave shader: {err}");
+        None
+    }
+});
+
+/// Returns true once when a newly loaded `/r` session mounts so the 3-second
+/// dot-wave plays on load without replaying on later tab switches.
+pub(super) fn should_play_load_wave(status: AgentStatus, wave_played: &Cell<bool>, started_at_ms: f64, now_ms: f64) -> bool {
+    if wave_played.get() {
+        return false;
+    }
+    wave_played.set(true);
+    if status == AgentStatus::Exited {
+        return false;
+    }
+    status == AgentStatus::Starting || (now_ms - started_at_ms).max(0.0) < WAVE_TOTAL_MS as f64
+}
+
+/// Computes a C¹ velocity-continuous timing segment transitioning `phase`
+/// linearly in speed from `v0` to `v1` (centi-seconds/sec) over `duration_ms`.
+pub(super) fn wave_phase_segment(v0: f32, v1: f32, duration_ms: f32) -> (f32, Easing) {
+    let v_avg = 0.5 * (v0 + v1);
+    let delta = v_avg * (duration_ms / 1000.0);
+    let s0 = v0 / v_avg;
+    let s1 = v1 / v_avg;
+    let easing = Easing::Bezier(1.0 / 3.0, s0 / 3.0, 2.0 / 3.0, 1.0 - s1 / 3.0);
+    (delta, easing)
+}
+
+/// Builds the synchronized 3-second load wave animation: smooth ease-in-out
+/// intensity bloom, hold, and dissolve paired with C¹ continuous phase
+/// acceleration, cruise, and deceleration back to rest.
+pub(super) fn build_load_wave_animation(intensity: &AnimatedValue, phase: &AnimatedValue) -> Animation {
+    let (warm_delta, warm_easing) = wave_phase_segment(0.0, WAVE_CRUISE_SPEED, WAVE_WARMUP_MS);
+    let hold_delta = WAVE_CRUISE_SPEED * (WAVE_HOLD_MS / 1000.0);
+    let (cool_delta, cool_easing) = wave_phase_segment(WAVE_CRUISE_SPEED, 0.0, WAVE_COOLDOWN_MS);
+
+    let intensity_track = Animation::sequence([
+        Animation::timing(intensity, 1.0, Timing::new(WAVE_WARMUP_MS, Easing::EaseInOut)),
+        Animation::delay(WAVE_HOLD_MS),
+        Animation::timing(intensity, 0.0, Timing::new(WAVE_COOLDOWN_MS, Easing::EaseInOut)),
+    ]);
+
+    let phase_track = Animation::sequence([
+        Animation::timing(phase, warm_delta, Timing::new(WAVE_WARMUP_MS, warm_easing)),
+        Animation::timing(phase, warm_delta + hold_delta, Timing::new(WAVE_HOLD_MS, Easing::Linear)),
+        Animation::timing(
+            phase,
+            warm_delta + hold_delta + cool_delta,
+            Timing::new(WAVE_COOLDOWN_MS, cool_easing),
+        ),
+    ]);
+
+    Animation::parallel([intensity_track, phase_track])
+}
+
+/// Root container for an ACP agent tab with the full-background dot-wave loader.
+///
+/// Both `intensity` and `phase` animate together via native display-link
+/// drivers over [`WAVE_TOTAL_MS`] (3 seconds), emerging smoothly from zero on
+/// load, cruising, coasting to rest, and dropping to 0% GPU/CPU once settled.
+pub(super) fn dot_wave_backdrop(play_on_mount: bool) -> ShaderView {
+    let intensity = animated_value(0.0);
+    let phase = animated_value(0.0);
+    let wave_anim: Rc<RefCell<Option<Animation>>> = Rc::new(RefCell::new(None));
+    let alive = Rc::new(Cell::new(true));
+
+    {
+        let wave_anim = wave_anim.clone();
+        let alive = alive.clone();
+        cleanup(move || {
+            alive.set(false);
+            if let Some(anim) = wave_anim.borrow_mut().take() {
+                anim.stop();
+            }
+            intensity.stop();
+            phase.stop();
+        });
+    }
+
+    if play_on_mount {
+        let wave_anim = wave_anim.clone();
+        let alive = alive.clone();
+        spawn(async move {
+            // Wait a brief beat so the ShaderView mounts, lays out, and paints
+            // its initial transparent frame before the animation clock starts.
+            timer(Duration::from_millis(WAVE_START_DELAY_MS)).await;
+            if !alive.get() {
+                return;
+            }
+            let anim = build_load_wave_animation(&intensity, &phase);
+            let end = anim.start();
+            *wave_anim.borrow_mut() = Some(anim);
+            if end.await && alive.get() {
+                wave_anim.borrow_mut().take();
+                intensity.set(0.0);
+                phase.set(0.0);
+            }
+        });
+    }
+
+    let mut root = shader();
+    if let Some(program) = DOT_WAVE_SHADER.as_ref() {
+        root = root
+            .source(program.clone())
+            .uniform("fg", move || Hsla::from(rgb(theme::current().vars.fg)))
+            .uniform("accent", move || Hsla::from(rgb(theme::current().vars.accent)))
+            .uniform("info", move || Hsla::from(rgb(theme::current().vars.info)))
+            .uniform("intensity", &intensity)
+            .uniform("phase", &phase);
+    }
+    root
+}
+
+/// Spinning ring loader shown beneath the last chat entry while the ACP session
+/// is starting or actively running a turn, with a subtle status hint if the
+/// model is unresponsive or retrying after a provider error.
+pub(super) fn chat_spinner(status: Signal<AgentStatus>, outage: OutageSignals) -> impl IntoElement {
+    when(
+        move || matches!(status.get(), AgentStatus::Starting | AgentStatus::Running),
+        move || {
+            let angle = animated_value(0.0);
+            let spin = Animation::timing(&angle, 360.0, Timing::new(850.0, Easing::Linear)).looped(None);
+            let _ = spin.start();
+            cleanup(move || spin.stop());
+            let hint = computed(move || {
+                if let Some(sig) = outage.session_notice.get() {
+                    return Some((sig.title, sig.kind.severity()));
+                }
+                let secs = outage.unresponsive_secs.get()?;
+                let dur = format_stall_duration(secs);
+                let label = if status.get() == AgentStatus::Starting {
+                    format!("Starting session · {dur}")
+                } else {
+                    format!("Waiting on model · {dur}")
+                };
+                let sev = if secs >= STALL_MAJOR_SECS {
+                    OutageSeverity::Major
+                } else {
+                    OutageSeverity::Degraded
+                };
+                Some((label, sev))
+            });
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .py_1()
+                .child(
+                    view()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_shrink(0.0)
+                        .rounded_full()
+                        .border_2()
+                        .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.16))
+                        .border_t_color(move || match hint.get().map(|(_, s)| s) {
+                            Some(OutageSeverity::Major) => Hsla::from(error_tone()),
+                            Some(OutageSeverity::Degraded) => Hsla::from(warning()),
+                            None => Hsla::from(rgb(theme::current().vars.accent)),
+                        })
+                        .bind_rotate(&angle),
+                )
+                .child(dynamic(move || {
+                    let (label, sev) = hint.get()?;
+                    let tone = match sev {
+                        OutageSeverity::Major => error_tone(),
+                        OutageSeverity::Degraded => warning(),
+                    };
+                    Some(
+                        text(label)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tone),
+                    )
+                }))
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Props)]
+pub struct AgentViewProps {
+    /// The Agent tab ([`crate::state::AgentTab::id`]).
+    pub tab: Prop<u32>,
+    /// The column showing it ([`crate::panes::Group::id`]).
+    pub group: Prop<u32>,
+}
+
+/// The mounted view for an Agent tab. A component: `TextView` descendants adopt
+/// the nearest ancestor component's owner, so `markdown_parts` must be provided
+/// by a component rather than a plain function nested inside `resizable_panel`.
+#[component]
+pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
+    let shell = crate::state::shell();
+    let id = u64::from(props.tab.get_untracked());
+    let group = u64::from(props.group.get_untracked());
+    let Some(live) = SESSIONS.with(|s| s.borrow().get(&id).cloned()) else {
+        return view()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .bg(move || Hsla::from(rgb(theme::current().xterm.background)))
+            .child(text("Agent session ended").text_size(px(12.0)).text_color(muted()))
+            .into_element();
+    };
+    provide_context(markdown_parts(shell));
+
+    let column_active = computed(move || {
+        let dir = shell.directory();
+        shell.columns.with(|c| c.get(&dir).map_or(0, |cols| cols.active_group)) == group
+    });
+    let hub_ctx = use_context::<crate::hub::Hub>();
+    let palette_open = computed(move || hub_ctx.is_some_and(|h| h.palette.with(Option::is_some)));
+    let composer_focus = ComposerFocus::new(shell, group, column_active, live.composer_segments, live.pending_focus);
+    let should_auto_focus = column_active.get_untracked()
+        && !shell.panes_overlay.get_untracked()
+        && (!palette_open.get_untracked() || shell.focus_pending.get_untracked());
+
+    // Focus the composer input when this column becomes active, when a tab/column
+    // click requests focus (`focus_pending`) while no composer input is focused or
+    // targeted, or when the palette / panes overlay closes over it — mirroring `TermView`.
+    let was_ready = Cell::new(false);
+    let was_open = Cell::new(palette_open.get_untracked());
+    {
+        let focus = composer_focus.clone();
+        effect(move || {
+            let ready = column_active.get() && !shell.panes_overlay.get();
+            let pending = shell.focus_pending.get();
+            let open = palette_open.get();
+            let prev_ready = was_ready.replace(ready);
+            let prev_open = was_open.replace(open);
+            if open && !prev_open {
+                if pending {
+                    untracked(|| shell.focus_pending.set(false));
+                }
+                return;
+            }
+            if ready && (!open || pending) {
+                let became_ready = !prev_ready;
+                let palette_closed = prev_open && !open;
+                if became_ready || palette_closed || (pending && !focus.has_active_or_requested_focus()) {
+                    focus.focus();
+                }
+                if pending {
+                    untracked(|| shell.focus_pending.set(false));
+                }
+            }
+        });
+    }
+
+    // Re-focus the composer input whenever the Rivet window regains OS focus
+    // while this ACP tab is in the active column.
+    {
+        let focus = composer_focus.clone();
+        nsh_core::element::desktop::current_window().on_focus_change(move |focused| {
+            if !focused {
+                return;
+            }
+            let palette_focused = hub_ctx.is_some_and(|h| h.palette_focused.get_untracked());
+            if column_active.get_untracked() && !shell.panes_overlay.get_untracked() && !palette_focused {
+                focus.focus();
+                shell.focus_pending.set(false);
+            }
+        });
+    }
+
+
+    let scroll_ref = element_ref();
+    let scroll_y = signal(0.0_f32);
+    let content_h = signal(0.0_f32);
+    let viewport_h = signal(0.0_f32);
+    let tail_state = Rc::new(RefCell::new(TailSeekState::new()));
+    let seek_gen = Rc::new(Cell::new(0_u64));
+    let view_alive = Rc::new(Cell::new(true));
+    // Mounting a fresh AgentView always starts its scroll view at y = 0; reset
+    // follow_tail so switching back from another worktree/tab lands at the bottom.
+    live.follow_tail.set(true);
+    {
+        let alive = view_alive.clone();
+        cleanup(move || alive.set(false));
+    }
+    let user_bounds: Signal<HashMap<u64, (f32, f32)>> = signal(HashMap::new());
+    let last_user = computed({
+        let entries = live.entries;
+        move || {
+            entries.with(|list| {
+                list.iter().rev().find_map(|e| match e.kind {
+                    EntryKind::User { text, attachments, .. } => Some((e.key, text, attachments)),
+                    _ => None,
+                })
+            })
+        }
+    });
+    let sticky_prompt = computed(move || {
+        let (key, text, attachments) = last_user.get()?;
+        let (y, h) = user_bounds.with(|m| m.get(&key).copied())?;
+        should_float_prompt(scroll_y.get(), y, h).then_some((key, text, attachments))
+    });
+    let show_scroll_down = computed(move || can_scroll_down(scroll_y.get(), content_h.get(), viewport_h.get()));
+    let follow_on_viewport = live.follow_tail.clone();
+    let follow_on_scroll = live.follow_tail.clone();
+    let follow_on_drag = live.follow_tail.clone();
+    let follow_on_content = live.follow_tail.clone();
+    let status_on_viewport = live.status;
+    let status_on_content = live.status;
+
+    // Keep any keyboard-highlighted sent user prompt scrolled cleanly into view.
+    {
+        let prompt_nav = live.prompt_nav;
+        let follow_on_nav = live.follow_tail.clone();
+        let tail_on_nav = tail_state.clone();
+        let gen_on_nav = seek_gen.clone();
+        let alive_on_nav = view_alive.clone();
+        effect(move || {
+            let Some(PromptNav::Sent { entry_key }) = prompt_nav.get() else {
+                return;
+            };
+            let Some((y, h)) = user_bounds.with_untracked(|m| m.get(&entry_key).copied()) else {
+                return;
+            };
+            let hidden_by_sticky = sticky_prompt
+                .get_untracked()
+                .is_some_and(|(k, _, _)| k == entry_key);
+            if let Some(target_y) = prompt_nav_scroll_target(
+                y,
+                h,
+                scroll_y.get_untracked(),
+                viewport_h.get_untracked(),
+                hidden_by_sticky,
+            ) {
+                follow_on_nav.set(false);
+                let action = tail_on_nav.borrow_mut().cancel();
+                apply_tail_seek_action(action, scroll_ref, scroll_y, &tail_on_nav, &gen_on_nav, &alive_on_nav);
+                scroll_ref.scroll_to(point(px(0.0), px(target_y)), true);
+            }
+        });
+    }
+
+    // Watch for an unresponsive model or slow session startup while this tab is mounted.
+    // On the initial transition into a stall, trigger an immediate provider status check.
+    {
+        let update_stall = {
+            let live = live.clone();
+            move || {
+                let st = live.status.get_untracked();
+                let active_tool = has_active_tool_untracked(&live);
+                let next = compute_stall_secs(
+                    st,
+                    active_tool,
+                    live.outage.last_activity_ms.get_untracked(),
+                    nsh_core::time::unix_ms(),
+                );
+                let prev = live.outage.unresponsive_secs.get_untracked();
+                if next != prev {
+                    live.outage.unresponsive_secs.set(next);
+                    if prev.is_none() && next.is_some() {
+                        outage::trigger_refresh(tab_provider_untracked(&live), false);
+                    }
+                }
+            }
+        };
+        update_stall();
+        set_interval(Duration::from_secs(2), update_stall);
+    }
+
+    let play_wave = should_play_load_wave(
+        live.status.get_untracked(),
+        &live.wave_played,
+        live.started_at_ms,
+        nsh_core::time::unix_ms(),
+    );
+
+    // Keep the component root as a plain `Tag::View` so `nsh-core`'s
+    // `Core::retag` (which omits `node.shader` when retagging a `View` host
+    // into a `Shader`) does not drop the dot-wave shader layer and uniforms.
+    let press_focus = composer_focus.clone();
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        .on_press(move |_: &PressEvent| {
+            let was_active = column_active.get_untracked();
+            if !was_active {
+                shell.focus_column(group);
+            }
+            if !was_active || !press_focus.has_active_or_requested_focus() {
+                press_focus.focus();
+            }
+            if shell.focus_pending.get_untracked() {
+                shell.focus_pending.set(false);
+            }
+        })
+        .child(
+            dot_wave_backdrop(play_wave)
+                .flex_1()
+                .min_h(px(0.0))
+                .flex_col()
+                .p_3()
+                .bg(move || Hsla::from(rgb(theme::current().xterm.background)))
+                .child(
+                    view()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex_col()
+                        .child(
+                            scroll()
+                                .element_ref(&scroll_ref)
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .on_layout({
+                                    let tail_state = tail_state.clone();
+                                    let seek_gen = seek_gen.clone();
+                                    let alive = view_alive.clone();
+                                    move |b: &Bounds<Points>| {
+                                        let vh = b.size.height.0;
+                                        if (viewport_h.get_untracked() - vh).abs() >= 0.5 {
+                                            viewport_h.set(vh);
+                                        }
+                                        let active = matches!(
+                                            status_on_viewport.get_untracked(),
+                                            AgentStatus::Starting
+                                                | AgentStatus::Running
+                                                | AgentStatus::Permission
+                                        );
+                                        let action = tail_state.borrow_mut().on_viewport_layout(
+                                            vh,
+                                            follow_on_viewport.get(),
+                                            active,
+                                        );
+                                        apply_tail_seek_action(
+                                            action,
+                                            scroll_ref,
+                                            scroll_y,
+                                            &tail_state,
+                                            &seek_gen,
+                                            &alive,
+                                        );
+                                    }
+                                })
+                                .on_scroll({
+                                    let tail_state = tail_state.clone();
+                                    let seek_gen = seek_gen.clone();
+                                    let alive = view_alive.clone();
+                                    move |ev: &ScrollEvent| {
+                                        let y = ev.offset.y.0;
+                                        let clamped = y.max(0.0);
+                                        if (scroll_y.get_untracked() - clamped).abs() >= 0.5 {
+                                            scroll_y.set(clamped);
+                                        }
+                                        let ch = ev.content_size.height.0;
+                                        if ch > 0.5 && (content_h.get_untracked() - ch).abs() >= 0.5 {
+                                            content_h.set(ch);
+                                        }
+                                        let vh = ev.size.height.0;
+                                        if vh > 0.5 && (viewport_h.get_untracked() - vh).abs() >= 0.5 {
+                                            viewport_h.set(vh);
+                                        }
+                                        let (next, action) = tail_state.borrow_mut().on_scroll(
+                                            y,
+                                            ch,
+                                            vh,
+                                            follow_on_scroll.get(),
+                                        );
+                                        follow_on_scroll.set(next);
+                                        apply_tail_seek_action(
+                                            action,
+                                            scroll_ref,
+                                            scroll_y,
+                                            &tail_state,
+                                            &seek_gen,
+                                            &alive,
+                                        );
+                                    }
+                                })
+                                .on_scroll_drag_start({
+                                    let tail_state = tail_state.clone();
+                                    let seek_gen = seek_gen.clone();
+                                    let alive = view_alive.clone();
+                                    move |_: &Point<Points>| {
+                                        let (next, action) = tail_state
+                                            .borrow_mut()
+                                            .on_scroll_drag_start(follow_on_drag.get());
+                                        follow_on_drag.set(next);
+                                        apply_tail_seek_action(
+                                            action,
+                                            scroll_ref,
+                                            scroll_y,
+                                            &tail_state,
+                                            &seek_gen,
+                                            &alive,
+                                        );
+                                    }
+                                })
+                                .on_scroll_drag_end({
+                                    let tail_state = tail_state.clone();
+                                    move |_: &Point<Points>| {
+                                        tail_state.borrow_mut().on_scroll_drag_end();
+                                    }
+                                })
+                                .on_scroll_end({
+                                    let tail_state = tail_state.clone();
+                                    let seek_gen = seek_gen.clone();
+                                    let alive = view_alive.clone();
+                                    move |offset: &Point<Points>| {
+                                        let action = tail_state.borrow_mut().on_scroll_end(offset.y.0);
+                                        apply_tail_seek_action(
+                                            action,
+                                            scroll_ref,
+                                            scroll_y,
+                                            &tail_state,
+                                            &seek_gen,
+                                            &alive,
+                                        );
+                                    }
+                                })
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .max_w(px(720.0))
+                                        .self_center()
+                                        .px_4()
+                                        .pt_4()
+                                        .pb_4()
+                                        .gap_3()
+                                        .on_layout({
+                                            let tail_state = tail_state.clone();
+                                            let seek_gen = seek_gen.clone();
+                                            let alive = view_alive.clone();
+                                            move |b: &Bounds<Points>| {
+                                                let h = b.size.height.0;
+                                                if (content_h.get_untracked() - h).abs() >= 0.5 {
+                                                    content_h.set(h);
+                                                }
+                                                let active = matches!(
+                                                    status_on_content.get_untracked(),
+                                                    AgentStatus::Starting
+                                                        | AgentStatus::Running
+                                                        | AgentStatus::Permission
+                                                );
+                                                let action = tail_state.borrow_mut().on_content_layout(
+                                                    h,
+                                                    follow_on_content.get(),
+                                                    active,
+                                                );
+                                                apply_tail_seek_action(
+                                                    action,
+                                                    scroll_ref,
+                                                    scroll_y,
+                                                    &tail_state,
+                                                    &seek_gen,
+                                                    &alive,
+                                                );
+                                            }
+                                        })
+                                        .child(each(
+                                            {
+                                                let entries = live.entries;
+                                                move || entries.get()
+                                            },
+                                            |e| e.key,
+                                            {
+                                                let live_entry = live.clone();
+                                                move |entry, _| {
+                                                    entry_row(
+                                                        shell,
+                                                        id,
+                                                        live_entry.clone(),
+                                                        entry.get_untracked(),
+                                                        user_bounds,
+                                                        sticky_prompt,
+                                                    )
+                                                }
+                                            },
+                                        ))
+                                        .child(chat_spinner(live.status, live.outage)),
+                                ),
+                        )
+                        .child(sticky_prompt_overlay(
+                            shell,
+                            sticky_prompt,
+                            user_bounds,
+                            scroll_ref,
+                            live.follow_tail.clone(),
+                            {
+                                let tail_state = tail_state.clone();
+                                let seek_gen = seek_gen.clone();
+                                let alive = view_alive.clone();
+                                Rc::new(move || {
+                                    let action = tail_state.borrow_mut().cancel();
+                                    apply_tail_seek_action(
+                                        action,
+                                        scroll_ref,
+                                        scroll_y,
+                                        &tail_state,
+                                        &seek_gen,
+                                        &alive,
+                                    );
+                                })
+                            },
+                        ))
+                        .child(scroll_to_bottom_overlay(
+                            show_scroll_down,
+                            {
+                                let follow = live.follow_tail.clone();
+                                let tail_state = tail_state.clone();
+                                let seek_gen = seek_gen.clone();
+                                let alive = view_alive.clone();
+                                Rc::new(move || {
+                                    follow.set(true);
+                                    let action = tail_state.borrow_mut().start_animate_to_bottom();
+                                    apply_tail_seek_action(
+                                        action,
+                                        scroll_ref,
+                                        scroll_y,
+                                        &tail_state,
+                                        &seek_gen,
+                                        &alive,
+                                    );
+                                })
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(720.0))
+                        .self_center()
+                        .mt_1()
+                        .gap_2()
+                        .child(permission_bar(shell, id, live.clone()))
+                        .child(question_bar(shell, id, live.clone()))
+                        .child(outage_bar(shell, id, live.clone()))
+                        .child(error_bar(live.error, live.outage))
+                        .child(queued_prompt_bar(shell, id, live.clone()))
+                        .child(composer(shell, id, live, composer_focus, should_auto_focus)),
+                ),
+        )
+        .into_element()
+}
+
+pub(super) const TAIL_SLOP: f32 = 24.0;
+pub(super) const SCROLL_DOWN_THRESHOLD: f32 = 4.0;
+pub(super) const SCROLL_DOWN_ARROW_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>"#;
+
+/// Returns whether the chat transcript has remaining scrollable content below
+/// the current viewport position.
+pub(super) fn can_scroll_down(scroll_y: f32, content_h: f32, viewport_h: f32) -> bool {
+    if viewport_h <= 0.5 || content_h <= 0.5 {
+        return false;
+    }
+    let max_y = (content_h - viewport_h).max(0.0);
+    max_y - scroll_y.max(0.0) > SCROLL_DOWN_THRESHOLD
+}
+
+/// Computes the target `scroll_y` needed to keep a keyboard-highlighted sent
+/// user prompt at `[prompt_y, prompt_y + prompt_h]` comfortably inside the
+/// viewport `[scroll_y, scroll_y + viewport_h]`, returning `None` when it is
+/// already visible and not hidden behind the sticky prompt overlay.
+pub(super) fn prompt_nav_scroll_target(
+    prompt_y: f32,
+    prompt_h: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+    hidden_by_sticky: bool,
+) -> Option<f32> {
+    if viewport_h <= 0.5 {
+        return None;
+    }
+    let pad = 24.0_f32.min(viewport_h * 0.15);
+    if hidden_by_sticky || prompt_y < scroll_y + pad {
+        return Some((prompt_y - pad).max(0.0));
+    }
+    if prompt_h > viewport_h - 2.0 * pad {
+        let target = (prompt_y - pad).max(0.0);
+        return ((target - scroll_y).abs() >= 1.0).then_some(target);
+    }
+    if prompt_y + prompt_h > scroll_y + viewport_h - pad {
+        return Some((prompt_y + prompt_h - viewport_h + pad).max(0.0));
+    }
+    None
+}
+
+pub(super) fn next_follow_tail(follow: bool, y: f32, prev_y: f32, content_h: f32, viewport_h: f32) -> bool {
+    let max_y = (content_h - viewport_h).max(0.0);
+    if max_y <= 0.5 {
+        return true;
+    }
+    let scrolled_up = y < prev_y - 0.5;
+    if scrolled_up && y < max_y - 1.0 {
+        return false;
+    }
+    if max_y - y > TAIL_SLOP {
+        false
+    } else if !scrolled_up {
+        true
+    } else {
+        follow
+    }
+}
+
+/// Quiet duration (ms) with no further layout growth or snap re-issues before
+/// a `BottomSeek::Snap` concludes that culled content has finished measuring
+/// and the transcript has settled at the true bottom.
+pub(super) const BOTTOM_SEEK_SETTLE_MS: u64 = 220;
+/// Fallback deadline (ms) for an animated scroll-to-bottom (`nsh`'s native
+/// scroll animation is 300ms) in case `on_scroll_end` is delayed or omitted.
+pub(super) const BOTTOM_SEEK_ANIMATE_TIMEOUT_MS: u64 = 450;
+/// Safety cap on consecutive snap re-issues for an unchanged `max_y`.
+pub(super) const BOTTOM_SEEK_MAX_REISSUES: u8 = 8;
+
+/// Programmatic scroll-to-bottom mode for an ACP transcript.
+///
+/// `nsh-core` culls offscreen scroll content and lays out culled text with
+/// heuristic size estimates (`cull.rs` / `estimate_text`). A one-shot
+/// `scroll_to_end` resolves against that estimated height; once the viewport
+/// approaches the bottom, culled nodes mount, measure for real
+/// (`measure_for_real`), and grow the transcript downward while `resize_anchor`
+/// keeps the top of the viewport pinned — stopping the scroll short of the true
+/// bottom. Keeping a seek active until layout settles lets both initial tab
+/// switches and down-arrow clicks land all the way at the bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BottomSeek {
+    Idle,
+    /// Instant snap to bottom (initial mount / tab switch, large jump on prompt
+    /// submit, or brief post-arrival settle after an animated seek).
+    Snap,
+    /// Animated scroll to bottom (down-arrow button click).
+    Animate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScrollCmd {
+    None,
+    SnapToEnd,
+    AnimateToEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SeekAction {
+    pub(super) cmd: ScrollCmd,
+    pub(super) optimistic_y: Option<f32>,
+    pub(super) arm_settle_ms: Option<u64>,
+    pub(super) cancel_timer: bool,
+}
+
+impl SeekAction {
+    pub(super) const fn none() -> Self {
+        Self {
+            cmd: ScrollCmd::None,
+            optimistic_y: None,
+            arm_settle_ms: None,
+            cancel_timer: false,
+        }
+    }
+
+    pub(super) const fn cancel_timer() -> Self {
+        Self {
+            cmd: ScrollCmd::None,
+            optimistic_y: None,
+            arm_settle_ms: None,
+            cancel_timer: true,
+        }
+    }
+
+    pub(super) const fn settle(ms: u64) -> Self {
+        Self {
+            cmd: ScrollCmd::None,
+            optimistic_y: None,
+            arm_settle_ms: Some(ms),
+            cancel_timer: false,
+        }
+    }
+
+    pub(super) const fn snap(max_y: f32) -> Self {
+        Self {
+            cmd: ScrollCmd::SnapToEnd,
+            optimistic_y: Some(max_y),
+            arm_settle_ms: Some(BOTTOM_SEEK_SETTLE_MS),
+            cancel_timer: false,
+        }
+    }
+
+    pub(super) const fn snap_unknown_vh() -> Self {
+        Self {
+            cmd: ScrollCmd::SnapToEnd,
+            optimistic_y: None,
+            arm_settle_ms: Some(BOTTOM_SEEK_SETTLE_MS),
+            cancel_timer: false,
+        }
+    }
+
+    pub(super) const fn snap_no_timer(max_y: f32) -> Self {
+        Self {
+            cmd: ScrollCmd::SnapToEnd,
+            optimistic_y: Some(max_y),
+            arm_settle_ms: None,
+            cancel_timer: false,
+        }
+    }
+
+    pub(super) const fn snap_no_timer_unknown_vh() -> Self {
+        Self {
+            cmd: ScrollCmd::SnapToEnd,
+            optimistic_y: None,
+            arm_settle_ms: None,
+            cancel_timer: false,
+        }
+    }
+
+    pub(super) const fn animate() -> Self {
+        Self {
+            cmd: ScrollCmd::AnimateToEnd,
+            optimistic_y: None,
+            arm_settle_ms: Some(BOTTOM_SEEK_ANIMATE_TIMEOUT_MS),
+            cancel_timer: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TailSeekState {
+    pub(super) seek: BottomSeek,
+    pub(super) dragging: bool,
+    pub(super) actual_y: f32,
+    pub(super) last_scroll_ch: f32,
+    pub(super) content_h: f32,
+    pub(super) viewport_h: f32,
+    pub(super) last_target_max_y: f32,
+    pub(super) reissues: u8,
+}
+
+impl TailSeekState {
+    pub(super) fn new() -> Self {
+        Self {
+            seek: BottomSeek::Snap,
+            dragging: false,
+            actual_y: 0.0,
+            last_scroll_ch: 0.0,
+            content_h: 0.0,
+            viewport_h: 0.0,
+            last_target_max_y: -1.0,
+            reissues: 0,
+        }
+    }
+
+    pub(super) fn record_target(&mut self, max_y: f32) {
+        if (max_y - self.last_target_max_y).abs() >= 0.5 {
+            self.last_target_max_y = max_y;
+            self.reissues = 1;
+        } else {
+            self.reissues = self.reissues.saturating_add(1);
+        }
+    }
+
+    pub(super) fn on_viewport_layout(&mut self, vh: f32, follow_tail: bool, _active_status: bool) -> SeekAction {
+        let prev_vh = self.viewport_h;
+        self.viewport_h = vh;
+        if vh <= 0.5 || self.content_h <= 0.5 || self.dragging {
+            return SeekAction::none();
+        }
+        let max_y = (self.content_h - vh).max(0.0);
+        let shrank = prev_vh > 0.5 && vh < prev_vh - 0.5;
+        match self.seek {
+            BottomSeek::Snap => {
+                if max_y > 0.5 && (prev_vh <= 0.5 || shrank || max_y - self.actual_y.max(0.0) > 0.5) {
+                    if (max_y - self.last_target_max_y).abs() >= 0.5 || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                        self.record_target(max_y);
+                        return SeekAction::snap(max_y);
+                    }
+                }
+                SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+            }
+            BottomSeek::Animate => {
+                if shrank && max_y > self.last_target_max_y + 1.0 {
+                    self.record_target(max_y);
+                    return SeekAction::animate();
+                }
+                SeekAction::none()
+            }
+            BottomSeek::Idle => {
+                if shrank && follow_tail && max_y > 0.5 {
+                    self.seek = BottomSeek::Snap;
+                    self.record_target(max_y);
+                    return SeekAction::snap(max_y);
+                }
+                SeekAction::none()
+            }
+        }
+    }
+
+    pub(super) fn on_content_layout(&mut self, h: f32, follow_tail: bool, active_status: bool) -> SeekAction {
+        let prev_h = self.content_h;
+        self.content_h = h;
+        if self.dragging {
+            return SeekAction::none();
+        }
+        let vh = self.viewport_h;
+        let max_y = if vh > 0.5 { (h - vh).max(0.0) } else { 0.0 };
+        match self.seek {
+            BottomSeek::Snap => {
+                if vh <= 0.5 {
+                    if prev_h <= 0.5 && h > 0.5 {
+                        self.reissues = 0;
+                        return SeekAction::snap_unknown_vh();
+                    }
+                    return SeekAction::settle(BOTTOM_SEEK_SETTLE_MS);
+                }
+                if max_y > 0.5 && (prev_h <= 0.5 || h > prev_h + 0.5 || max_y - self.actual_y.max(0.0) > 0.5) {
+                    if (max_y - self.last_target_max_y).abs() >= 0.5 || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                        self.record_target(max_y);
+                        return SeekAction::snap(max_y);
+                    }
+                }
+                SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+            }
+            BottomSeek::Animate => {
+                if vh > 0.5 && max_y > self.last_target_max_y + 4.0 {
+                    self.record_target(max_y);
+                    return SeekAction::animate();
+                }
+                SeekAction::none()
+            }
+            BottomSeek::Idle => {
+                if h > prev_h + 0.5 && follow_tail && (prev_h <= 0.5 || active_status) {
+                    let large_jump = vh > 0.5 && max_y - self.actual_y.max(0.0) > vh * 0.5;
+                    if prev_h <= 0.5 || large_jump {
+                        self.seek = BottomSeek::Snap;
+                        if vh > 0.5 {
+                            self.record_target(max_y);
+                            return SeekAction::snap(max_y);
+                        }
+                        return SeekAction::snap_unknown_vh();
+                    }
+                    if vh > 0.5 {
+                        return SeekAction::snap_no_timer(max_y);
+                    }
+                    return SeekAction::snap_no_timer_unknown_vh();
+                }
+                SeekAction::none()
+            }
+        }
+    }
+
+    pub(super) fn on_scroll(&mut self, y: f32, ch: f32, vh: f32, follow_tail: bool) -> (bool, SeekAction) {
+        let clamped = y.max(0.0);
+        let prev_y = self.actual_y;
+        let prev_ch = self.last_scroll_ch;
+        self.actual_y = y;
+        self.last_scroll_ch = ch;
+        if ch > 0.5 {
+            self.content_h = ch;
+        }
+        if vh > 0.5 {
+            self.viewport_h = vh;
+        }
+        let effective_ch = if ch > 0.5 { ch } else { self.content_h };
+        let effective_vh = if vh > 0.5 { vh } else { self.viewport_h };
+        let max_y = (effective_ch - effective_vh).max(0.0);
+
+        match self.seek {
+            BottomSeek::Idle => (next_follow_tail(follow_tail, y, prev_y, effective_ch, effective_vh), SeekAction::none()),
+            BottomSeek::Snap => {
+                // Detect a manual upward scroll (e.g. mouse wheel or PageUp)
+                // without ScrollDragStart. Require stable content height so
+                // `resize_anchor` shifting y upward when an estimated block
+                // shrinks does not falsely abort the mount snap.
+                let content_stable = prev_ch > 0.5 && (ch - prev_ch).abs() < 0.5;
+                if y < prev_y - 0.5 && y < max_y - 1.0 && content_stable {
+                    self.seek = BottomSeek::Idle;
+                    return (false, SeekAction::cancel_timer());
+                }
+                if effective_vh > 0.5 && max_y - clamped > 0.5 {
+                    let target_grew = max_y > self.last_target_max_y + 0.5;
+                    if target_grew || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                        self.record_target(max_y);
+                        return (true, SeekAction::snap(max_y));
+                    }
+                }
+                (true, SeekAction::settle(BOTTOM_SEEK_SETTLE_MS))
+            }
+            BottomSeek::Animate => {
+                let content_stable = prev_ch > 0.5 && (ch - prev_ch).abs() < 0.5;
+                if y < prev_y - 0.5 && y < max_y - 1.0 && content_stable {
+                    self.seek = BottomSeek::Idle;
+                    return (false, SeekAction::cancel_timer());
+                }
+                if effective_vh > 0.5 && max_y > self.last_target_max_y + 4.0 {
+                    self.record_target(max_y);
+                    return (true, SeekAction::animate());
+                }
+                (true, SeekAction::none())
+            }
+        }
+    }
+
+    pub(super) fn on_scroll_drag_start(&mut self, follow_tail: bool) -> (bool, SeekAction) {
+        self.dragging = true;
+        let was_seeking = self.seek != BottomSeek::Idle;
+        self.seek = BottomSeek::Idle;
+        let next = if was_seeking && can_scroll_down(self.actual_y, self.content_h, self.viewport_h) {
+            false
+        } else {
+            follow_tail
+        };
+        (next, SeekAction::cancel_timer())
+    }
+
+    pub(super) fn on_scroll_drag_end(&mut self) {
+        self.dragging = false;
+    }
+
+    pub(super) fn on_scroll_end(&mut self, y: f32) -> SeekAction {
+        self.dragging = false;
+        self.actual_y = y;
+        if self.seek != BottomSeek::Animate {
+            return SeekAction::none();
+        }
+        let clamped = y.max(0.0);
+        let max_y = if self.viewport_h > 0.5 {
+            (self.content_h - self.viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        if self.viewport_h > 0.5 && max_y - clamped > SCROLL_DOWN_THRESHOLD {
+            if (max_y - self.last_target_max_y).abs() >= 0.5 || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                self.record_target(max_y);
+                return SeekAction::animate();
+            }
+        }
+        // Arrived at the current bottom: keep a brief Snap settle window so any
+        // newly unculled bottom content that finishes measuring right after
+        // landing snaps cleanly to the final bottom.
+        self.seek = BottomSeek::Snap;
+        self.reissues = 0;
+        if self.viewport_h > 0.5 && max_y - clamped > 0.5 {
+            self.record_target(max_y);
+            return SeekAction::snap(max_y);
+        }
+        SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+    }
+
+    pub(super) fn start_animate_to_bottom(&mut self) -> SeekAction {
+        self.dragging = false;
+        self.seek = BottomSeek::Animate;
+        let max_y = if self.viewport_h > 0.5 {
+            (self.content_h - self.viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        self.last_target_max_y = max_y;
+        self.reissues = 1;
+        SeekAction::animate()
+    }
+
+    pub(super) fn cancel(&mut self) -> SeekAction {
+        self.seek = BottomSeek::Idle;
+        self.dragging = false;
+        SeekAction::cancel_timer()
+    }
+
+    pub(super) fn on_settle_timeout(&mut self) -> SeekAction {
+        if self.seek == BottomSeek::Idle || self.dragging {
+            return SeekAction::none();
+        }
+        let max_y = if self.viewport_h > 0.5 {
+            (self.content_h - self.viewport_h).max(0.0)
+        } else {
+            0.0
+        };
+        let clamped = self.actual_y.max(0.0);
+        if self.viewport_h > 0.5 && max_y - clamped > 0.5 {
+            let target_grew = max_y > self.last_target_max_y + 0.5;
+            if target_grew || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                self.seek = BottomSeek::Snap;
+                self.record_target(max_y);
+                return SeekAction::snap(max_y);
+            }
+        }
+        self.seek = BottomSeek::Idle;
+        SeekAction::none()
+    }
+}
+
+pub(super) fn apply_tail_seek_action(
+    action: SeekAction,
+    scroll_ref: ElementRef,
+    scroll_y: Signal<f32>,
+    tail_state: &Rc<RefCell<TailSeekState>>,
+    seek_gen: &Rc<Cell<u64>>,
+    alive: &Rc<Cell<bool>>,
+) {
+    if let Some(y) = action.optimistic_y {
+        if (scroll_y.get_untracked() - y).abs() >= 0.5 {
+            scroll_y.set(y);
+        }
+    }
+    match action.cmd {
+        ScrollCmd::None => {}
+        ScrollCmd::SnapToEnd => scroll_ref.scroll_to_end(false),
+        ScrollCmd::AnimateToEnd => scroll_ref.scroll_to_end(true),
+    }
+    if action.cancel_timer {
+        seek_gen.set(seek_gen.get().wrapping_add(1));
+    }
+    if let Some(ms) = action.arm_settle_ms {
+        let token = seek_gen.get().wrapping_add(1);
+        seek_gen.set(token);
+        let tail_state = tail_state.clone();
+        let seek_gen = seek_gen.clone();
+        let alive = alive.clone();
+        spawn(async move {
+            timer(Duration::from_millis(ms)).await;
+            if !alive.get() || seek_gen.get() != token {
+                return;
+            }
+            let next = tail_state.borrow_mut().on_settle_timeout();
+            apply_tail_seek_action(next, scroll_ref, scroll_y, &tail_state, &seek_gen, &alive);
+        });
+    }
+}
+
+pub(super) const STICKY_TOP: f32 = 8.0;
+pub(super) const STICKY_MAX_HEIGHT: f32 = 64.0;
+
+/// Returns whether the last user prompt (at `prompt_y`, height `prompt_h` inside
+/// the scroll content) has scrolled past the top sticky zone and should float.
+pub(super) fn should_float_prompt(scroll_y: f32, prompt_y: f32, prompt_h: f32) -> bool {
+    if prompt_h <= 0.0 || scroll_y <= 0.5 {
+        return false;
+    }
+    let trigger_y = (prompt_y + (prompt_h - STICKY_MAX_HEIGHT).max(0.0) - STICKY_TOP).max(1.0);
+    scroll_y >= trigger_y
+}
+
+pub(super) fn sticky_prompt_overlay(
+    shell: Shell,
+    sticky: Memo<Option<(u64, Signal<String>, Signal<Vec<Attachment>>)>>,
+    user_bounds: Signal<HashMap<u64, (f32, f32)>>,
+    scroll_ref: ElementRef,
+    follow_tail: Rc<Cell<bool>>,
+    on_cancel_seek: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let size = move || shell.font_size_tracked();
+    dynamic(move || {
+        let Some((key, body, attachments)) = sticky.get() else {
+            return None;
+        };
+        let has_text = !body.with(String::is_empty);
+        let has_attachments = attachments.with(|list| list.iter().any(Attachment::shows_in_strip));
+        if !has_text && !has_attachments {
+            return None;
+        }
+        let follow = follow_tail.clone();
+        let cancel_seek = on_cancel_seek.clone();
+        let jump_to_prompt = Rc::new(move || {
+            follow.set(false);
+            cancel_seek();
+            if let Some((y, _)) = user_bounds.with_untracked(|m| m.get(&key).copied()) {
+                scroll_ref.scroll_to(point(px(0.0), px((y - 16.0).max(0.0))), true);
+            }
+        });
+        let content: AnyElement = if has_text {
+            let jump = jump_to_prompt.clone();
+            dynamic(move || {
+                let t = body.get();
+                if t.is_empty() {
+                    return None;
+                }
+                let links = attachments.with(|list| link_tags_from_attachments(list));
+                let jump_click = jump.clone();
+                let parts = parse_semantic_parts(&t, false);
+                let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
+                if !has_blocks {
+                    return Some(
+                        view()
+                            .max_w(px(520.0))
+                            .rounded(px(RADIUS))
+                            .px(px(14.0))
+                            .py_2()
+                            .bg_linear_to_br()
+                            .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
+                            .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
+                            .border_1()
+                            .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.14))
+                            .shadow_lg()
+                            .cursor_pointer()
+                            .on_press(move || jump_click())
+                            .child(paint_tagged_text(&t, size(), Some(size() * 1.65), Some(2), &links, None))
+                            .into_element(),
+                    );
+                }
+                let mut col = view()
+                    .max_w(px(520.0))
+                    .items_end()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .on_press(move || jump_click());
+                for part in parts.into_iter().take(2) {
+                    match part {
+                        ComposerPart::Text(txt) => {
+                            let trimmed = txt.trim();
+                            if !trimmed.is_empty() {
+                                col = col.child(
+                                    view()
+                                        .max_w(px(520.0))
+                                        .rounded(px(RADIUS))
+                                        .px(px(14.0))
+                                        .py_2()
+                                        .bg_linear_to_br()
+                                        .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
+                                        .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
+                                        .shadow_lg()
+                                        .child(paint_tagged_text(
+                                            trimmed,
+                                            size(),
+                                            Some(size() * 1.65),
+                                            Some(1),
+                                            &links,
+                                            None,
+                                        )),
+                                );
+                            }
+                        }
+                        ComposerPart::Block { tag, content } => {
+                            col = col.child(semantic_text_card(tag, content, size(), Some(1), &links, None).shadow_lg());
+                        }
+                    }
+                }
+                Some(col.into_element())
+            })
+            .into_element()
+        } else {
+            let jump = jump_to_prompt.clone();
+            attachment_strip(attachments, None)
+                .cursor_pointer()
+                .on_press(move || jump())
+                .into_element()
+        };
+        Some(
+            view()
+                .absolute()
+                .top(px(STICKY_TOP))
+                .left_0()
+                .right_0()
+                .items_center()
+                .pointer_events(PointerEvents::BoxNone)
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(720.0))
+                        .px_4()
+                        .items_end()
+                        .pointer_events(PointerEvents::BoxNone)
+                        .child(content),
+                ),
+        )
+    })
+}
+
+/// Floating circular down-arrow button centered horizontally at the bottom of
+/// the chat viewport (just above the chat input) whenever there is remaining
+/// space to scroll down.
+pub(super) fn scroll_to_bottom_overlay(
+    show: Memo<bool>,
+    on_press_bottom: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    when(move || show.get(), move || {
+        let on_press_bottom = on_press_bottom.clone();
+        view()
+            .absolute()
+            .bottom(px(8.0))
+            .left_0()
+            .right_0()
+            .items_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
+                view()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.08))).opacity(0.92))
+                    .border_1()
+                    .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.16))
+                    .shadow_lg()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff24)))
+                    .on_press(move || on_press_bottom())
+                    .child(
+                        svg(ImageSrc::svg_markup(SCROLL_DOWN_ARROW_SVG))
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .text_color(rgb(FG)),
+                    ),
+            )
+    })
+}
+
+

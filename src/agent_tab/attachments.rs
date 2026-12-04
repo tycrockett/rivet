@@ -1,0 +1,1161 @@
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Attachment {
+    pub(super) id: u64,
+    pub(super) tag: String,
+    pub(super) kind: AttachmentKind,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) enum AttachmentKind {
+    Image {
+        preview_url: String,
+        mime_type: String,
+        data: String,
+    },
+    Note {
+        name: String,
+        content: String,
+    },
+    Link {
+        url: String,
+    },
+}
+
+impl Attachment {
+    pub(super) fn shows_in_strip(&self) -> bool {
+        !matches!(self.kind, AttachmentKind::Link { .. })
+    }
+}
+
+pub(super) fn link_tags_from_attachments(attachments: &[Attachment]) -> Vec<(String, String)> {
+    attachments
+        .iter()
+        .filter_map(|a| match &a.kind {
+            AttachmentKind::Link { url } => Some((a.tag.clone(), url.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn serialize_attachments(attachments: &[Attachment]) -> Option<serde_json::Value> {
+    if attachments.is_empty() {
+        return None;
+    }
+    serde_json::to_value(attachments).ok()
+}
+
+pub(super) fn deserialize_attachments(value: Option<serde_json::Value>) -> Vec<Attachment> {
+    value
+        .and_then(|v| serde_json::from_value::<Vec<Attachment>>(v).ok())
+        .unwrap_or_default()
+}
+
+
+/// Horizontal row of 40×40px rounded attachment squares (images fill the square;
+/// Rivet notes show a centered note icon). When `on_remove` is `Some` (composer),
+/// tiles are left-aligned inside a padded row with a compact `×` corner button;
+/// when `None` (sent prompt), tiles are right-aligned below the user bubble.
+pub(super) fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: Option<Rc<dyn Fn(u64)>>) -> View {
+    let strip = if on_remove.is_some() {
+        view().w_full().flex_row().flex_wrap().gap_2().px_2()
+    } else {
+        view().max_w(px(520.0)).flex_row().flex_wrap().justify_end().gap_2()
+    };
+    strip
+        .child(each(
+            move || attachments.with(|list| list.iter().filter(|a| a.shows_in_strip()).cloned().collect::<Vec<_>>()),
+            |a| a.id,
+            move |item, _| {
+                let att = item.get_untracked();
+                let att_id = att.id;
+                let remove_cb = on_remove.clone();
+                let mut tile = view()
+                    .relative()
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .rounded(px(8.0))
+                    .overflow_hidden();
+                tile = match att.kind {
+                    AttachmentKind::Image { preview_url, .. } => tile.child(
+                        image(preview_url)
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .object_fit(ResizeMode::Cover),
+                    ),
+                    AttachmentKind::Note { .. } => tile
+                        .bg(move || panel())
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg(ImageSrc::svg_markup(icons::NOTE_SVG))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                        ),
+                    AttachmentKind::Link { .. } => tile,
+                };
+                if let Some(cb) = remove_cb {
+                    tile = tile.child(
+                        view()
+                            .absolute()
+                            .top(px(2.0))
+                            .right(px(2.0))
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgba(0x000000bf))
+                            .hover(|s| s.bg(rgba(0x000000e6)))
+                            .cursor_pointer()
+                            .on_press(move || cb(att_id))
+                            .child(text("×").text_size(px(9.0)).font_weight(FontWeight::BOLD).text_color(rgb(FG))),
+                    );
+                }
+                tile
+            },
+        ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommandSpanTone {
+    Harness,
+    Rivet,
+    WalkSkip,
+    WalkPlan,
+    WalkEnd,
+}
+
+/// Byte range of a leading command token, the harness's `/command` or Rivet's
+/// own `@rivet/command`, and whether it is Rivet's.
+#[cfg(test)]
+pub(super) fn leading_command_span(body: &str) -> Option<(usize, usize, bool)> {
+    leading_command_span_in(body, false).map(|(s, e, tone)| (s, e, tone != CommandSpanTone::Harness))
+}
+
+/// Byte range and visual tone of a leading command token in `body`.
+/// In `@rivet/q` walk mode, also recognizes the short `@q`, `@skip`, `@next`,
+/// `@plan`, and `@end` prefixes.
+pub(super) fn leading_command_span_in(body: &str, in_walk: bool) -> Option<(usize, usize, CommandSpanTone)> {
+    let lead = body.len() - body.trim_start_matches([' ', '\t']).len();
+    let token = &body[lead..];
+    if in_walk {
+        if let Some(after_q) = token.strip_prefix("@q").or_else(|| token.strip_prefix("@Q")) {
+            if after_q.is_empty() || after_q.starts_with(char::is_whitespace) {
+                return Some((lead, lead + 2, CommandSpanTone::Rivet));
+            }
+        }
+        let word_end = token.find(char::is_whitespace).unwrap_or(token.len());
+        let word = &token[..word_end];
+        if token[word_end..].trim().is_empty() {
+            if word.eq_ignore_ascii_case("@skip") || word.eq_ignore_ascii_case("@next") {
+                return Some((lead, lead + word_end, CommandSpanTone::WalkSkip));
+            }
+            if word.eq_ignore_ascii_case("@plan") {
+                return Some((lead, lead + word_end, CommandSpanTone::WalkPlan));
+            }
+            if word.eq_ignore_ascii_case("@end") {
+                return Some((lead, lead + word_end, CommandSpanTone::WalkEnd));
+            }
+        }
+    }
+    let (prefix_len, rest, tone) = match token.strip_prefix('/') {
+        Some(rest) => (1, rest, CommandSpanTone::Harness),
+        None => (RIVET_COMMAND_PREFIX.len(), strip_rivet_prefix(token)?, CommandSpanTone::Rivet),
+    };
+    let cmd_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (cmd_len > 0).then_some((lead, lead + prefix_len + cmd_len, tone))
+}
+
+/// Paints a user message with `[Image #N]`, `[Note: ...]`, and inline link chip
+/// (`[↗ ...]`) tags styled as subtle themed pills. Pass `line_height: None` in
+/// the composer backdrop so it matches multiline `input()`'s natural line
+/// metrics on macOS.
+pub(super) fn paint_tagged_text(
+    body: &str,
+    font_size: f32,
+    line_height: Option<f32>,
+    max_lines: Option<u32>,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+) -> AnyElement {
+    paint_tagged_text_in(body, font_size, line_height, max_lines, links, on_open_link, false)
+}
+
+pub(super) fn paint_tagged_text_in(
+    body: &str,
+    font_size: f32,
+    line_height: Option<f32>,
+    max_lines: Option<u32>,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+    in_walk: bool,
+) -> AnyElement {
+    let v = theme::current().vars;
+    let mut out = text("")
+        .font_family(terminals::font_family())
+        .text_size(px(font_size))
+        .text_color(rgb(FG));
+    if let Some(lh) = line_height {
+        out = out.line_height(px(lh));
+    }
+    if let Some(lines) = max_lines {
+        out = out.number_of_lines(lines);
+    }
+    let mut pos = 0;
+    // Highlight a leading command token in the composer and sent user bubbles:
+    // the harness's `/command` in accent, Rivet's `@rivet/command` / walk `@q` in info,
+    // and walk `@skip` / `@next` in warning.
+    if let Some((lead, end, tone)) = leading_command_span_in(body, in_walk) {
+        if lead > 0 {
+            out = out.child(body[..lead].to_owned());
+        }
+        let c = match tone {
+            CommandSpanTone::Harness => rgb(v.accent),
+            CommandSpanTone::Rivet => rgb(v.info),
+            CommandSpanTone::WalkSkip => warning(),
+            CommandSpanTone::WalkPlan => success(),
+            CommandSpanTone::WalkEnd => muted(),
+        };
+        out = out.child(
+            text(body[lead..end].to_owned())
+                .text_color(c)
+                .font_weight(FontWeight::MEDIUM)
+                .bg(Rgba { a: 0.20, ..c })
+                .rounded(px(5.0)),
+        );
+        pos = end;
+    }
+    while let Some(rel) = body[pos..].find('[') {
+        let start = pos + rel;
+        if let Some(close) = body[start + 1..].find(']') {
+            let end = start + 1 + close + 1;
+            let tok = &body[start..end];
+            let link_url = links
+                .iter()
+                .find(|(tag, _)| tag == tok)
+                .map(|(_, url)| url.as_str());
+            let pill_tone = if tok.starts_with("[Image #") {
+                Some((v.info, 0.24_f32))
+            } else if tok.starts_with("[Note: ") {
+                Some((v.accent, 0.24_f32))
+            } else if link_url.is_some() {
+                Some((v.info, 0.20_f32))
+            } else {
+                None
+            };
+            if let Some((hex, alpha)) = pill_tone {
+                if start > pos {
+                    out = out.child(body[pos..start].to_owned());
+                }
+                let c = rgb(hex);
+                let mut pill = text(tok.to_owned())
+                    .text_color(c)
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(Rgba { a: alpha, ..c })
+                    .rounded(px(5.0));
+                if let (Some(url), Some(open)) = (link_url, on_open_link) {
+                    let open = open.clone();
+                    let target = url.to_owned();
+                    let tip = url.to_owned();
+                    pill = pill
+                        .cursor_pointer()
+                        .tooltip(
+                            view()
+                                .max_w(px(420.0))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(move || Hsla::from(rgb(theme::current().vars.border)))
+                                .bg(move || Hsla::from(rgb(theme::current().vars.bg_widget)))
+                                .child(
+                                    text(tip)
+                                        .text_size(px(11.0))
+                                        .text_color(move || Hsla::from(rgb(theme::current().vars.fg))),
+                                )
+                                .into_element(),
+                        )
+                        .on_press(move || open(target.clone()));
+                }
+                out = out.child(pill);
+                pos = end;
+                continue;
+            }
+        }
+        out = out.child(body[pos..=start].to_owned());
+        pos = start + 1;
+    }
+    if pos < body.len() {
+        out = out.child(body[pos..].to_owned());
+    }
+    out.into_element()
+}
+
+pub(super) async fn handle_paste(live: &LiveAgent, active: Option<ActiveInput>) {
+    if let Some(img) = clipboard_image().await {
+        if let Some((mime, data)) = parse_data_uri(&img.url) {
+            attach_image(live, active.as_ref(), img.url, mime, data);
+            return;
+        }
+    }
+    let files = clipboard_files().await;
+    let mut attached_any = false;
+    for uri in files {
+        if attach_image_file_uri(live, active.as_ref(), &uri) {
+            attached_any = true;
+        }
+    }
+    if attached_any {
+        return;
+    }
+    let pasted = clipboard_string().await;
+    if !pasted.is_empty() {
+        paste_text_into_composer(live, active.as_ref(), &pasted);
+    }
+}
+
+pub(super) fn paste_text_into_composer(live: &LiveAgent, active: Option<&ActiveInput>, pasted: &str) {
+    if let Some(url) = standalone_url(pasted) {
+        let tag = register_link_attachment(live, url);
+        if let Some(inp) = active {
+            let sel = inp.selection.get_untracked();
+            let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
+            let mut new_pos = start;
+            inp.text.update(|d| {
+                let a = byte_of(d, start).min(d.len());
+                let b = byte_of(d, end).min(d.len());
+                let add_space = d[b..].is_empty()
+                    && !d[..a].ends_with(|c: char| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''));
+                let insert = if add_space { format!("{tag} ") } else { tag.clone() };
+                d.replace_range(a..b, &insert);
+                new_pos = start + insert.encode_utf16().count();
+            });
+            inp.selection.set((new_pos, new_pos));
+            inp.force_sel.set((new_pos as u32, new_pos as u32));
+        } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+            trailing.update(|d| insert_tag_at_end(d, &tag));
+        }
+        prune_removed_tags(live);
+        return;
+    }
+    let (chipified, _) = chipify_links_in_text(live, pasted);
+    if let Some(inp) = active {
+        let sel = inp.selection.get_untracked();
+        insert_text_at_selection(inp.text, sel, inp.selection, inp.force_sel, &chipified);
+    } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+        trailing.update(|d| d.push_str(&chipified));
+    }
+    prune_removed_tags(live);
+}
+
+pub(super) fn apply_link_aware_text_change(
+    live: &LiveAgent,
+    text_sig: Signal<String>,
+    selection: Signal<(usize, usize)>,
+    force_sel: Signal<(u32, u32)>,
+    prev: &str,
+    next: &str,
+    sel_before: (usize, usize),
+) {
+    let caret_before = (sel_before.0 == sel_before.1).then(|| byte_of(prev, sel_before.0));
+    if let Some(caret) = caret_before {
+        let deleted = live
+            .attachments
+            .with_untracked(|list| detect_atomic_link_delete(prev, next, Some(caret), list));
+        if let Some((rewritten, new_caret)) = deleted {
+            let pos = utf16_of(&rewritten, new_caret);
+            text_sig.set(rewritten);
+            selection.set((pos as usize, pos as usize));
+            force_sel.set((pos, pos));
+            prune_removed_tags(live);
+            return;
+        }
+    }
+    if let Some(trigger) = detect_typed_link_trigger(prev, next, caret_before) {
+        let tag = register_link_attachment(live, &trigger.url);
+        let rewritten = format!("{}{}{}", &next[..trigger.url_start], tag, &next[trigger.url_end..]);
+        let new_caret = trigger.url_start + tag.len() + (trigger.caret_after_ws - trigger.url_end);
+        let pos = utf16_of(&rewritten, new_caret);
+        text_sig.set(rewritten);
+        selection.set((pos as usize, pos as usize));
+        force_sel.set((pos, pos));
+        prune_removed_tags(live);
+        return;
+    }
+    if let Some((ins_start, ins_end)) = detect_pasted_links_edit(prev, next) {
+        let inserted = &next[ins_start..ins_end];
+        let (chipified, changed) = if let Some(url) = standalone_url(inserted) {
+            let tag = register_link_attachment(live, url);
+            let before = &next[..ins_start];
+            let after = &next[ins_end..];
+            let add_space =
+                after.is_empty() && !before.ends_with(|c: char| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''));
+            let snippet = if add_space { format!("{tag} ") } else { tag };
+            (snippet, true)
+        } else {
+            chipify_links_in_text(live, inserted)
+        };
+        if changed {
+            let rewritten = format!("{}{}{}", &next[..ins_start], chipified, &next[ins_end..]);
+            let new_caret = ins_start + chipified.len();
+            let pos = utf16_of(&rewritten, new_caret);
+            text_sig.set(rewritten);
+            selection.set((pos as usize, pos as usize));
+            force_sel.set((pos, pos));
+            prune_removed_tags(live);
+            return;
+        }
+    }
+    text_sig.set(next.to_owned());
+    prune_removed_tags(live);
+}
+
+pub(super) fn attach_image(
+    live: &LiveAgent,
+    active: Option<&ActiveInput>,
+    preview_url: String,
+    mime_type: String,
+    data: String,
+) {
+    let num = live.next_image_num.get();
+    live.next_image_num.set(num + 1);
+    let tag = format!("[Image #{num}]");
+    live.attachments.update(|list| {
+        list.push(Attachment {
+            id: next_key(),
+            tag: tag.clone(),
+            kind: AttachmentKind::Image { preview_url, mime_type, data },
+        });
+    });
+    let snippet = format!("{tag} ");
+    if let Some(inp) = active {
+        let sel = inp.selection.get_untracked();
+        insert_text_at_selection(inp.text, sel, inp.selection, inp.force_sel, &snippet);
+    } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+        trailing.update(|d| insert_tag_at_end(d, &tag));
+    }
+}
+
+pub(super) fn attach_image_file_uri(live: &LiveAgent, active: Option<&ActiveInput>, uri: &str) -> bool {
+    let path_str = uri.strip_prefix("file://").unwrap_or(uri);
+    let decoded = percent_decode(path_str);
+    let Ok(bytes) = std::fs::read(&decoded) else { return false };
+    let Some(mime) = nsh_clip::image_mime(&bytes) else { return false };
+    let preview_url = nsh_clip::data_uri(mime, &bytes);
+    let Some((mime_owned, data)) = parse_data_uri(&preview_url) else { return false };
+    let num = live.next_image_num.get();
+    live.next_image_num.set(num + 1);
+    let tag = format!("[Image #{num}]");
+    live.attachments.update(|list| {
+        list.push(Attachment {
+            id: next_key(),
+            tag: tag.clone(),
+            kind: AttachmentKind::Image { preview_url, mime_type: mime_owned, data },
+        });
+    });
+    if let Some(inp) = active {
+        let sel = inp.selection.get_untracked();
+        let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
+        let mut new_pos = start;
+        inp.text.update(|d| {
+            let a = byte_of(d, start).min(d.len());
+            let b = byte_of(d, end).min(d.len());
+            let lead = if a > 0 && !d[..a].ends_with(char::is_whitespace) { " " } else { "" };
+            let insert = format!("{lead}{tag} ");
+            d.replace_range(a..b, &insert);
+            new_pos = start + insert.encode_utf16().count();
+        });
+        inp.selection.set((new_pos, new_pos));
+        inp.force_sel.set((new_pos as u32, new_pos as u32));
+    } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+        trailing.update(|d| insert_tag_at_end(d, &tag));
+    }
+    true
+}
+
+pub(super) fn insert_text_at_selection(
+    target: Signal<String>,
+    sel: (usize, usize),
+    selection: Signal<(usize, usize)>,
+    force_sel: Signal<(u32, u32)>,
+    insert: &str,
+) {
+    let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    let mut new_pos = start;
+    target.update(|d| {
+        let a = byte_of(d, start).min(d.len());
+        let b = byte_of(d, end).min(d.len());
+        d.replace_range(a..b, insert);
+        new_pos = start + insert.encode_utf16().count();
+    });
+    selection.set((new_pos, new_pos));
+    force_sel.set((new_pos as u32, new_pos as u32));
+}
+
+pub(super) fn insert_tag_at_end(draft: &mut String, tag: &str) {
+    if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
+        draft.push(' ');
+    }
+    draft.push_str(tag);
+    draft.push(' ');
+}
+
+pub(super) fn remove_attachment(live: &LiveAgent, att_id: u64) {
+    let mut removed_tag = None;
+    live.attachments.update(|list| {
+        if let Some(pos) = list.iter().position(|a| a.id == att_id) {
+            removed_tag = Some(list.remove(pos).tag);
+        }
+    });
+    if let Some(tag) = removed_tag {
+        live.composer_segments.with_untracked(|segs| {
+            for seg in segs {
+                let sig = seg.text_signal();
+                if sig.with_untracked(|d| d.contains(&tag)) {
+                    sig.update(|d| remove_tag_from_draft(d, &tag));
+                }
+            }
+        });
+    }
+}
+
+pub(super) fn prune_removed_tags(live: &LiveAgent) {
+    let stale = live
+        .attachments
+        .with_untracked(|list| list.iter().any(|a| !composer_contains_untracked(live, &a.tag)));
+    if stale {
+        live.attachments
+            .update(|list| list.retain(|a| composer_contains_untracked(live, &a.tag)));
+    }
+}
+
+pub(super) fn remove_tag_from_draft(draft: &mut String, tag: &str) {
+    if let Some(at) = draft.find(tag) {
+        let mut end = at + tag.len();
+        if draft[end..].starts_with(' ') {
+            end += 1;
+        }
+        let mut start = at;
+        if start > 0 && end == draft.len() && draft[..start].ends_with(' ') {
+            start -= 1;
+        }
+        draft.replace_range(start..end, "");
+    }
+}
+
+pub(super) fn parse_data_uri(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    (!mime.is_empty() && !data.is_empty()).then(|| (mime.to_owned(), data.to_owned()))
+}
+
+pub(super) fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TypedLinkTrigger {
+    pub(super) url_start: usize,
+    pub(super) url_end: usize,
+    pub(super) url: String,
+    pub(super) caret_after_ws: usize,
+}
+
+pub(super) fn has_http_scheme_prefix(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://") {
+        Some(8)
+    } else if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+pub(super) fn contains_http_scheme(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 7 <= bytes.len() {
+        if (bytes[i] == b'h' || bytes[i] == b'H') && has_http_scheme_prefix(&s[i..]).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(super) fn is_url_stop_char(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '\\' | '^')
+}
+
+pub(super) fn is_valid_url_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host_port.is_empty() {
+        return false;
+    }
+    let host = if host_port.starts_with('[') {
+        let Some(end) = host_port.find(']') else {
+            return false;
+        };
+        let rest = &host_port[end + 1..];
+        if !rest.is_empty() {
+            let Some(port) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        &host_port[1..end]
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, port)) if !h.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            Some((_, _)) => return false,
+            None => host_port,
+        }
+    };
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.bytes().any(|b| b.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
+}
+
+/// Scans an `http://` or `https://` URL starting at `start` in `s`, trimming
+/// trailing sentence punctuation and unmatched closing brackets/parens.
+/// Returns the end byte offset in `s` when valid.
+pub(super) fn extract_url_end(s: &str, start: usize) -> Option<usize> {
+    let slice = &s[start..];
+    let scheme_len = has_http_scheme_prefix(slice)?;
+    let mut rel_end = scheme_len;
+    for (i, c) in slice[scheme_len..].char_indices() {
+        if is_url_stop_char(c) {
+            break;
+        }
+        rel_end = scheme_len + i + c.len_utf8();
+    }
+    let mut cand = &slice[..rel_end];
+    loop {
+        let before = cand.len();
+        cand = cand.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+        if cand.ends_with(')') {
+            let opens = cand.bytes().filter(|&b| b == b'(').count();
+            let closes = cand.bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                cand = &cand[..cand.len() - 1];
+            }
+        }
+        if cand.ends_with(']') {
+            let opens = cand.bytes().filter(|&b| b == b'[').count();
+            let closes = cand.bytes().filter(|&b| b == b']').count();
+            if closes > opens {
+                cand = &cand[..cand.len() - 1];
+            }
+        }
+        if cand.len() == before {
+            break;
+        }
+    }
+    if cand.len() <= scheme_len {
+        return None;
+    }
+    let after_scheme = &cand[scheme_len..];
+    let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    if !is_valid_url_authority(&after_scheme[..auth_end]) {
+        return None;
+    }
+    Some(start + cand.len())
+}
+
+/// Returns the trimmed URL when `s` consists solely of a single standalone `http(s)://` URL.
+pub(super) fn standalone_url(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    let end = extract_url_end(trimmed, 0)?;
+    (end == trimmed.len()).then_some(trimmed)
+}
+
+pub(super) fn is_url_preceding_boundary(s: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    if s[..start].ends_with("](") {
+        return false;
+    }
+    let Some(prev) = s[..start].chars().next_back() else {
+        return true;
+    };
+    prev.is_whitespace() || matches!(prev, '(' | '[' | '<' | '"' | '\'' | ',' | ';' | ':')
+}
+
+/// Finds non-overlapping `http(s)://` URL byte ranges in `s`, skipping fenced
+/// code blocks, inline backtick spans, and Markdown inline links (`](url)`).
+pub(super) fn find_urls_in_text(s: &str) -> Vec<(usize, usize)> {
+    if !contains_http_scheme(s) {
+        return Vec::new();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let after_open = i + ticks;
+            let fence = &s[i..after_open];
+            if let Some(rel_close) = s[after_open..].find(fence) {
+                i = after_open + rel_close + ticks;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if (bytes[i] == b'h' || bytes[i] == b'H')
+            && has_http_scheme_prefix(&s[i..]).is_some()
+            && is_url_preceding_boundary(s, i)
+        {
+            if let Some(end) = extract_url_end(s, i) {
+                out.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(super) fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".into();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Formats a compact, readable inline chip label for an `http(s)://` URL.
+pub(super) fn format_link_chip_label(url: &str) -> String {
+    const MAX_LABEL: usize = 32;
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return truncate_chars_ellipsis(url, MAX_LABEL);
+    };
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let is_http = scheme.eq_ignore_ascii_case("http");
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = (&rest[..auth_end], &rest[auth_end..]);
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (raw_host, port) = if host_port.starts_with('[') {
+        if let Some(close) = host_port.find(']') {
+            let p = host_port[close + 1..].strip_prefix(':');
+            (&host_port[..=close], p)
+        } else {
+            (host_port, None)
+        }
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
+            _ => (host_port, None),
+        }
+    };
+    let host_lower = raw_host.to_ascii_lowercase();
+    let host = host_lower.strip_prefix("www.").unwrap_or(&host_lower);
+    let keep_port = port.filter(|&p| !((is_http && p == "80") || (is_https && p == "443")));
+    let host_display = match keep_port {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    };
+
+    // GitHub PRs: `https://github.com/org/repo/pull/42...` -> `PR #42`
+    if let Some(at) = path.find("/pull/") {
+        let after = &path[at + 6..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        let rest_after = &after[digits.len()..];
+        if !digits.is_empty() && (rest_after.is_empty() || rest_after.starts_with('/')) {
+            return format!("PR #{digits}");
+        }
+    }
+
+    // GitHub Issues: `https://github.com/org/repo/issues/42...` -> `Issue #42`
+    if (host == "github.com" || host.starts_with("github.")) && path.contains("/issues/") {
+        if let Some(at) = path.find("/issues/") {
+            let after = &path[at + 8..];
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            let rest_after = &after[digits.len()..];
+            if !digits.is_empty() && (rest_after.is_empty() || rest_after.starts_with('/')) {
+                return format!("Issue #{digits}");
+            }
+        }
+    }
+
+    // Linear Issues: `https://linear.app/<ws>/issue/ENG-42/...` -> `ENG-42`
+    if host == "linear.app" {
+        if let Some(at) = path.find("/issue/") {
+            let after = &path[at + 7..];
+            let key = after.split('/').next().unwrap_or("");
+            if let Some((prefix, num)) = key.split_once('-') {
+                if !prefix.is_empty()
+                    && prefix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !num.is_empty()
+                    && num.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return key.to_ascii_uppercase();
+                }
+            }
+        }
+    }
+
+    let trimmed_path = path.trim_end_matches('/');
+    let raw_label = if trimmed_path.is_empty() {
+        host_display
+    } else if host_display.chars().count() + trimmed_path.chars().count() <= MAX_LABEL {
+        format!("{host_display}{trimmed_path}")
+    } else {
+        let segs: Vec<&str> = trimmed_path.split('/').filter(|s| !s.is_empty()).collect();
+        match segs.as_slice() {
+            [] => host_display,
+            [only] => format!("{host_display}/{only}"),
+            [.., last] => format!("{host_display}/…/{last}"),
+        }
+    };
+    let clean: String = raw_label
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '\n' | '\r' | '\t'))
+        .collect();
+    truncate_chars_ellipsis(&clean, MAX_LABEL)
+}
+
+/// Registers (or reuses) an `AttachmentKind::Link` for `url` and returns its
+/// unique inline chip token (e.g. `[↗ PR #42]` or `[↗ docs.rs/…/text]`).
+pub(super) fn register_link_attachment(live: &LiveAgent, url: &str) -> String {
+    let mut assigned = String::new();
+    live.attachments.update(|list| {
+        if let Some(existing) = list.iter().find(|a| matches!(&a.kind, AttachmentKind::Link { url: u } if u == url)) {
+            assigned = existing.tag.clone();
+            return;
+        }
+        let base_label = format_link_chip_label(url);
+        let mut candidate = format!("[↗ {base_label}]");
+        let mut suffix = 2_u32;
+        while list.iter().any(|a| a.tag == candidate) {
+            candidate = format!("[↗ {base_label} #{suffix}]");
+            suffix += 1;
+        }
+        assigned = candidate.clone();
+        list.push(Attachment {
+            id: next_key(),
+            tag: candidate,
+            kind: AttachmentKind::Link { url: url.to_owned() },
+        });
+    });
+    assigned
+}
+
+/// Replaces all eligible `http(s)://` URLs in `text` with registered link chip
+/// tokens. Returns `(transformed, changed)`.
+pub(super) fn chipify_links_in_text(live: &LiveAgent, text: &str) -> (String, bool) {
+    let spans = find_urls_in_text(text);
+    if spans.is_empty() {
+        return (text.to_owned(), false);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for (start, end) in spans {
+        out.push_str(&text[pos..start]);
+        let tag = register_link_attachment(live, &text[start..end]);
+        out.push_str(&tag);
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    (out, true)
+}
+
+/// Detects when typing whitespace (` `, `\n`, or `\t`) immediately after an
+/// `http(s)://` URL should convert that URL into an inline link chip.
+pub(super) fn detect_typed_link_trigger(prev: &str, next: &str, caret_before: Option<usize>) -> Option<TypedLinkTrigger> {
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    if prefix + suffix > next.len() {
+        return None;
+    }
+    let inserted = &next[prefix..next.len() - suffix];
+    if !matches!(inserted, " " | "\n" | "\t") {
+        return None;
+    }
+    let ws_byte = inserted.as_bytes()[0];
+    let mut ws_pos = prefix;
+    if let Some(c) = caret_before {
+        let mut run_start = prefix;
+        while run_start > 0 && next.as_bytes()[run_start - 1] == ws_byte {
+            run_start -= 1;
+        }
+        if c >= run_start && c <= prefix {
+            ws_pos = c;
+        }
+    }
+    let head = &next[..ws_pos];
+    let token_start = head
+        .rfind(char::is_whitespace)
+        .map_or(0, |i| i + head[i..].chars().next().map_or(1, char::len_utf8));
+    let token = &head[token_start..];
+    if token.is_empty() || !contains_http_scheme(token) {
+        return None;
+    }
+    // Allow leading opening delimiters like `(https://...)`, `[https://...]`, `"https://..."`.
+    let mut url_rel = 0;
+    for (i, c) in token.char_indices() {
+        if matches!(c, '(' | '[' | '<' | '"' | '\'') {
+            url_rel = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let url_start = token_start + url_rel;
+    if !is_url_preceding_boundary(next, url_start) {
+        return None;
+    }
+    let url_end = extract_url_end(next, url_start)?;
+    let trailing = &next[url_end..ws_pos];
+    if !trailing
+        .chars()
+        .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '"' | '\''))
+    {
+        return None;
+    }
+    Some(TypedLinkTrigger {
+        url_start,
+        url_end,
+        url: next[url_start..url_end].to_owned(),
+        caret_after_ws: ws_pos + inserted.len(),
+    })
+}
+
+/// Detects a multi-character insertion in `on_change` (e.g. native Edit -> Paste
+/// bypassing Cmd+V) that contains an `http(s)://` URL. Returns the byte range
+/// `(prefix, end)` of the inserted slice in `next`.
+pub(super) fn detect_pasted_links_edit(prev: &str, next: &str) -> Option<(usize, usize)> {
+    if next.len() <= prev.len() {
+        return None;
+    }
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let ins_end = next.len().saturating_sub(suffix);
+    if ins_end <= prefix {
+        return None;
+    }
+    let inserted = &next[prefix..ins_end];
+    if inserted.chars().count() < 8 || !contains_http_scheme(inserted) {
+        return None;
+    }
+    Some((prefix, ins_end))
+}
+
+/// If `next` deleted a single character inside an existing inline link chip in
+/// `prev` (e.g. Backspace at the end of `[↗ PR #42]`), removes the entire chip
+/// atomically and returns `(rewritten, new_caret_byte)`.
+pub(super) fn detect_atomic_link_delete(
+    prev: &str,
+    next: &str,
+    caret_before: Option<usize>,
+    attachments: &[Attachment],
+) -> Option<(String, usize)> {
+    if next.len() >= prev.len() {
+        return None;
+    }
+    let has_links = attachments.iter().any(|a| matches!(a.kind, AttachmentKind::Link { .. }));
+    if !has_links {
+        return None;
+    }
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    if prefix + suffix != next.len() {
+        return None;
+    }
+    let mut del_start = prefix;
+    let mut del_end = prev.len() - suffix;
+    let deleted = &prev[del_start..del_end];
+    if deleted.chars().count() != 1 {
+        return None;
+    }
+    // Disambiguate deleting one of several repeated chars using pre-edit caret.
+    if let Some(c) = caret_before.filter(|&c| c <= prev.len() && prev.is_char_boundary(c)) {
+        if c > 0 {
+            if let Some(ch) = prev[..c].chars().next_back() {
+                let b_start = c - ch.len_utf8();
+                if &prev[b_start..c] == deleted && format!("{}{}", &prev[..b_start], &prev[c..]) == next {
+                    del_start = b_start;
+                    del_end = c;
+                }
+            }
+        }
+        if !(del_start <= c && c <= del_end) && c < prev.len() {
+            if let Some(ch) = prev[c..].chars().next() {
+                let f_end = c + ch.len_utf8();
+                if &prev[c..f_end] == deleted && format!("{}{}", &prev[..c], &prev[f_end..]) == next {
+                    del_start = c;
+                    del_end = f_end;
+                }
+            }
+        }
+    }
+
+    for att in attachments {
+        if !matches!(att.kind, AttachmentKind::Link { .. }) || att.tag.is_empty() {
+            continue;
+        }
+        let mut search = 0;
+        while let Some(rel) = prev[search..].find(&att.tag) {
+            let start = search + rel;
+            let end = start + att.tag.len();
+            if del_start >= start && del_end <= end {
+                let mut remove_end = end;
+                if prev[remove_end..].starts_with(' ') && (start == 0 || prev[..start].ends_with(' ')) {
+                    remove_end += 1;
+                }
+                let rewritten = format!("{}{}", &prev[..start], &prev[remove_end..]);
+                return Some((rewritten, start));
+            }
+            search = end;
+        }
+    }
+    None
+}
+
+/// Replaces inline link chip tokens (`[↗ ...]`) with their full URLs in a
+/// single pass so prompts sent to the agent carry the exact original links.
+pub(super) fn expand_link_tags(text: &str, attachments: &[Attachment]) -> String {
+    let links: HashMap<&str, &str> = attachments
+        .iter()
+        .filter_map(|a| match &a.kind {
+            AttachmentKind::Link { url } => Some((a.tag.as_str(), url.as_str())),
+            _ => None,
+        })
+        .collect();
+    if links.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find('[') {
+        let start = pos + rel;
+        if let Some(close) = text[start + 1..].find(']') {
+            let end = start + 1 + close + 1;
+            let tok = &text[start..end];
+            if let Some(url) = links.get(tok) {
+                out.push_str(&text[pos..start]);
+                out.push_str(url);
+                pos = end;
+                continue;
+            }
+        }
+        out.push_str(&text[pos..=start]);
+        pos = start + 1;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Expands link chips and note attachments into the text prompt and appends image content blocks.
+pub(super) fn build_prompt_blocks(draft: &str, attachments: &[Attachment]) -> Vec<PromptBlock> {
+    let mut text = expand_link_tags(draft.trim(), attachments);
+    let mut extra_notes = Vec::new();
+    for att in attachments {
+        if let AttachmentKind::Note { name, content } = &att.kind {
+            if text == att.tag {
+                text = content.clone();
+            } else {
+                extra_notes.push(format!("<rivet-note name=\"{name}\">\n{content}\n</rivet-note>"));
+            }
+        }
+    }
+    if !extra_notes.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&extra_notes.join("\n\n"));
+    }
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(PromptBlock::Text(text));
+    }
+    for att in attachments {
+        if let AttachmentKind::Image { mime_type, data, .. } = &att.kind {
+            blocks.push(PromptBlock::Image {
+                mime_type: mime_type.clone(),
+                data: data.clone(),
+            });
+        }
+    }
+    blocks
+}
+
+
