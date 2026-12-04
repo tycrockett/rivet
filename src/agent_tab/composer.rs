@@ -476,6 +476,53 @@ pub(super) fn set_model(live: &LiveAgent, config_id: Option<&str>, model_id: &st
     }
 }
 
+pub(super) fn set_config_option(live: &LiveAgent, config_id: &str, value: &str) {
+    let Some(client) = live.client() else {
+        return;
+    };
+    match client.set_config_option(config_id, value) {
+        Ok(()) => {
+            live.error.set(None);
+            live.config_options.update(|list| {
+                if let Some(opt) = list.iter_mut().find(|o| o.id == config_id) {
+                    opt.current_value = value.to_owned();
+                }
+            });
+        }
+        Err(e) => live.error.set(Some(e)),
+    }
+}
+
+pub(super) fn filter_models<'a>(available: &'a [crate::acp::SessionModel], query: &str) -> Vec<&'a crate::acp::SessionModel> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return available.iter().collect();
+    }
+    available
+        .iter()
+        .filter(|m| {
+            m.name.to_ascii_lowercase().contains(&q)
+                || m.id.to_ascii_lowercase().contains(&q)
+                || m.description
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+pub(super) fn next_cycled_mode_id(modes: &SessionModes) -> Option<String> {
+    if modes.available.len() < 2 {
+        return None;
+    }
+    let idx = modes
+        .available
+        .iter()
+        .position(|m| m.id == modes.current_id)
+        .unwrap_or(0);
+    let next = (idx + 1) % modes.available.len();
+    Some(modes.available[next].id.clone())
+}
+
 pub(super) fn mode_tone(mode_id: &str) -> Rgba {
     match mode_id {
         "auto" => success(),
@@ -1427,6 +1474,8 @@ pub(super) struct ComposerCtx {
     pub(super) dismissed: Signal<Option<usize>>,
     pub(super) mode_menu_open: Signal<bool>,
     pub(super) model_menu_open: Signal<bool>,
+    pub(super) any_popover_open: Memo<bool>,
+    pub(super) confirm_popover: Rc<dyn Fn()>,
     pub(super) permission_keys_active: Memo<bool>,
     pub(super) question_keys_active: Memo<bool>,
     pub(super) send_submit: Rc<dyn Fn()>,
@@ -1519,6 +1568,8 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
     let dismissed = ctx.dismissed;
     let mode_menu_open = ctx.mode_menu_open;
     let model_menu_open = ctx.model_menu_open;
+    let any_popover_open = ctx.any_popover_open;
+    let confirm_popover = ctx.confirm_popover.clone();
     let permission_keys_active = ctx.permission_keys_active;
     let question_keys_active = ctx.question_keys_active;
 
@@ -1575,6 +1626,10 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                     apply_link_aware_text_change(&live_change, text_sig, selection, force_sel, &prev, t, sel_before);
                 })
                 .on_submit(move |_: &str| {
+                    if any_popover_open.get_untracked() {
+                        confirm_popover();
+                        return;
+                    }
                     if prompt_nav.get_untracked().is_some() {
                         activate_prompt_nav(shell, id, &live_submit);
                         return;
@@ -1993,9 +2048,16 @@ pub(super) fn composer(
     let model = live.model;
     let models = live.models;
     let modes = live.modes;
+    let config_options = live.config_options;
     let usage = live.usage;
     let mode_menu_open = signal(false);
     let model_menu_open = signal(false);
+    let active_config_menu: Signal<Option<String>> = signal(None);
+    let popover_cursor = signal(0_usize);
+    let model_filter = signal(String::new());
+    let any_popover_open = computed(move || {
+        mode_menu_open.get() || model_menu_open.get() || active_config_menu.with(Option::is_some)
+    });
     let segments = live.composer_segments;
     let attachments = live.attachments;
     let entries = live.entries;
@@ -2100,8 +2162,7 @@ pub(super) fn composer(
     let permission_keys_active = computed(move || {
         if !permission.with(Option::is_some)
             || open.get().is_some()
-            || mode_menu_open.get()
-            || model_menu_open.get()
+            || any_popover_open.get()
             || prompt_nav.get().is_some()
         {
             return false;
@@ -2121,8 +2182,7 @@ pub(super) fn composer(
         if !question.with(Option::is_some)
             || permission.with(Option::is_some)
             || open.get().is_some()
-            || mode_menu_open.get()
-            || model_menu_open.get()
+            || any_popover_open.get()
             || prompt_nav.get().is_some()
         {
             return false;
@@ -2141,8 +2201,7 @@ pub(super) fn composer(
     let prompt_nav_keys_active = computed(move || {
         if prompt_nav.get().is_none()
             || open.get().is_some()
-            || mode_menu_open.get()
-            || model_menu_open.get()
+            || any_popover_open.get()
         {
             return false;
         }
@@ -2173,8 +2232,7 @@ pub(super) fn composer(
     let can_up_from_composer = computed(move || {
         if !any_focused.get()
             || open.get().is_some()
-            || mode_menu_open.get()
-            || model_menu_open.get()
+            || any_popover_open.get()
             || permission_keys_active.get()
             || question_keys_active.get()
             || prompt_nav.get().is_some()
@@ -2197,8 +2255,7 @@ pub(super) fn composer(
     let can_down_from_composer = computed(move || {
         if !any_focused.get()
             || open.get().is_some()
-            || mode_menu_open.get()
-            || model_menu_open.get()
+            || any_popover_open.get()
             || permission_keys_active.get()
             || question_keys_active.get()
             || prompt_nav.get().is_some()
@@ -2213,8 +2270,7 @@ pub(super) fn composer(
     let can_left_from_composer = computed(move || {
         if !any_focused.get()
             || open.get().is_some()
-            || mode_menu_open.get()
-            || model_menu_open.get()
+            || any_popover_open.get()
             || permission_keys_active.get()
             || question_keys_active.get()
             || prompt_nav.get().is_some()
@@ -2229,8 +2285,7 @@ pub(super) fn composer(
     let can_right_from_composer = computed(move || {
         if !any_focused.get()
             || open.get().is_some()
-            || mode_menu_open.get()
-            || model_menu_open.get()
+            || any_popover_open.get()
             || permission_keys_active.get()
             || question_keys_active.get()
             || prompt_nav.get().is_some()
@@ -2283,10 +2338,11 @@ pub(super) fn composer(
             if esc_live.prompt_nav.get_untracked().is_some() {
                 esc_live.prompt_nav.set(None);
                 esc_live.last_question_dismiss_ms.set(nsh_core::time::unix_ms());
-            } else if mode_menu_open.get_untracked() {
+            } else if any_popover_open.get_untracked() {
                 mode_menu_open.set(false);
-            } else if model_menu_open.get_untracked() {
                 model_menu_open.set(false);
+                active_config_menu.set(None);
+                model_filter.set(String::new());
             } else if let Some(m) = open.get_untracked() {
                 dismissed.set(Some(m.from));
             } else if esc_live.parked_overlay.with_untracked(Option::is_some) {
@@ -2343,6 +2399,51 @@ pub(super) fn composer(
     let qn_down_live = live.clone();
     let qn_esc_live = live.clone();
     let qn_enter_live = live.clone();
+    let confirm_popover: Rc<dyn Fn()> = {
+        let live_confirm = live.clone();
+        Rc::new(move || {
+            let cur = popover_cursor.get_untracked();
+            if model_menu_open.get_untracked() {
+                let q = model_filter.get_untracked();
+                let choice = models.with_untracked(|opt| {
+                    let m = opt.as_ref()?;
+                    let filtered = filter_models(&m.available, &q);
+                    let item = filtered.get(cur.min(filtered.len().saturating_sub(1)))?;
+                    let cid = (!m.config_id.is_empty()).then_some(m.config_id.clone());
+                    Some((cid, item.id.clone()))
+                });
+                model_menu_open.set(false);
+                model_filter.set(String::new());
+                if let Some((cid, mid)) = choice {
+                    set_model(&live_confirm, cid.as_deref(), &mid);
+                }
+            } else if mode_menu_open.get_untracked() {
+                let choice = modes.with_untracked(|opt| {
+                    let m = opt.as_ref()?;
+                    m.available
+                        .get(cur.min(m.available.len().saturating_sub(1)))
+                        .map(|item| item.id.clone())
+                });
+                mode_menu_open.set(false);
+                if let Some(mid) = choice {
+                    set_mode(&live_confirm, &mid);
+                }
+            } else if let Some(cfg_id) = active_config_menu.get_untracked() {
+                let choice = config_options.with_untracked(|list| {
+                    let opt = list.iter().find(|o| o.id == cfg_id)?;
+                    opt.options
+                        .get(cur.min(opt.options.len().saturating_sub(1)))
+                        .map(|c| c.value.clone())
+                });
+                active_config_menu.set(None);
+                if let Some(val) = choice {
+                    set_config_option(&live_confirm, &cfg_id, &val);
+                }
+            }
+        })
+    };
+    let config_pick_live = live.clone();
+    let cycle_mode_live = live.clone();
     let seg_ctx = ComposerCtx {
         shell,
         id,
@@ -2357,6 +2458,8 @@ pub(super) fn composer(
         dismissed,
         mode_menu_open,
         model_menu_open,
+        any_popover_open,
+        confirm_popover: confirm_popover.clone(),
         permission_keys_active,
         question_keys_active,
         send_submit: send_submit.clone(),
@@ -2591,16 +2694,86 @@ pub(super) fn composer(
         });
     });
 
-    // Dismiss mode / model pickers on Escape.
-    effect(move || {
-        if !mode_menu_open.get() && !model_menu_open.get() {
-            return;
-        }
-        on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-            mode_menu_open.set(false);
-            model_menu_open.set(false);
+    // Unified keyboard navigation (Up/Down/Enter/Escape) for Model, Mode, and
+    // generic `configOptions` popovers (#8).
+    {
+        let confirm_enter = confirm_popover.clone();
+        effect(move || {
+            if !any_popover_open.get() || open.get().is_some() {
+                return;
+            }
+            let item_count = move || -> usize {
+                if model_menu_open.get_untracked() {
+                    let q = model_filter.get_untracked();
+                    models.with_untracked(|opt| {
+                        opt.as_ref().map_or(0, |m| filter_models(&m.available, &q).len())
+                    })
+                } else if mode_menu_open.get_untracked() {
+                    modes.with_untracked(|opt| opt.as_ref().map_or(0, |m| m.available.len()))
+                } else if let Some(cfg_id) = active_config_menu.get_untracked() {
+                    config_options.with_untracked(|list| {
+                        list.iter()
+                            .find(|o| o.id == cfg_id)
+                            .map_or(0, |o| o.options.len())
+                    })
+                } else {
+                    0
+                }
+            };
+            on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                let n = item_count();
+                if n > 0 {
+                    popover_cursor.update(|c| *c = (*c + 1) % n);
+                }
+            });
+            on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                let n = item_count();
+                if n > 0 {
+                    popover_cursor.update(|c| *c = (*c + n - 1) % n);
+                }
+            });
+            on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                mode_menu_open.set(false);
+                model_menu_open.set(false);
+                active_config_menu.set(None);
+                model_filter.set(String::new());
+            });
+            if !any_focused.get() {
+                let confirm = confirm_enter.clone();
+                on_key_with("enter", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                    confirm();
+                });
+            }
         });
-    });
+    }
+
+    // Shift+Tab cycles session modes when composer has no semantic blocks and no overlay is active (#8).
+    {
+        let cwd_for_mode_cycle = live.cwd.clone();
+        effect(move || {
+            let can_cycle = !has_blocks.get()
+                && open.get().is_none()
+                && !any_popover_open.get()
+                && prompt_nav.get().is_none()
+                && !permission_keys_active.get()
+                && !question_keys_active.get()
+                && !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited)
+                && modes.with(|m| m.as_ref().is_some_and(|sm| sm.available.len() >= 2))
+                && !shell.panes_overlay.get()
+                && !hub_ctx.is_some_and(|h| h.palette_focused.get())
+                && shell.directory() == cwd_for_mode_cycle
+                && shell.shown(&cwd_for_mode_cycle) == Some(id);
+            if !can_cycle {
+                return;
+            }
+            let live_cycle = cycle_mode_live.clone();
+            on_key_with("shift+tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                if let Some(next_id) = modes.with_untracked(|m| m.as_ref().and_then(next_cycled_mode_id)) {
+                    set_mode(&live_cycle, &next_id);
+                }
+            });
+        });
+    }
 
     // Direct keyboard hotkeys for the active permission card (Up/Down/Enter/1–9/Esc)
     // when the composer is strictly empty, plus Shift+Esc to stop the whole turn.
@@ -2748,6 +2921,8 @@ pub(super) fn composer(
         )
         .child(when(move || model_menu_open.get() && open.get().is_none(), move || {
             let live_pick = model_pick_live.clone();
+            let confirm_filter = confirm_popover.clone();
+            let show_filter = models.with_untracked(|m| m.as_ref().is_some_and(|sm| sm.available.len() >= 8));
             view()
                 .absolute()
                 .bottom(move || px(composer_h.get() + 6.0))
@@ -2759,15 +2934,56 @@ pub(super) fn composer(
                 .bg(move || ui_theme().popover)
                 .border_1()
                 .border_color(move || ui_theme().border)
+                .child(when(move || show_filter, move || {
+                    let confirm_sub = confirm_filter.clone();
+                    let iref = element_ref();
+                    spawn(async move {
+                        next_frame().await;
+                        iref.focus();
+                    });
+                    view()
+                        .w_full()
+                        .px_3()
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(move || ui_theme().border)
+                        .child(
+                            nsh_base::input()
+                                .element_ref(&iref)
+                                .w_full()
+                                .value(move || model_filter.get())
+                                .placeholder("Filter models…")
+                                .font_family(terminals::font_family())
+                                .text_size(px(11.5))
+                                .text_color(rgb(FG))
+                                .on_change(move |next: &str| {
+                                    model_filter.set(next.to_owned());
+                                    popover_cursor.set(0);
+                                })
+                                .on_submit(move |_: &str| confirm_sub()),
+                        )
+                }))
                 .child(
                     scroll()
                         .max_h(px(280.0))
                         .child(dynamic(move || {
                             let m = models.get()?;
+                            let q = model_filter.get();
                             let cur = m.current_id.clone();
                             let config_id = (!m.config_id.is_empty()).then_some(m.config_id.clone());
+                            let filtered = filter_models(&m.available, &q);
                             let mut col = view().w_full();
-                            for opt in m.available {
+                            if filtered.is_empty() {
+                                col = col.child(
+                                    view()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .child(text("No matching models").text_xs().text_color(faint())),
+                                );
+                                return Some(col);
+                            }
+                            for (idx, opt) in filtered.into_iter().enumerate() {
                                 let active = !cur.is_empty() && opt.id == cur;
                                 let opt_id = opt.id.clone();
                                 let cid = config_id.clone();
@@ -2777,14 +2993,16 @@ pub(super) fn composer(
                                     .min_w(px(0.0))
                                     .gap(px(2.0))
                                     .child(
-                                        text(opt.name)
+                                        text(opt.name.clone())
                                             .text_xs()
                                             .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                            .text_color(if active { rgb(FG) } else { muted() }),
+                                            .text_color(move || {
+                                                if active || popover_cursor.get() == idx { rgb(FG) } else { muted() }
+                                            }),
                                     );
-                                if let Some(desc) = opt.description {
+                                if let Some(ref desc) = opt.description {
                                     body = body.child(
-                                        text(desc)
+                                        text(desc.clone())
                                             .text_size(px(10.0))
                                             .text_color(move || ui_theme().muted_foreground),
                                     );
@@ -2799,11 +3017,18 @@ pub(super) fn composer(
                                         .py(px(7.0))
                                         .cursor_pointer()
                                         .bg(move || {
-                                            if active { ui_theme().accent } else { ui_theme().popover.opacity(0.0) }
+                                            if popover_cursor.get() == idx {
+                                                ui_theme().accent
+                                            } else if active {
+                                                rgba(0xffffff0d).into()
+                                            } else {
+                                                ui_theme().popover.opacity(0.0)
+                                            }
                                         })
-                                        .hover(|s| s.bg(rgba(0xffffff14)))
+                                        .on_mouse_enter(move |_: &_| popover_cursor.set(idx))
                                         .on_press_down(move || {
                                             model_menu_open.set(false);
+                                            model_filter.set(String::new());
                                             set_model(&live_opt, cid.as_deref(), &opt_id);
                                         })
                                         .child(
@@ -2840,7 +3065,7 @@ pub(super) fn composer(
                     let harness = live_pick.harness.clone();
                     let saved_default = shell.settings.with(|s| crate::acp::default_mode_for(s, &harness));
                     let mut col = view().w_full();
-                    for opt in m.available {
+                    for (idx, opt) in m.available.into_iter().enumerate() {
                         let active = opt.id == cur;
                         let is_default = saved_default
                             .as_deref()
@@ -2859,7 +3084,9 @@ pub(super) fn composer(
                                 text(opt.name)
                                     .text_xs()
                                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                    .text_color(if active { rgb(FG) } else { muted() }),
+                                    .text_color(move || {
+                                        if active || popover_cursor.get() == idx { rgb(FG) } else { muted() }
+                                    }),
                             );
                         if let Some(desc) = opt.description {
                             body = body.child(
@@ -2876,8 +3103,16 @@ pub(super) fn composer(
                                 .gap_2()
                                 .px_3()
                                 .py(px(7.0))
-                                .bg(move || if active { ui_theme().accent } else { ui_theme().popover.opacity(0.0) })
-                                .hover(|s| s.bg(rgba(0xffffff14)))
+                                .bg(move || {
+                                    if popover_cursor.get() == idx {
+                                        ui_theme().accent
+                                    } else if active {
+                                        rgba(0xffffff0d).into()
+                                    } else {
+                                        ui_theme().popover.opacity(0.0)
+                                    }
+                                })
+                                .on_mouse_enter(move |_: &_| popover_cursor.set(idx))
                                 .child(
                                     view()
                                         .flex_1()
@@ -2930,6 +3165,100 @@ pub(super) fn composer(
                     }
                     Some(col)
                 }))
+        }))
+        .child(when(move || active_config_menu.with(Option::is_some) && open.get().is_none(), move || {
+            let live_pick = config_pick_live.clone();
+            view()
+                .absolute()
+                .bottom(move || px(composer_h.get() + 6.0))
+                .left_0()
+                .right_0()
+                .max_w(px(380.0))
+                .rounded(px(RADIUS))
+                .overflow_hidden()
+                .bg(move || ui_theme().popover)
+                .border_1()
+                .border_color(move || ui_theme().border)
+                .child(
+                    scroll().max_h(px(260.0)).child(dynamic(move || {
+                        let cfg_id = active_config_menu.get()?;
+                        let opt = config_options.with(|list| list.iter().find(|o| o.id == cfg_id).cloned())?;
+                        let mut col = view().w_full();
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .px_3()
+                                .py(px(6.0))
+                                .border_b_1()
+                                .border_color(move || ui_theme().border)
+                                .child(
+                                    text(opt.name.clone())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(faint()),
+                                ),
+                        );
+                        for (idx, choice) in opt.options.into_iter().enumerate() {
+                            let active = choice.value == opt.current_value;
+                            let val = choice.value.clone();
+                            let cid = opt.id.clone();
+                            let live_opt = live_pick.clone();
+                            let mut body = view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    text(choice.name)
+                                        .text_xs()
+                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                        .text_color(move || {
+                                            if active || popover_cursor.get() == idx { rgb(FG) } else { muted() }
+                                        }),
+                                );
+                            if let Some(desc) = choice.description {
+                                body = body.child(
+                                    text(desc)
+                                        .text_size(px(10.0))
+                                        .text_color(move || ui_theme().muted_foreground),
+                                );
+                            }
+                            col = col.child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(move || {
+                                        if popover_cursor.get() == idx {
+                                            ui_theme().accent
+                                        } else if active {
+                                            rgba(0xffffff0d).into()
+                                        } else {
+                                            ui_theme().popover.opacity(0.0)
+                                        }
+                                    })
+                                    .on_mouse_enter(move |_: &_| popover_cursor.set(idx))
+                                    .on_press_down(move || {
+                                        active_config_menu.set(None);
+                                        set_config_option(&live_opt, &cid, &val);
+                                    })
+                                    .child(
+                                        text(if active { "✓" } else { " " })
+                                            .w(px(12.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(move || rgb(theme::current().vars.accent)),
+                                    )
+                                    .child(body),
+                            );
+                        }
+                        Some(col)
+                    })),
+                )
         }))
         .child(when(move || open.get().is_some(), move || {
             let items = move || open.get().map(|m| m.items).unwrap_or_default();
@@ -3093,8 +3422,19 @@ pub(super) fn composer(
                                         .opacity(if enabled { 1.0_f32 } else { 0.5_f32 })
                                         .on_press(move || {
                                             if enabled {
+                                                let opening = !model_menu_open.get_untracked();
                                                 mode_menu_open.set(false);
-                                                model_menu_open.update(|v| *v = !*v);
+                                                active_config_menu.set(None);
+                                                model_filter.set(String::new());
+                                                if opening {
+                                                    let cur_idx = models.with_untracked(|opt| {
+                                                        opt.as_ref().and_then(|m| {
+                                                            m.available.iter().position(|x| x.id == m.current_id)
+                                                        })
+                                                    }).unwrap_or(0);
+                                                    popover_cursor.set(cur_idx);
+                                                }
+                                                model_menu_open.set(opening);
                                             }
                                         })
                                         .child(text("◈").flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
@@ -3134,8 +3474,18 @@ pub(super) fn composer(
                                     .opacity(if enabled { 1.0_f32 } else { 0.5_f32 })
                                     .on_press(move || {
                                         if enabled {
+                                            let opening = !mode_menu_open.get_untracked();
                                             model_menu_open.set(false);
-                                            mode_menu_open.update(|v| *v = !*v);
+                                            active_config_menu.set(None);
+                                            if opening {
+                                                let cur_idx = modes.with_untracked(|opt| {
+                                                    opt.as_ref().and_then(|m| {
+                                                        m.available.iter().position(|x| x.id == m.current_id)
+                                                    })
+                                                }).unwrap_or(0);
+                                                popover_cursor.set(cur_idx);
+                                            }
+                                            mode_menu_open.set(opening);
                                         }
                                     })
                                     .child(text("◐").flex_shrink(0.0).text_size(px(10.0)).text_color(tone))
@@ -3149,6 +3499,79 @@ pub(super) fn composer(
                                     ),
                             )
                         }))
+                        .child(each(
+                            move || {
+                                config_options.with(|list| {
+                                    list.iter()
+                                        .filter(|o| o.options.len() >= 2)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                })
+                            },
+                            |o| o.id.clone(),
+                            move |item, _| {
+                                let opt = item.get_untracked();
+                                let cfg_id = opt.id.clone();
+                                let cfg_id_bg = cfg_id.clone();
+                                let cfg_id_click = cfg_id.clone();
+                                let cfg_id_label = cfg_id.clone();
+                                let enabled = move || !matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited);
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w(px(0.0))
+                                    .rounded_full()
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .bg(move || {
+                                        if active_config_menu.with(|c| c.as_deref() == Some(cfg_id_bg.as_str())) {
+                                            rgba(0xffffff38)
+                                        } else {
+                                            rgba(0xffffff24)
+                                        }
+                                    })
+                                    .hover(|s| s.bg(rgba(0xffffff33)))
+                                    .cursor_pointer()
+                                    .opacity(move || if enabled() { 1.0_f32 } else { 0.5_f32 })
+                                    .on_press(move || {
+                                        if !enabled() {
+                                            return;
+                                        }
+                                        let opening = active_config_menu
+                                            .with_untracked(|c| c.as_deref() != Some(cfg_id_click.as_str()));
+                                        mode_menu_open.set(false);
+                                        model_menu_open.set(false);
+                                        if opening {
+                                            let cur_idx = config_options.with_untracked(|list| {
+                                                list.iter().find(|o| o.id == cfg_id_click).and_then(|o| {
+                                                    o.options.iter().position(|c| c.value == o.current_value)
+                                                })
+                                            }).unwrap_or(0);
+                                            popover_cursor.set(cur_idx);
+                                            active_config_menu.set(Some(cfg_id_click.clone()));
+                                        } else {
+                                            active_config_menu.set(None);
+                                        }
+                                    })
+                                    .child(text("◇").flex_shrink(0.0).text_size(px(10.0)).text_color(muted()))
+                                    .child(
+                                        text(move || {
+                                            config_options.with(|list| {
+                                                list.iter()
+                                                    .find(|o| o.id == cfg_id_label)
+                                                    .map(|o| format!("{} ▾", o.current_name()))
+                                                    .unwrap_or_default()
+                                            })
+                                        })
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted()),
+                                    )
+                            },
+                        ))
                         .child(context_usage_chip(usage, model, models))
                         .child(
                             view()

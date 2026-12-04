@@ -8050,3 +8050,42 @@ fn permission_hotkeys_decline_only_active_and_batch_respects_danger_guard() {
         })),
     }));
 }
+
+
+#[test]
+fn popover_model_filter_and_shift_tab_mode_cycling_work_cleanly() {
+    let models = vec![
+        crate::acp::SessionModel {
+            id: "claude-sonnet-4".into(),
+            name: "Claude Sonnet 4".into(),
+            description: Some("Fast everyday coding".into()),
+        },
+        crate::acp::SessionModel {
+            id: "claude-opus-4".into(),
+            name: "Claude Opus 4".into(),
+            description: Some("Deep reasoning model".into()),
+        },
+        crate::acp::SessionModel {
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            description: None,
+        },
+    ];
+    assert_eq!(filter_models(&models, "").len(), 3);
+    assert_eq!(filter_models(&models, "opus").len(), 1);
+    assert_eq!(filter_models(&models, "opus")[0].id, "claude-opus-4");
+    assert_eq!(filter_models(&models, "reasoning").len(), 1);
+    assert_eq!(filter_models(&models, "zzz").len(), 0);
+
+    let modes = SessionModes {
+        current_id: "plan".into(),
+        available: vec![
+            crate::acp::SessionMode { id: "default".into(), name: "Default".into(), description: None },
+            crate::acp::SessionMode { id: "plan".into(), name: "Plan".into(), description: None },
+            crate::acp::SessionMode { id: "auto".into(), name: "Auto".into(), description: None },
+        ],
+    };
+    assert_eq!(next_cycled_mode_id(&modes).as_deref(), Some("auto"));
+    let wrapped = SessionModes { current_id: "auto".into(), available: modes.available };
+    assert_eq!(next_cycled_mode_id(&wrapped).as_deref(), Some("default"));
+}
