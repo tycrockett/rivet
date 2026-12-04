@@ -13,7 +13,7 @@
 //! socket.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs::{File, TryLockError},
     io::{self, Write},
     os::unix::{
@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -59,6 +59,10 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum approximate byte budget for a session's replay buffer.
 const REPLAY_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum byte size retained for any single tool call's output in [`ReplayLog`]
+/// so one huge command dump cannot evict the rest of the 16 MiB replay buffer.
+const MAX_REPLAY_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// The log grows to this before the next daemon starts it over.
 const LOG_MAX: u64 = 1024 * 1024;
@@ -117,22 +121,71 @@ pub enum ReplayItem {
     },
 }
 
+/// Non-allocating approximate serialized byte count for a [`serde_json::Value`].
+fn json_approx_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 12,
+        Value::String(s) => s.len() + 2,
+        Value::Array(arr) => 2 + arr.iter().map(|e| json_approx_bytes(e) + 1).sum::<usize>(),
+        Value::Object(map) => 2 + map.iter().map(|(k, val)| k.len() + 4 + json_approx_bytes(val)).sum::<usize>(),
+    }
+}
+
+fn tool_call_approx_bytes(tc: &ToolCallData) -> usize {
+    tc.id.len()
+        + tc.title.len()
+        + tc.name.as_ref().map_or(0, String::len)
+        + tc.kind.as_ref().map_or(0, String::len)
+        + tc.output.len()
+        + tc.raw_input.as_ref().map_or(0, json_approx_bytes)
+        + 64
+}
+
+/// Head+tail truncates an oversized tool output on UTF-8 char boundaries so a
+/// single command output cannot blow out the replay ring buffer or IPC frame cap.
+fn cap_tool_output(output: String, max_bytes: usize) -> String {
+    if output.len() <= max_bytes {
+        return output;
+    }
+    let marker_budget = 64usize;
+    if max_bytes <= marker_budget {
+        let mut end = max_bytes.min(output.len());
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        return output[..end].to_owned();
+    }
+    let keep = max_bytes - marker_budget;
+    let head_budget = keep * 2 / 3;
+    let tail_budget = keep - head_budget;
+
+    let mut head_end = head_budget.min(output.len());
+    while head_end > 0 && !output.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = output.len().saturating_sub(tail_budget).max(head_end);
+    while tail_start < output.len() && !output.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    let mut out = String::with_capacity(head_end + (output.len() - tail_start) + marker_budget);
+    out.push_str(&output[..head_end]);
+    out.push_str(&format!("\n… [truncated {omitted} bytes] …\n"));
+    out.push_str(&output[tail_start..]);
+    out
+}
+
 impl ReplayItem {
     fn approx_bytes(&self) -> usize {
         match self {
             Self::UserPrompt { text, attachments } => {
-                text.len() + attachments.as_ref().map_or(0, |v| v.to_string().len()) + 32
+                text.len() + attachments.as_ref().map_or(0, json_approx_bytes) + 32
             }
             Self::UserChunk { text } | Self::Thought { text } | Self::Assistant { text } => text.len() + 24,
-            Self::ToolCall { data: tc } => {
-                tc.id.len()
-                    + tc.title.len()
-                    + tc.name.as_ref().map_or(0, String::len)
-                    + tc.kind.as_ref().map_or(0, String::len)
-                    + tc.output.len()
-                    + tc.raw_input.as_ref().map_or(0, |v| v.to_string().len())
-                    + 64
-            }
+            Self::ToolCall { data: tc } => tool_call_approx_bytes(tc),
             Self::TurnDone { stop_reason, error } => {
                 stop_reason.as_ref().map_or(0, String::len) + error.as_ref().map_or(0, String::len) + 24
             }
@@ -152,29 +205,55 @@ pub struct DaemonQueuedPrompt {
     pub queued_at_ms: f64,
 }
 
+struct ReplayEntry {
+    item: ReplayItem,
+    bytes: usize,
+}
+
 /// Coalesced bounded replay log for one ACP session.
 struct ReplayLog {
-    items: VecDeque<ReplayItem>,
+    items: VecDeque<ReplayEntry>,
+    /// Maps `ToolCallData::id` -> monotonic logical index (`base_offset + deque_idx`).
+    tool_index: HashMap<String, usize>,
+    base_offset: usize,
     bytes: usize,
     max_bytes: usize,
 }
 
 impl ReplayLog {
     fn new(max_bytes: usize) -> Self {
-        Self { items: VecDeque::new(), bytes: 0, max_bytes }
+        Self {
+            items: VecDeque::new(),
+            tool_index: HashMap::new(),
+            base_offset: 0,
+            bytes: 0,
+            max_bytes,
+        }
     }
 
     fn trim(&mut self) {
         while self.bytes > self.max_bytes && self.items.len() > 1 {
             if let Some(old) = self.items.pop_front() {
-                self.bytes = self.bytes.saturating_sub(old.approx_bytes());
+                let evicted_abs = self.base_offset;
+                self.base_offset += 1;
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+                if let ReplayItem::ToolCall { data } = &old.item {
+                    if self.tool_index.get(&data.id).copied() == Some(evicted_abs) {
+                        self.tool_index.remove(&data.id);
+                    }
+                }
             }
         }
     }
 
     fn push_item(&mut self, item: ReplayItem) {
-        self.bytes += item.approx_bytes();
-        self.items.push_back(item);
+        let bytes = item.approx_bytes();
+        let abs_idx = self.base_offset + self.items.len();
+        if let ReplayItem::ToolCall { data } = &item {
+            self.tool_index.insert(data.id.clone(), abs_idx);
+        }
+        self.bytes += bytes;
+        self.items.push_back(ReplayEntry { item, bytes });
         self.trim();
     }
 
@@ -186,68 +265,89 @@ impl ReplayLog {
         if chunk.is_empty() {
             return;
         }
-        if let Some(ReplayItem::UserChunk { text }) = self.items.back_mut() {
-            text.push_str(chunk);
-            self.bytes += chunk.len();
-            self.trim();
-        } else {
-            self.push_item(ReplayItem::UserChunk { text: chunk.to_owned() });
+        if let Some(entry) = self.items.back_mut() {
+            if let ReplayItem::UserChunk { text } = &mut entry.item {
+                text.push_str(chunk);
+                entry.bytes += chunk.len();
+                self.bytes += chunk.len();
+                self.trim();
+                return;
+            }
         }
+        self.push_item(ReplayItem::UserChunk { text: chunk.to_owned() });
     }
 
     fn push_thought(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
-        if let Some(ReplayItem::Thought { text }) = self.items.back_mut() {
-            text.push_str(chunk);
-            self.bytes += chunk.len();
-            self.trim();
-        } else {
-            self.push_item(ReplayItem::Thought { text: chunk.to_owned() });
+        if let Some(entry) = self.items.back_mut() {
+            if let ReplayItem::Thought { text } = &mut entry.item {
+                text.push_str(chunk);
+                entry.bytes += chunk.len();
+                self.bytes += chunk.len();
+                self.trim();
+                return;
+            }
         }
+        self.push_item(ReplayItem::Thought { text: chunk.to_owned() });
     }
 
     fn push_assistant(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
-        if let Some(ReplayItem::Assistant { text }) = self.items.back_mut() {
-            text.push_str(chunk);
-            self.bytes += chunk.len();
-            self.trim();
+        if let Some(entry) = self.items.back_mut() {
+            if let ReplayItem::Assistant { text } = &mut entry.item {
+                text.push_str(chunk);
+                entry.bytes += chunk.len();
+                self.bytes += chunk.len();
+                self.trim();
+                return;
+            }
+        }
+        self.push_item(ReplayItem::Assistant { text: chunk.to_owned() });
+    }
+
+    fn tool_entry_mut(&mut self, id: &str) -> Option<&mut ReplayEntry> {
+        let abs_idx = *self.tool_index.get(id)?;
+        let rel = abs_idx.checked_sub(self.base_offset)?;
+        let entry = self.items.get_mut(rel)?;
+        if matches!(&entry.item, ReplayItem::ToolCall { data } if data.id == id) {
+            Some(entry)
         } else {
-            self.push_item(ReplayItem::Assistant { text: chunk.to_owned() });
+            None
         }
     }
 
-    fn push_tool_call(&mut self, tc: ToolCallData) {
-        if let Some(ReplayItem::ToolCall { data: existing }) = self
-            .items
-            .iter_mut()
-            .rev()
-            .find(|item| matches!(item, ReplayItem::ToolCall { data: e } if e.id == tc.id))
-        {
-            let before = ReplayItem::ToolCall { data: existing.clone() }.approx_bytes();
-            existing.title = tc.title;
-            if tc.name.is_some() {
-                existing.name = tc.name;
-            }
-            if tc.kind.is_some() {
-                existing.kind = tc.kind;
-            }
-            if existing.status != crate::acp::ToolStatus::Cancelled
-                || !matches!(tc.status, crate::acp::ToolStatus::Pending | crate::acp::ToolStatus::InProgress)
-            {
-                existing.status = tc.status;
-            }
-            if !tc.output.is_empty() {
-                existing.output = tc.output;
-            }
-            if tc.raw_input.is_some() {
-                existing.raw_input = tc.raw_input;
-            }
-            let after = ReplayItem::ToolCall { data: existing.clone() }.approx_bytes();
+    fn push_tool_call(&mut self, mut tc: ToolCallData) {
+        tc.output = cap_tool_output(tc.output, MAX_REPLAY_TOOL_OUTPUT_BYTES);
+        if let Some(entry) = self.tool_entry_mut(&tc.id) {
+            let before = entry.bytes;
+            let after = if let ReplayItem::ToolCall { data: existing } = &mut entry.item {
+                existing.title = tc.title;
+                if tc.name.is_some() {
+                    existing.name = tc.name;
+                }
+                if tc.kind.is_some() {
+                    existing.kind = tc.kind;
+                }
+                if existing.status != crate::acp::ToolStatus::Cancelled
+                    || !matches!(tc.status, crate::acp::ToolStatus::Pending | crate::acp::ToolStatus::InProgress)
+                {
+                    existing.status = tc.status;
+                }
+                if !tc.output.is_empty() {
+                    existing.output = tc.output;
+                }
+                if tc.raw_input.is_some() {
+                    existing.raw_input = tc.raw_input;
+                }
+                tool_call_approx_bytes(existing)
+            } else {
+                before
+            };
+            entry.bytes = after;
             self.bytes = self.bytes.saturating_sub(before) + after;
             self.trim();
             return;
@@ -256,36 +356,36 @@ impl ReplayLog {
     }
 
     fn apply_tool_patch(&mut self, patch: &ToolCallPatch) {
-        if let Some(ReplayItem::ToolCall { data: existing }) = self
-            .items
-            .iter_mut()
-            .rev()
-            .find(|item| matches!(item, ReplayItem::ToolCall { data: e } if e.id == patch.id))
-        {
-            let before = ReplayItem::ToolCall { data: existing.clone() }.approx_bytes();
-            if let Some(t) = &patch.title {
-                existing.title = t.clone();
-            }
-            if patch.name.is_some() {
-                existing.name = patch.name.clone();
-            }
-            if patch.kind.is_some() {
-                existing.kind = patch.kind.clone();
-            }
-            if let Some(s) = patch.status {
-                if existing.status != crate::acp::ToolStatus::Cancelled
-                    || !matches!(s, crate::acp::ToolStatus::Pending | crate::acp::ToolStatus::InProgress)
-                {
-                    existing.status = s;
+        if let Some(entry) = self.tool_entry_mut(&patch.id) {
+            let before = entry.bytes;
+            let after = if let ReplayItem::ToolCall { data: existing } = &mut entry.item {
+                if let Some(t) = &patch.title {
+                    existing.title = t.clone();
                 }
-            }
-            if let Some(out) = &patch.output {
-                existing.output = out.clone();
-            }
-            if patch.raw_input.is_some() {
-                existing.raw_input = patch.raw_input.clone();
-            }
-            let after = ReplayItem::ToolCall { data: existing.clone() }.approx_bytes();
+                if patch.name.is_some() {
+                    existing.name = patch.name.clone();
+                }
+                if patch.kind.is_some() {
+                    existing.kind = patch.kind.clone();
+                }
+                if let Some(s) = patch.status {
+                    if existing.status != crate::acp::ToolStatus::Cancelled
+                        || !matches!(s, crate::acp::ToolStatus::Pending | crate::acp::ToolStatus::InProgress)
+                    {
+                        existing.status = s;
+                    }
+                }
+                if let Some(out) = &patch.output {
+                    existing.output = cap_tool_output(out.clone(), MAX_REPLAY_TOOL_OUTPUT_BYTES);
+                }
+                if patch.raw_input.is_some() {
+                    existing.raw_input = patch.raw_input.clone();
+                }
+                tool_call_approx_bytes(existing)
+            } else {
+                before
+            };
+            entry.bytes = after;
             self.bytes = self.bytes.saturating_sub(before) + after;
             self.trim();
         }
@@ -298,8 +398,8 @@ impl ReplayLog {
     fn remove_user_prompt(&mut self, rev_index: usize, expected_text: &str) -> bool {
         let mut seen = 0usize;
         let mut target = None;
-        for (i, item) in self.items.iter().enumerate().rev() {
-            let item_text = match item {
+        for (i, entry) in self.items.iter().enumerate().rev() {
+            let item_text = match &entry.item {
                 ReplayItem::UserPrompt { text, .. } | ReplayItem::UserChunk { text } => text.as_str(),
                 _ => continue,
             };
@@ -313,7 +413,13 @@ impl ReplayLog {
         }
         if let Some(i) = target {
             if let Some(removed) = self.items.remove(i) {
-                self.bytes = self.bytes.saturating_sub(removed.approx_bytes());
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+                let removed_abs = self.base_offset + i;
+                for slot in self.tool_index.values_mut() {
+                    if *slot > removed_abs {
+                        *slot -= 1;
+                    }
+                }
             }
             return true;
         }
@@ -321,7 +427,7 @@ impl ReplayLog {
     }
 
     fn snapshot(&self) -> Vec<ReplayItem> {
-        self.items.iter().cloned().collect()
+        self.items.iter().map(|e| e.item.clone()).collect()
     }
 }
 
@@ -430,7 +536,7 @@ struct DaemonSession {
     pending_steer_fallback: Option<DaemonQueuedPrompt>,
     replay: ReplayLog,
     client: Arc<AcpClient>,
-    subscribers: HashSet<u64>,
+    subscribers: HashMap<u64, Outbox>,
 }
 
 impl DaemonSession {
@@ -527,23 +633,95 @@ impl DaemonSession {
 
 type Outbox = mpsc::Sender<Arc<Vec<u8>>>;
 
+/// Per-session lock wrapper so operations on one session never stall unrelated
+/// sessions or client replies.
+struct SessionSlot {
+    session: Mutex<DaemonSession>,
+    has_subscribers: AtomicBool,
+}
+
+impl SessionSlot {
+    fn new(session: DaemonSession) -> Self {
+        let has_subs = !session.subscribers.is_empty();
+        Self {
+            session: Mutex::new(session),
+            has_subscribers: AtomicBool::new(has_subs),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, DaemonSession> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sync_subscribers(&self, s: &DaemonSession) {
+        self.has_subscribers.store(!s.subscribers.is_empty(), Ordering::Relaxed);
+    }
+}
+
+/// Top-level daemon registries with zero nested lock acquisitions:
+/// - `sessions` RwLock is never held while locking any `SessionSlot` or `clients`.
+/// - `clients` RwLock is never held while locking `sessions` or any `SessionSlot`.
+/// - Disk `log()` and JSON serialization happen outside all registry/session locks.
 #[derive(Default)]
-struct State {
-    sessions: HashMap<String, DaemonSession>,
-    clients: HashMap<u64, Outbox>,
-    next_session: u64,
-    next_client: u64,
+struct DaemonState {
+    sessions: RwLock<HashMap<String, Arc<SessionSlot>>>,
+    clients: RwLock<HashMap<u64, Outbox>>,
+    next_session: AtomicU64,
+    next_client: AtomicU64,
 }
 
-type Shared = Arc<Mutex<State>>;
+type Shared = Arc<DaemonState>;
 
-fn lock(shared: &Shared) -> MutexGuard<'_, State> {
-    shared.lock().unwrap_or_else(|e| e.into_inner())
+fn read_lock<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|e| e.into_inner())
 }
 
-impl State {
+fn write_lock<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Length-prefixed JSON wire frame directly from any `Serialize` value (skips
+/// constructing an intermediate `serde_json::Value` DOM for large snapshots).
+fn encode_serializable<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+#[derive(Serialize)]
+struct EventFrame<'a> {
+    event: &'static str,
+    daemon_id: &'a str,
+    payload: &'a AcpEvent,
+}
+
+fn encode_event_frame(daemon_id: &str, event: &AcpEvent) -> Option<Arc<Vec<u8>>> {
+    encode_serializable(&EventFrame { event: "acp", daemon_id, payload: event })
+        .ok()
+        .map(Arc::new)
+}
+
+fn broadcast_to_subscribers(subscribers: &mut HashMap<u64, Outbox>, frame: &Arc<Vec<u8>>) {
+    subscribers.retain(|_, tx| tx.send(frame.clone()).is_ok());
+}
+
+impl DaemonState {
+    fn get_session(&self, daemon_id: &str) -> Option<Arc<SessionSlot>> {
+        read_lock(&self.sessions).get(daemon_id).cloned()
+    }
+
+    fn all_sessions(&self) -> Vec<Arc<SessionSlot>> {
+        read_lock(&self.sessions).values().cloned().collect()
+    }
+
+    fn client_outbox(&self, client: u64) -> Option<Outbox> {
+        read_lock(&self.clients).get(&client).cloned()
+    }
+
     fn send(&self, client: u64, frame: &Arc<Vec<u8>>) {
-        if let Some(tx) = self.clients.get(&client) {
+        if let Some(tx) = self.client_outbox(client) {
             let _ = tx.send(frame.clone());
         }
     }
@@ -558,27 +736,25 @@ impl State {
             }
             Err(error) => json!({ "id": id, "ok": false, "error": error }),
         };
-        self.send(client, &Arc::new(encode(&msg)));
+        let frame = Arc::new(encode(&msg));
+        self.send(client, &frame);
     }
 
-    fn broadcast_event(&self, daemon_id: &str, event: &AcpEvent) {
-        let Some(s) = self.sessions.get(daemon_id) else { return };
-        if s.subscribers.is_empty() {
+    fn broadcast_session_event(&self, slot: &SessionSlot, daemon_id: &str, event: &AcpEvent) {
+        if !slot.has_subscribers.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(payload) = serde_json::to_value(event) else { return };
-        let frame = Arc::new(encode(&json!({
-            "event": "acp",
-            "daemon_id": daemon_id,
-            "payload": payload,
-        })));
-        for c in &s.subscribers {
-            self.send(*c, &frame);
-        }
+        let Some(frame) = encode_event_frame(daemon_id, event) else { return };
+        let mut s = slot.lock();
+        broadcast_to_subscribers(&mut s.subscribers, &frame);
+        slot.sync_subscribers(&s);
     }
 
     fn alive(&self) -> usize {
-        self.sessions.values().filter(|s| s.status != DaemonStatus::Exited).count()
+        self.all_sessions()
+            .into_iter()
+            .filter(|slot| slot.lock().status != DaemonStatus::Exited)
+            .count()
     }
 }
 
@@ -626,7 +802,7 @@ pub fn run() -> io::Result<()> {
     }
     log(&format!("daemon {} listening, protocol {PROTOCOL_VERSION}", std::process::id()));
 
-    let shared: Shared = Arc::new(Mutex::new(State::default()));
+    let shared: Shared = Arc::new(DaemonState::default());
     let idle = Duration::from_millis(std::env::var(IDLE_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(IDLE_MS));
     {
         let shared = shared.clone();
@@ -645,10 +821,8 @@ fn idle_watch(shared: &Shared, idle: Duration) {
     let mut since: Option<Instant> = None;
     loop {
         thread::sleep(tick);
-        let busy = {
-            let st = lock(shared);
-            st.alive() > 0 || !st.clients.is_empty()
-        };
+        let has_clients = !read_lock(&shared.clients).is_empty();
+        let busy = has_clients || shared.alive() > 0;
         if busy {
             since = None;
         } else if since.get_or_insert_with(Instant::now).elapsed() >= idle {
@@ -662,13 +836,8 @@ fn idle_watch(shared: &Shared, idle: Duration) {
 fn serve(mut stream: UnixStream, shared: &Shared) {
     let Ok(mut out) = stream.try_clone() else { return };
     let (tx, rx) = mpsc::channel::<Arc<Vec<u8>>>();
-    let client = {
-        let mut st = lock(shared);
-        st.next_client += 1;
-        let id = st.next_client;
-        st.clients.insert(id, tx);
-        id
-    };
+    let client = shared.next_client.fetch_add(1, Ordering::Relaxed) + 1;
+    write_lock(&shared.clients).insert(client, tx);
     let writer = thread::Builder::new().name("acpd-write".into()).spawn(move || {
         while let Ok(frame) = rx.recv() {
             if out.write_all(&frame).is_err() {
@@ -679,12 +848,13 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
     while let Ok(msg) = read_frame(&mut stream) {
         handle(client, &msg, shared);
     }
-    let mut st = lock(shared);
-    st.clients.remove(&client);
-    for s in st.sessions.values_mut() {
-        s.subscribers.remove(&client);
+    write_lock(&shared.clients).remove(&client);
+    for slot in shared.all_sessions() {
+        let mut s = slot.lock();
+        if s.subscribers.remove(&client).is_some() {
+            slot.sync_subscribers(&s);
+        }
     }
-    drop(st);
     if let Ok(handle) = writer {
         let _ = handle.join();
     }
@@ -710,13 +880,13 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
     let text = |k: &str| msg.get(k).and_then(Value::as_str);
     match text("type").unwrap_or_default() {
         "hello" => {
-            lock(shared).reply(client, id, Ok(json!({ "version": PROTOCOL_VERSION, "pid": std::process::id() })));
+            shared.reply(client, id, Ok(json!({ "version": PROTOCOL_VERSION, "pid": std::process::id() })));
         }
         "list" => {
-            let st = lock(shared);
-            let mut sessions: Vec<SessionSummary> = st.sessions.values().map(DaemonSession::summary).collect();
+            let mut sessions: Vec<SessionSummary> =
+                shared.all_sessions().into_iter().map(|slot| slot.lock().summary()).collect();
             sessions.sort_by(|a, b| a.daemon_id.cmp(&b.daemon_id));
-            st.reply(client, id, Ok(json!({ "sessions": sessions })));
+            shared.reply(client, id, Ok(json!({ "sessions": sessions })));
         }
         "spawn" => {
             let cwd = text("cwd").unwrap_or_default().to_owned();
@@ -742,16 +912,17 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             }
             let resume_session = text("resume_session").map(str::to_owned);
 
-            let daemon_id = {
-                let mut st = lock(shared);
-                st.next_session += 1;
-                format!("acp-{}-{}", unix_ms() as u64, st.next_session)
-            };
+            let seq = shared.next_session.fetch_add(1, Ordering::Relaxed) + 1;
+            let daemon_id = format!("acp-{}-{}", unix_ms() as u64, seq);
             let enriched_mcp = enrich_mcp_servers(mcp_servers, &daemon_id);
             match AcpClient::spawn(&cwd, &program, &args, enriched_mcp, resume_session.clone()) {
                 Ok((acp_client, rx)) => {
                     let resolved_harness = acp_client.resolved_harness().to_owned();
                     let supports_steering = acp_client.supports_steering();
+                    let mut subscribers = HashMap::new();
+                    if let Some(tx) = shared.client_outbox(client) {
+                        subscribers.insert(client, tx);
+                    }
                     let session = DaemonSession {
                         daemon_id: daemon_id.clone(),
                         cwd: cwd.clone(),
@@ -780,14 +951,14 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         pending_steer_fallback: None,
                         replay: ReplayLog::new(REPLAY_MAX_BYTES),
                         client: acp_client,
-                        subscribers: HashSet::from([client]),
+                        subscribers,
                     };
-                    let mut st = lock(shared);
-                    st.sessions.insert(daemon_id.clone(), session);
+                    let slot = Arc::new(SessionSlot::new(session));
+                    write_lock(&shared.sessions).insert(daemon_id.clone(), slot.clone());
                     log(&format!("client {client} spawned {daemon_id} ({program}, in {cwd})"));
                     // Reply before starting the reader thread so the client registers
                     // the session's channel before the first event frame is written.
-                    st.reply(
+                    shared.reply(
                         client,
                         id,
                         Ok(json!({
@@ -796,62 +967,99 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                             "supports_steering": supports_steering,
                         })),
                     );
-                    drop(st);
-                    spawn_event_pump(shared.clone(), daemon_id, rx);
+                    spawn_event_pump(shared.clone(), daemon_id, slot, rx);
                 }
                 Err(e) => {
-                    lock(shared).reply(client, id, Err(e));
+                    shared.reply(client, id, Err(e));
                 }
             }
         }
         "attach" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
-            let mut st = lock(shared);
-            let body = match st.sessions.get_mut(daemon_id) {
-                Some(s) => {
-                    s.subscribers.insert(client);
-                    let snapshot = s.snapshot();
-                    log(&format!("client {client} attached {daemon_id} (status={:?})", s.status));
-                    serde_json::to_value(snapshot)
-                        .map(|snap| json!({ "daemon_id": daemon_id, "snapshot": snap }))
-                        .map_err(|e| e.to_string())
-                }
-                None => Err(format!("no session {daemon_id}")),
+            let Some(slot) = shared.get_session(daemon_id) else {
+                shared.reply(client, id, Err(format!("no session {daemon_id}")));
+                return;
             };
-            st.reply(client, id, body);
+            let outbox = shared.client_outbox(client);
+            let status_for_log;
+            let attach_err: Option<String>;
+            {
+                let mut s = slot.lock();
+                status_for_log = s.status;
+                // Serialize and queue the snapshot directly to the client's outbox while holding
+                // ONLY this session's lock (blocking zero other sessions), then register as a
+                // subscriber so live events arrive strictly after the attach reply.
+                let snapshot = s.snapshot();
+                attach_err = if let Some(req_id) = id {
+                    #[derive(Serialize)]
+                    struct AttachReply<'a> {
+                        id: &'a Value,
+                        ok: bool,
+                        daemon_id: &'a str,
+                        snapshot: AttachedSession,
+                    }
+                    match encode_serializable(&AttachReply {
+                        id: req_id,
+                        ok: true,
+                        daemon_id,
+                        snapshot,
+                    }) {
+                        Ok(frame) => {
+                            if let Some(tx) = &outbox {
+                                let _ = tx.send(Arc::new(frame));
+                            }
+                            None
+                        }
+                        Err(e) => Some(e),
+                    }
+                } else {
+                    None
+                };
+                if attach_err.is_none() {
+                    if let Some(tx) = outbox {
+                        s.subscribers.insert(client, tx);
+                        slot.sync_subscribers(&s);
+                    }
+                }
+            }
+            if let Some(e) = attach_err {
+                shared.reply(client, id, Err(e));
+            } else {
+                log(&format!("client {client} attached {daemon_id} (status={status_for_log:?})"));
+            }
         }
         "detach" => {
-            if let Some(s) = lock(shared).sessions.get_mut(text("daemon_id").unwrap_or_default()) {
-                s.subscribers.remove(&client);
+            if let Some(slot) = shared.get_session(text("daemon_id").unwrap_or_default()) {
+                let mut s = slot.lock();
+                if s.subscribers.remove(&client).is_some() {
+                    slot.sync_subscribers(&s);
+                }
             }
         }
         "kill" => {
             let daemon_id = text("daemon_id").unwrap_or_default().to_owned();
-            let removed = {
-                let mut st = lock(shared);
-                if let Some(s) = st.sessions.remove(&daemon_id) {
-                    log(&format!("client {client} killed {daemon_id} (status={:?})", s.status));
-                    if s.status != DaemonStatus::Exited && !s.subscribers.is_empty() {
-                        let exit_ev = AcpEvent::Exited { code: None, stderr: String::new() };
-                        if let Ok(payload) = serde_json::to_value(&exit_ev) {
-                            let frame = Arc::new(encode(&json!({
-                                "event": "acp",
-                                "daemon_id": daemon_id,
-                                "payload": payload,
-                            })));
-                            for sub in &s.subscribers {
-                                if *sub != client {
-                                    st.send(*sub, &frame);
-                                }
-                            }
+            let removed_slot = write_lock(&shared.sessions).remove(&daemon_id);
+            if let Some(slot) = removed_slot {
+                let (acp_client, status, other_subs) = {
+                    let mut s = slot.lock();
+                    let status = s.status;
+                    let subs: Vec<Outbox> = s
+                        .subscribers
+                        .drain()
+                        .filter_map(|(sub_id, tx)| (sub_id != client).then_some(tx))
+                        .collect();
+                    slot.sync_subscribers(&s);
+                    (s.client.clone(), status, subs)
+                };
+                log(&format!("client {client} killed {daemon_id} (status={status:?})"));
+                if status != DaemonStatus::Exited && !other_subs.is_empty() {
+                    let exit_ev = AcpEvent::Exited { code: None, stderr: String::new() };
+                    if let Some(frame) = encode_event_frame(&daemon_id, &exit_ev) {
+                        for tx in other_subs {
+                            let _ = tx.send(frame.clone());
                         }
                     }
-                    Some(s.client)
-                } else {
-                    None
                 }
-            };
-            if let Some(acp_client) = removed {
                 let _ = thread::Builder::new().name("acpd-kill".into()).spawn(move || {
                     acp_client.close();
                 });
@@ -864,46 +1072,47 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let blocks: Vec<PromptBlock> = match msg.get("blocks").and_then(|v| serde_json::from_value(v.clone()).ok()) {
                 Some(b) => b,
                 None => {
-                    lock(shared).reply(client, id, Err("missing blocks".into()));
+                    shared.reply(client, id, Err("missing blocks".into()));
                     return;
                 }
             };
+            let Some(slot) = shared.get_session(&daemon_id) else {
+                shared.reply(client, id, Err("Agent session is closed".to_owned()));
+                return;
+            };
             let prep = {
-                let mut st = lock(shared);
-                match st.sessions.get_mut(&daemon_id) {
-                    None => Err("Agent session is closed".to_owned()),
-                    Some(s) => match s.status {
-                        DaemonStatus::Idle => {
-                            s.status = DaemonStatus::Running;
-                            s.last_error = None;
-                            s.last_outage = None;
-                            s.pending_permissions.clear();
-                            s.pending_elicitations.clear();
-                            s.replay.push_user_prompt(display_text, attachments);
-                            Ok(s.client.clone())
-                        }
-                        DaemonStatus::Starting => Err("Agent session is still starting".into()),
-                        DaemonStatus::Running => Err("Agent session is currently busy".into()),
-                        DaemonStatus::Permission => Err("Agent session is waiting on a permission prompt".into()),
-                        DaemonStatus::Exited => Err("Agent session has exited".into()),
-                    },
+                let mut s = slot.lock();
+                match s.status {
+                    DaemonStatus::Idle => {
+                        s.status = DaemonStatus::Running;
+                        s.last_error = None;
+                        s.last_outage = None;
+                        s.pending_permissions.clear();
+                        s.pending_elicitations.clear();
+                        s.replay.push_user_prompt(display_text, attachments);
+                        Ok(s.client.clone())
+                    }
+                    DaemonStatus::Starting => Err("Agent session is still starting".into()),
+                    DaemonStatus::Running => Err("Agent session is currently busy".into()),
+                    DaemonStatus::Permission => Err("Agent session is waiting on a permission prompt".into()),
+                    DaemonStatus::Exited => Err("Agent session has exited".into()),
                 }
             };
             match prep {
                 Ok(acp_client) => match acp_client.send_prompt_blocks(&blocks) {
-                    Ok(()) => lock(shared).reply(client, id, Ok(json!({}))),
+                    Ok(()) => shared.reply(client, id, Ok(json!({}))),
                     Err(e) => {
-                        let mut st = lock(shared);
-                        if let Some(s) = st.sessions.get_mut(&daemon_id) {
+                        {
+                            let mut s = slot.lock();
                             if s.status == DaemonStatus::Running {
                                 s.status = DaemonStatus::Idle;
                             }
                             s.last_error = Some(e.clone());
                         }
-                        st.reply(client, id, Err(e));
+                        shared.reply(client, id, Err(e));
                     }
                 },
-                Err(e) => lock(shared).reply(client, id, Err(e)),
+                Err(e) => shared.reply(client, id, Err(e)),
             }
         }
         "enqueue_prompt" => {
@@ -911,37 +1120,34 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let item: DaemonQueuedPrompt = match msg.get("item").and_then(|v| serde_json::from_value(v.clone()).ok()) {
                 Some(item) => item,
                 None => {
-                    lock(shared).reply(client, id, Err("missing queued item".into()));
+                    shared.reply(client, id, Err("missing queued item".into()));
                     return;
                 }
             };
-            let should_dispatch = {
-                let mut st = lock(shared);
-                match st.sessions.get_mut(&daemon_id) {
-                    None => {
-                        st.reply(client, id, Err("Agent session is closed".into()));
-                        return;
-                    }
-                    Some(s) if s.status == DaemonStatus::Exited => {
-                        st.reply(client, id, Err("Agent session has exited".into()));
-                        return;
-                    }
-                    Some(s) => {
-                        s.queued_prompts.push(item);
-                        let idle = s.status == DaemonStatus::Idle;
-                        st.reply(client, id, Ok(json!({})));
-                        idle
-                    }
-                }
+            let Some(slot) = shared.get_session(&daemon_id) else {
+                shared.reply(client, id, Err("Agent session is closed".into()));
+                return;
             };
+            let should_dispatch = {
+                let mut s = slot.lock();
+                if s.status == DaemonStatus::Exited {
+                    drop(s);
+                    shared.reply(client, id, Err("Agent session has exited".into()));
+                    return;
+                }
+                s.queued_prompts.push(item);
+                s.status == DaemonStatus::Idle
+            };
+            shared.reply(client, id, Ok(json!({})));
             if should_dispatch {
-                dispatch_next_queued(shared, &daemon_id);
+                dispatch_next_queued(shared, &daemon_id, &slot);
             }
         }
         "remove_queued" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let queued_id = msg.get("queued_id").and_then(Value::as_u64).unwrap_or(0);
-            if let Some(s) = lock(shared).sessions.get_mut(daemon_id) {
+            if let Some(slot) = shared.get_session(daemon_id) {
+                let mut s = slot.lock();
                 s.queued_prompts.retain(|q| q.id != queued_id);
                 if s.queued_prompts.is_empty() {
                     s.force_dispatch_on_cancel = false;
@@ -952,22 +1158,26 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let rev_index = msg.get("rev_index").and_then(Value::as_u64).unwrap_or(0) as usize;
             let expected_text = text("text").unwrap_or_default();
-            if let Some(s) = lock(shared).sessions.get_mut(daemon_id) {
-                s.replay.remove_user_prompt(rev_index, expected_text);
+            if let Some(slot) = shared.get_session(daemon_id) {
+                slot.lock().replay.remove_user_prompt(rev_index, expected_text);
             }
         }
         "session_caps" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
-            let res = match lock(shared).sessions.get(daemon_id) {
-                Some(s) => Ok(json!({ "supports_steering": s.client.supports_steering() })),
+            let res = match shared.get_session(daemon_id) {
+                Some(slot) => Ok(json!({ "supports_steering": slot.lock().client.supports_steering() })),
                 None => Err("Agent session is closed".into()),
             };
-            lock(shared).reply(client, id, res);
+            shared.reply(client, id, res);
         }
         "force_queued" => {
             enum ForcePlan {
                 SendNow,
-                Steer { acp_client: Arc<AcpClient>, item: DaemonQueuedPrompt },
+                Steer {
+                    acp_client: Arc<AcpClient>,
+                    item: DaemonQueuedPrompt,
+                    dispatched_ev: AcpEvent,
+                },
                 CancelAndDispatch {
                     acp_client: Arc<AcpClient>,
                     pending_permissions: Vec<PermissionRequest>,
@@ -977,92 +1187,94 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let daemon_id = text("daemon_id").unwrap_or_default().to_owned();
             let queued_id = msg.get("queued_id").and_then(Value::as_u64).unwrap_or(0);
             let mode = text("mode").unwrap_or("auto");
+            let Some(slot) = shared.get_session(&daemon_id) else {
+                shared.reply(client, id, Err("Agent session is closed".to_owned()));
+                return;
+            };
             let plan = {
-                let mut st = lock(shared);
-                match st.sessions.get_mut(&daemon_id) {
-                    None => Err("Agent session is closed".to_owned()),
-                    Some(s) => match s.status {
-                        DaemonStatus::Exited => Err("Agent session has exited".into()),
-                        DaemonStatus::Starting => Err("Agent session is still starting".into()),
-                        status => {
-                            let pos = if queued_id == 0 {
-                                (!s.queued_prompts.is_empty()).then_some(0)
-                            } else {
-                                s.queued_prompts.iter().position(|q| q.id == queued_id)
-                            };
-                            let Some(pos) = pos else {
-                                st.reply(client, id, Err("Queued prompt not found".into()));
-                                return;
-                            };
-                            if pos != 0 {
-                                let moved = s.queued_prompts.remove(pos);
-                                s.queued_prompts.insert(0, moved);
-                            }
-                            let want_steer = match mode {
-                                "steer" => true,
-                                "interrupt" => false,
-                                _ => s.client.supports_steering(),
-                            };
-                            match status {
-                                DaemonStatus::Idle => Ok(ForcePlan::SendNow),
-                                DaemonStatus::Running if want_steer && s.client.supports_steering() => {
-                                    let item = s.queued_prompts.remove(0);
-                                    s.steering_in_flight.push_back(item.clone());
-                                    s.last_error = None;
-                                    s.last_outage = None;
-                                    s.replay.push_user_prompt(item.text.clone(), item.attachments.clone());
-                                    let acp_client = s.client.clone();
-                                    st.broadcast_event(
-                                        &daemon_id,
-                                        &AcpEvent::QueuedPromptDispatched {
-                                            queued_id: item.id,
-                                            text: item.text.clone(),
-                                            attachments: item.attachments.clone(),
-                                        },
-                                    );
-                                    Ok(ForcePlan::Steer { acp_client, item })
-                                }
-                                DaemonStatus::Running if mode == "steer" => {
-                                    Err("Agent does not support mid-turn steering".into())
-                                }
-                                DaemonStatus::Running | DaemonStatus::Permission => {
-                                    s.force_dispatch_on_cancel = true;
-                                    let pending_permissions = s.pending_permissions.drain(..).collect();
-                                    let pending_elicitations = s.pending_elicitations.drain(..).collect();
-                                    s.sync_permission_status();
-                                    Ok(ForcePlan::CancelAndDispatch {
-                                        acp_client: s.client.clone(),
-                                        pending_permissions,
-                                        pending_elicitations,
-                                    })
-                                }
-                                DaemonStatus::Starting | DaemonStatus::Exited => unreachable!(),
-                            }
+                let mut s = slot.lock();
+                match s.status {
+                    DaemonStatus::Exited => Err("Agent session has exited".into()),
+                    DaemonStatus::Starting => Err("Agent session is still starting".into()),
+                    status => {
+                        let pos = if queued_id == 0 {
+                            (!s.queued_prompts.is_empty()).then_some(0)
+                        } else {
+                            s.queued_prompts.iter().position(|q| q.id == queued_id)
+                        };
+                        let Some(pos) = pos else {
+                            drop(s);
+                            shared.reply(client, id, Err("Queued prompt not found".into()));
+                            return;
+                        };
+                        if pos != 0 {
+                            let moved = s.queued_prompts.remove(pos);
+                            s.queued_prompts.insert(0, moved);
                         }
-                    },
+                        let want_steer = match mode {
+                            "steer" => true,
+                            "interrupt" => false,
+                            _ => s.client.supports_steering(),
+                        };
+                        match status {
+                            DaemonStatus::Idle => Ok(ForcePlan::SendNow),
+                            DaemonStatus::Running if want_steer && s.client.supports_steering() => {
+                                let item = s.queued_prompts.remove(0);
+                                s.steering_in_flight.push_back(item.clone());
+                                s.last_error = None;
+                                s.last_outage = None;
+                                s.replay.push_user_prompt(item.text.clone(), item.attachments.clone());
+                                let acp_client = s.client.clone();
+                                let dispatched_ev = AcpEvent::QueuedPromptDispatched {
+                                    queued_id: item.id,
+                                    text: item.text.clone(),
+                                    attachments: item.attachments.clone(),
+                                };
+                                Ok(ForcePlan::Steer { acp_client, item, dispatched_ev })
+                            }
+                            DaemonStatus::Running if mode == "steer" => {
+                                Err("Agent does not support mid-turn steering".into())
+                            }
+                            DaemonStatus::Running | DaemonStatus::Permission => {
+                                s.force_dispatch_on_cancel = true;
+                                let pending_permissions = s.pending_permissions.drain(..).collect();
+                                let pending_elicitations = s.pending_elicitations.drain(..).collect();
+                                s.sync_permission_status();
+                                Ok(ForcePlan::CancelAndDispatch {
+                                    acp_client: s.client.clone(),
+                                    pending_permissions,
+                                    pending_elicitations,
+                                })
+                            }
+                            DaemonStatus::Starting | DaemonStatus::Exited => unreachable!(),
+                        }
+                    }
                 }
             };
             match plan {
-                Err(e) => lock(shared).reply(client, id, Err(e)),
+                Err(e) => shared.reply(client, id, Err(e)),
                 Ok(ForcePlan::SendNow) => {
-                    lock(shared).reply(client, id, Ok(json!({ "mode": "send" })));
-                    dispatch_next_queued(shared, &daemon_id);
+                    shared.reply(client, id, Ok(json!({ "mode": "send" })));
+                    dispatch_next_queued(shared, &daemon_id, &slot);
                 }
-                Ok(ForcePlan::Steer { acp_client, item }) => match acp_client.steer_prompt_blocks(&item.blocks) {
-                    Ok(()) => lock(shared).reply(client, id, Ok(json!({ "mode": "steer" }))),
-                    Err(e) => {
-                        let mut st = lock(shared);
-                        if let Some(s) = st.sessions.get_mut(&daemon_id) {
-                            if let Some(idx) = s.steering_in_flight.iter().position(|q| q.id == item.id) {
-                                s.steering_in_flight.remove(idx);
+                Ok(ForcePlan::Steer { acp_client, item, dispatched_ev }) => {
+                    shared.broadcast_session_event(&slot, &daemon_id, &dispatched_ev);
+                    match acp_client.steer_prompt_blocks(&item.blocks) {
+                        Ok(()) => shared.reply(client, id, Ok(json!({ "mode": "steer" }))),
+                        Err(e) => {
+                            {
+                                let mut s = slot.lock();
+                                if let Some(idx) = s.steering_in_flight.iter().position(|q| q.id == item.id) {
+                                    s.steering_in_flight.remove(idx);
+                                }
+                                s.last_error = Some(e.clone());
                             }
-                            s.last_error = Some(e.clone());
+                            shared.reply(client, id, Err(e));
                         }
-                        st.reply(client, id, Err(e));
                     }
-                },
+                }
                 Ok(ForcePlan::CancelAndDispatch { acp_client, pending_permissions, pending_elicitations }) => {
-                    lock(shared).reply(client, id, Ok(json!({ "mode": "cancel_and_dispatch" })));
+                    shared.reply(client, id, Ok(json!({ "mode": "cancel_and_dispatch" })));
                     for req in pending_permissions {
                         acp_client.respond_permission(req.request_id, None);
                     }
@@ -1075,17 +1287,15 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
         }
         "cancel" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
-            let cancel_plan = {
-                let mut st = lock(shared);
-                st.sessions.get_mut(daemon_id).map(|s| {
-                    s.force_dispatch_on_cancel = false;
-                    s.pending_steer_fallback = None;
-                    let perms: Vec<PermissionRequest> = s.pending_permissions.drain(..).collect();
-                    let elics: Vec<ElicitationRequest> = s.pending_elicitations.drain(..).collect();
-                    s.sync_permission_status();
-                    (s.client.clone(), perms, elics)
-                })
-            };
+            let cancel_plan = shared.get_session(daemon_id).map(|slot| {
+                let mut s = slot.lock();
+                s.force_dispatch_on_cancel = false;
+                s.pending_steer_fallback = None;
+                let perms: Vec<PermissionRequest> = s.pending_permissions.drain(..).collect();
+                let elics: Vec<ElicitationRequest> = s.pending_elicitations.drain(..).collect();
+                s.sync_permission_status();
+                (s.client.clone(), perms, elics)
+            });
             if let Some((c, perms, elics)) = cancel_plan {
                 for req in perms {
                     c.respond_permission(req.request_id, None);
@@ -1099,40 +1309,38 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
         "set_mode" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let mode_id = text("mode_id").unwrap_or_default();
-            let acp_client = lock(shared).sessions.get(daemon_id).map(|s| s.client.clone());
+            let acp_client = shared.get_session(daemon_id).map(|slot| slot.lock().client.clone());
             let res = match acp_client {
                 Some(c) => c.set_mode(mode_id).map(|()| json!({})),
                 None => Err("Agent session is closed".into()),
             };
-            lock(shared).reply(client, id, res);
+            shared.reply(client, id, res);
         }
         "set_model" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let config_id = text("config_id");
             let model_id = text("model_id").unwrap_or_default();
-            let acp_client = lock(shared).sessions.get(daemon_id).map(|s| s.client.clone());
+            let acp_client = shared.get_session(daemon_id).map(|slot| slot.lock().client.clone());
             let res = match acp_client {
                 Some(c) => c.set_model(config_id, model_id).map(|()| json!({})),
                 None => Err("Agent session is closed".into()),
             };
-            lock(shared).reply(client, id, res);
+            shared.reply(client, id, res);
         }
         "respond_permission" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let request_id = msg.get("request_id").cloned().unwrap_or(Value::Null);
             let option_id = text("option_id").map(str::to_owned);
-            let acp_client = {
-                let mut st = lock(shared);
-                st.sessions.get_mut(daemon_id).map(|s| {
-                    if let Some(pos) = s.pending_permissions.iter().position(|r| r.request_id == request_id) {
-                        s.pending_permissions.remove(pos);
-                    } else if request_id.is_null() {
-                        s.pending_permissions.pop_front();
-                    }
-                    s.sync_permission_status();
-                    s.client.clone()
-                })
-            };
+            let acp_client = shared.get_session(daemon_id).map(|slot| {
+                let mut s = slot.lock();
+                if let Some(pos) = s.pending_permissions.iter().position(|r| r.request_id == request_id) {
+                    s.pending_permissions.remove(pos);
+                } else if request_id.is_null() {
+                    s.pending_permissions.pop_front();
+                }
+                s.sync_permission_status();
+                s.client.clone()
+            });
             if let Some(c) = acp_client {
                 c.respond_permission(request_id, option_id.as_deref());
             }
@@ -1142,24 +1350,22 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let request_id = msg.get("request_id").cloned().unwrap_or(Value::Null);
             let action = text("action").unwrap_or("cancel").to_owned();
             let content = msg.get("content").filter(|v| !v.is_null()).cloned();
-            let acp_client = {
-                let mut st = lock(shared);
-                st.sessions.get_mut(daemon_id).map(|s| {
-                    if let Some(pos) = s.pending_elicitations.iter().position(|r| r.request_id == request_id) {
-                        s.pending_elicitations.remove(pos);
-                    } else if request_id.is_null() {
-                        s.pending_elicitations.pop_front();
-                    }
-                    s.sync_permission_status();
-                    s.client.clone()
-                })
-            };
+            let acp_client = shared.get_session(daemon_id).map(|slot| {
+                let mut s = slot.lock();
+                if let Some(pos) = s.pending_elicitations.iter().position(|r| r.request_id == request_id) {
+                    s.pending_elicitations.remove(pos);
+                } else if request_id.is_null() {
+                    s.pending_elicitations.pop_front();
+                }
+                s.sync_permission_status();
+                s.client.clone()
+            });
             if let Some(c) = acp_client {
                 c.respond_elicitation(request_id, &action, content);
             }
         }
         other => {
-            lock(shared).reply(client, id, Err(format!("unknown request {other}")));
+            shared.reply(client, id, Err(format!("unknown request {other}")));
         }
     }
 }
@@ -1170,22 +1376,36 @@ enum PumpAction {
     DispatchSteerFallback(DaemonQueuedPrompt),
 }
 
-fn spawn_event_pump(shared: Shared, daemon_id: String, mut rx: UnboundedReceiver<AcpEvent>) {
+fn spawn_event_pump(
+    shared: Shared,
+    daemon_id: String,
+    slot: Arc<SessionSlot>,
+    mut rx: UnboundedReceiver<AcpEvent>,
+) {
     let _ = thread::Builder::new().name("acpd-pump".into()).spawn(move || {
         while let Some(event) = rx.blocking_recv() {
+            // Pre-encode outside the session lock whenever subscribers exist so
+            // JSON serialization never extends lock hold time.
+            let pre_encoded = if slot.has_subscribers.load(Ordering::Relaxed) {
+                encode_event_frame(&daemon_id, &event)
+            } else {
+                None
+            };
             let action = {
-                let mut st = lock(&shared);
-                let Some(s) = st.sessions.get_mut(&daemon_id) else {
-                    break;
-                };
-                let action = apply_daemon_event(s, &event);
-                st.broadcast_event(&daemon_id, &event);
+                let mut s = slot.lock();
+                let action = apply_daemon_event(&mut s, &event);
+                if !s.subscribers.is_empty() {
+                    if let Some(frame) = pre_encoded.or_else(|| encode_event_frame(&daemon_id, &event)) {
+                        broadcast_to_subscribers(&mut s.subscribers, &frame);
+                        slot.sync_subscribers(&s);
+                    }
+                }
                 action
             };
             match action {
                 PumpAction::None => {}
-                PumpAction::DispatchNextQueued => dispatch_next_queued(&shared, &daemon_id),
-                PumpAction::DispatchSteerFallback(item) => dispatch_steer_fallback(&shared, &daemon_id, item),
+                PumpAction::DispatchNextQueued => dispatch_next_queued(&shared, &daemon_id, &slot),
+                PumpAction::DispatchSteerFallback(item) => dispatch_steer_fallback(&shared, &daemon_id, &slot, item),
             }
         }
     });
@@ -1421,10 +1641,9 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
     }
 }
 
-fn dispatch_steer_fallback(shared: &Shared, daemon_id: &str, item: DaemonQueuedPrompt) {
+fn dispatch_steer_fallback(shared: &Shared, daemon_id: &str, slot: &SessionSlot, item: DaemonQueuedPrompt) {
     let acp_client = {
-        let mut st = lock(shared);
-        let Some(s) = st.sessions.get_mut(daemon_id) else { return };
+        let mut s = slot.lock();
         if s.status != DaemonStatus::Idle {
             return;
         }
@@ -1436,21 +1655,20 @@ fn dispatch_steer_fallback(shared: &Shared, daemon_id: &str, item: DaemonQueuedP
         s.client.clone()
     };
     if let Err(e) = acp_client.send_prompt_blocks(&item.blocks) {
-        let mut st = lock(shared);
-        if let Some(s) = st.sessions.get_mut(daemon_id) {
+        {
+            let mut s = slot.lock();
             if s.status == DaemonStatus::Running {
                 s.status = DaemonStatus::Idle;
             }
             s.last_error = Some(e.clone());
         }
-        st.broadcast_event(daemon_id, &AcpEvent::TurnDone { stop_reason: None, error: Some(e) });
+        shared.broadcast_session_event(slot, daemon_id, &AcpEvent::TurnDone { stop_reason: None, error: Some(e) });
     }
 }
 
-fn dispatch_next_queued(shared: &Shared, daemon_id: &str) {
+fn dispatch_next_queued(shared: &Shared, daemon_id: &str, slot: &SessionSlot) {
     let popped = {
-        let mut st = lock(shared);
-        let Some(s) = st.sessions.get_mut(daemon_id) else { return };
+        let mut s = slot.lock();
         if s.status != DaemonStatus::Idle || s.queued_prompts.is_empty() {
             return;
         }
@@ -1462,26 +1680,24 @@ fn dispatch_next_queued(shared: &Shared, daemon_id: &str) {
         s.pending_elicitations.clear();
         s.replay.push_user_prompt(item.text.clone(), item.attachments.clone());
         let client = s.client.clone();
-        st.broadcast_event(
-            daemon_id,
-            &AcpEvent::QueuedPromptDispatched {
-                queued_id: item.id,
-                text: item.text.clone(),
-                attachments: item.attachments.clone(),
-            },
-        );
-        (client, item)
+        let ev = AcpEvent::QueuedPromptDispatched {
+            queued_id: item.id,
+            text: item.text.clone(),
+            attachments: item.attachments.clone(),
+        };
+        (client, item, ev)
     };
-    let (acp_client, item) = popped;
+    let (acp_client, item, dispatched_ev) = popped;
+    shared.broadcast_session_event(slot, daemon_id, &dispatched_ev);
     if let Err(e) = acp_client.send_prompt_blocks(&item.blocks) {
-        let mut st = lock(shared);
-        if let Some(s) = st.sessions.get_mut(daemon_id) {
+        {
+            let mut s = slot.lock();
             if s.status == DaemonStatus::Running {
                 s.status = DaemonStatus::Idle;
             }
             s.last_error = Some(e.clone());
         }
-        st.broadcast_event(daemon_id, &AcpEvent::TurnDone { stop_reason: None, error: Some(e) });
+        shared.broadcast_session_event(slot, daemon_id, &AcpEvent::TurnDone { stop_reason: None, error: Some(e) });
     }
 }
 
@@ -1978,7 +2194,7 @@ mod tests {
 
     #[test]
     fn session_persists_across_client_disconnect_and_replays_mid_turn_work() {
-        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let shared: Shared = Arc::new(DaemonState::default());
         let conn1 = connect_in_memory(&shared);
 
         // Mock ACP agent that takes ~250ms to finish a turn after receiving a prompt,
@@ -2049,11 +2265,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let done = {
-                let st = lock(&shared);
-                let s = st.sessions.get(&daemon_id).expect("session still alive in daemon");
+                let slot = shared.get_session(&daemon_id).expect("session still alive in daemon");
+                let s = slot.lock();
                 s.status == DaemonStatus::Idle
                     && s.queued_prompts.is_empty()
-                    && s.replay.items.iter().filter(|i| matches!(i, ReplayItem::TurnDone { .. })).count() == 2
+                    && s.replay.items.iter().filter(|e| matches!(e.item, ReplayItem::TurnDone { .. })).count() == 2
             };
             if done {
                 break;
@@ -2098,7 +2314,7 @@ mod tests {
         // Explicit kill ends the session.
         handle2.kill();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while lock(&shared).sessions.contains_key(&daemon_id) {
+        while shared.get_session(&daemon_id).is_some() {
             assert!(Instant::now() < deadline, "kill did not remove session");
             thread::sleep(Duration::from_millis(10));
         }
@@ -2106,7 +2322,7 @@ mod tests {
 
     #[test]
     fn pending_permission_survives_disconnect_and_reattaches() {
-        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let shared: Shared = Arc::new(DaemonState::default());
         let conn1 = connect_in_memory(&shared);
 
         let mock_script = r#"
@@ -2156,10 +2372,12 @@ mod tests {
         // Wait until the daemon captures the pending permission request.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if lock(&shared)
-                .sessions
-                .get(&daemon_id)
-                .is_some_and(|s| s.status == DaemonStatus::Permission && !s.pending_permissions.is_empty())
+            if shared
+                .get_session(&daemon_id)
+                .is_some_and(|slot| {
+                    let s = slot.lock();
+                    s.status == DaemonStatus::Permission && !s.pending_permissions.is_empty()
+                })
             {
                 break;
             }
@@ -2390,7 +2608,7 @@ mod tests {
 
     #[test]
     fn force_queued_uses_native_steering_when_supported_and_falls_back_on_prompt_required() {
-        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let shared: Shared = Arc::new(DaemonState::default());
         let conn = connect_in_memory(&shared);
 
         // Mock omp-like ACP server advertising `_meta.steering.supported: true`.
@@ -2502,7 +2720,7 @@ mod tests {
 
     #[test]
     fn force_queued_cancels_and_dispatches_when_steering_unsupported() {
-        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let shared: Shared = Arc::new(DaemonState::default());
         let conn = connect_in_memory(&shared);
 
         // Mock agy-like ACP server without `_meta.steering`.
@@ -2576,7 +2794,7 @@ mod tests {
 
     #[test]
     fn force_queued_interrupt_cancels_even_when_steering_is_supported() {
-        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let shared: Shared = Arc::new(DaemonState::default());
         let conn = connect_in_memory(&shared);
 
         let mock_script = r#"
@@ -2649,7 +2867,7 @@ mod tests {
 
     #[test]
     fn concurrent_permissions_queue_in_order_survive_reattach_and_all_complete() {
-        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let shared: Shared = Arc::new(DaemonState::default());
         let conn1 = connect_in_memory(&shared);
 
         // Mock ACP server that sends two concurrent `session/request_permission`
@@ -2708,10 +2926,12 @@ mod tests {
         // Wait until both permission requests are buffered in acpd, then disconnect.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if lock(&shared)
-                .sessions
-                .get(&daemon_id)
-                .is_some_and(|s| s.status == DaemonStatus::Permission && s.pending_permissions.len() == 2)
+            if shared
+                .get_session(&daemon_id)
+                .is_some_and(|slot| {
+                    let s = slot.lock();
+                    s.status == DaemonStatus::Permission && s.pending_permissions.len() == 2
+                })
             {
                 break;
             }
@@ -2734,8 +2954,8 @@ mod tests {
         handle2.respond_permission(json!(77), Some("allow"));
         assert_eq!(next_ev(&mut rx2), AcpEvent::TextChunk("ran-a;".into()));
         {
-            let st = lock(&shared);
-            let sess = st.sessions.get(&daemon_id).expect("session");
+            let slot = shared.get_session(&daemon_id).expect("session");
+            let sess = slot.lock();
             assert_eq!(sess.status, DaemonStatus::Permission);
             assert_eq!(sess.pending_permissions.len(), 1);
             assert_eq!(sess.pending_permissions[0].request_id, json!(78));
@@ -2745,14 +2965,14 @@ mod tests {
         handle2.respond_permission(json!(78), Some("allow"));
         assert_eq!(next_ev(&mut rx2), AcpEvent::TextChunk("ran-b;".into()));
         assert_eq!(next_ev(&mut rx2), AcpEvent::TurnDone { stop_reason: Some("end_turn".into()), error: None });
-        assert_eq!(lock(&shared).sessions.get(&daemon_id).unwrap().status, DaemonStatus::Idle);
+        assert_eq!(shared.get_session(&daemon_id).unwrap().lock().status, DaemonStatus::Idle);
 
         handle2.kill();
     }
 
     #[test]
     fn cancel_responds_to_all_queued_permissions_and_tool_completion_prunes_stale() {
-        let shared: Shared = Arc::new(Mutex::new(State::default()));
+        let shared: Shared = Arc::new(DaemonState::default());
         let conn = connect_in_memory(&shared);
 
         let mock_script = r#"
@@ -2813,7 +3033,7 @@ mod tests {
         // Cancel must reply-cancel BOTH queued permissions so the agent unblocks immediately.
         handle.cancel();
         assert_eq!(next_ev(&mut rx), AcpEvent::TurnDone { stop_reason: Some("cancelled".into()), error: None });
-        assert_eq!(lock(&shared).sessions.get(&daemon_id).unwrap().status, DaemonStatus::Idle);
+        assert_eq!(shared.get_session(&daemon_id).unwrap().lock().status, DaemonStatus::Idle);
 
         // Next turn: a superseded tool call whose status becomes Failed prunes its pending permission.
         handle
@@ -2821,11 +3041,11 @@ mod tests {
             .expect("send supersede");
         assert!(matches!(next_ev(&mut rx), AcpEvent::PermissionRequest(p) if p.request_id == json!(91)));
         assert!(matches!(next_ev(&mut rx), AcpEvent::ToolCallUpdate(p) if p.id == "tc_stale"));
-        let st = lock(&shared);
-        let sess = st.sessions.get(&daemon_id).expect("session");
+        let slot = shared.get_session(&daemon_id).expect("session");
+        let sess = slot.lock();
         assert!(sess.pending_permissions.is_empty());
         assert_eq!(sess.status, DaemonStatus::Running);
-        drop(st);
+        drop(sess);
 
         handle.kill();
     }
@@ -2890,5 +3110,126 @@ mod tests {
         // Different model clears stale size while preserving used count.
         clear_usage_size_on_model_change(Some("claude-sonnet-4-5"), "gemini-2.5-pro", &mut usage);
         assert_eq!(usage, Some(ContextUsage { used: 60_000, size: None }));
+    }
+
+    #[test]
+    fn replay_log_tool_index_stays_accurate_across_trim_and_user_prompt_removal() {
+        let mut log = ReplayLog::new(600);
+        log.push_user_prompt("first".into(), None);
+        log.push_tool_call(ToolCallData {
+            id: "t1".into(),
+            title: "Run 1".into(),
+            name: None,
+            kind: None,
+            status: crate::acp::ToolStatus::InProgress,
+            output: String::new(),
+            raw_input: Some(json!({ "cmd": "echo hi" })),
+        });
+        log.push_user_prompt("second".into(), None);
+        log.push_tool_call(ToolCallData {
+            id: "t2".into(),
+            title: "Run 2".into(),
+            name: None,
+            kind: None,
+            status: crate::acp::ToolStatus::InProgress,
+            output: String::new(),
+            raw_input: None,
+        });
+
+        // Remove the middle user prompt ("second"), shifting t2's deque index down by 1.
+        assert!(log.remove_user_prompt(0, "second"));
+        log.apply_tool_patch(&ToolCallPatch {
+            id: "t2".into(),
+            title: None,
+            name: None,
+            kind: None,
+            status: Some(crate::acp::ToolStatus::Completed),
+            output: Some("patched after remove".into()),
+            raw_input: None,
+        });
+        let snap = log.snapshot();
+        assert!(snap.iter().any(|item| matches!(
+            item,
+            ReplayItem::ToolCall { data } if data.id == "t2" && data.output == "patched after remove"
+        )));
+
+        // Force front eviction via trim(); t2 remains patchable via base_offset.
+        log.push_assistant(&"x".repeat(450));
+        log.apply_tool_patch(&ToolCallPatch {
+            id: "t2".into(),
+            title: Some("Run 2 updated".into()),
+            name: None,
+            kind: None,
+            status: None,
+            output: None,
+            raw_input: None,
+        });
+        assert!(log.snapshot().iter().any(|item| matches!(
+            item,
+            ReplayItem::ToolCall { data } if data.id == "t2" && data.title == "Run 2 updated"
+        )));
+    }
+
+    #[test]
+    fn replay_log_caps_oversized_tool_output_preserving_earlier_history() {
+        let mut log = ReplayLog::new(REPLAY_MAX_BYTES);
+        log.push_user_prompt("keep this prompt".into(), None);
+        let huge = "😀".repeat(200_000); // ~800 KiB multi-byte UTF-8
+        log.push_tool_call(ToolCallData {
+            id: "big".into(),
+            title: "Cat huge".into(),
+            name: None,
+            kind: None,
+            status: crate::acp::ToolStatus::Completed,
+            output: huge,
+            raw_input: None,
+        });
+        let snap = log.snapshot();
+        assert_eq!(snap.len(), 2);
+        assert!(matches!(&snap[0], ReplayItem::UserPrompt { text, .. } if text == "keep this prompt"));
+        match &snap[1] {
+            ReplayItem::ToolCall { data } => {
+                assert!(data.output.len() <= MAX_REPLAY_TOOL_OUTPUT_BYTES + 64);
+                assert!(data.output.contains("[truncated "));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn per_session_lock_does_not_block_unrelated_daemon_requests() {
+        let shared: Shared = Arc::new(DaemonState::default());
+        let conn_a = connect_in_memory(&shared);
+        let conn_b = connect_in_memory(&shared);
+        let mock_script = r#"
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp"}}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_lock"}}'
+                        ;;
+                esac
+            done
+        "#;
+        let (handle_a, _rx_a) = DaemonHandle::spawn_on(
+            conn_a,
+            "/tmp",
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "mock",
+            Vec::new(),
+            None,
+        )
+        .expect("spawn A");
+        let slot_a = shared.get_session(handle_a.daemon_id()).expect("slot A");
+
+        // Hold session A's mutex; an unrelated client's `hello` must still complete immediately.
+        let _guard_a = slot_a.lock();
+        let reply = conn_b.request(json!({ "type": "hello" }), None).expect("hello while A locked");
+        assert_eq!(reply["ok"], true);
+        drop(_guard_a);
+        handle_a.kill();
     }
 }
