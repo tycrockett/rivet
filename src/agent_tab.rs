@@ -285,10 +285,10 @@ impl ComposerSegment {
     }
 }
 
-/// Detects when typing a single space immediately after `$<tag>` (at start of
-/// input or preceded by whitespace) should transform `$<tag> ` into a semantic
-/// block card. Accepts any non-empty, non-whitespace tag name; ignores pastes
-/// and deletions.
+/// Detects when typing a single space immediately after `><tag>` (at start of
+/// input or preceded by whitespace) should transform `><tag> ` into a semantic
+/// block card. Accepts any non-empty, valid XML tag name without whitespace or
+/// angle brackets; ignores bare `> `, `>> `, `>= `, pastes, and deletions.
 fn detect_semantic_trigger(prev: &str, next: &str, caret_before: Option<usize>) -> Option<SemanticTrigger> {
     let prefix = prev
         .char_indices()
@@ -309,7 +309,7 @@ fn detect_semantic_trigger(prev: &str, next: &str, caret_before: Option<usize>) 
     if inserted != " " {
         return None;
     }
-    // When typing a space immediately before an existing space (e.g. `$orient` before ` world`),
+    // When typing a space immediately before an existing space (e.g. `>orient` before ` world`),
     // common-prefix walks past the existing space; disambiguate using the pre-edit caret.
     let mut space_pos = prefix;
     if let Some(c) = caret_before {
@@ -326,8 +326,8 @@ fn detect_semantic_trigger(prev: &str, next: &str, caret_before: Option<usize>) 
         .rfind(char::is_whitespace)
         .map_or(0, |i| i + head[i..].chars().next().map_or(1, char::len_utf8));
     let token = &head[token_start..];
-    let tag = token.strip_prefix('$')?;
-    if tag.is_empty() {
+    let tag = token.strip_prefix('>')?;
+    if !is_valid_xml_semantic_tag(tag) || tag.starts_with('=') {
         return None;
     }
     Some(SemanticTrigger {
@@ -5841,14 +5841,15 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     });
     let hub_ctx = use_context::<crate::hub::Hub>();
     let palette_open = computed(move || hub_ctx.is_some_and(|h| h.palette.with(Option::is_some)));
-    let composer_focus = ComposerFocus::new(shell, group, column_active, live.composer_segments);
+    let composer_focus = ComposerFocus::new(shell, group, column_active, live.composer_segments, live.pending_focus);
     let should_auto_focus = column_active.get_untracked()
         && !shell.panes_overlay.get_untracked()
         && (!palette_open.get_untracked() || shell.focus_pending.get_untracked());
 
     // Focus the composer input when this column becomes active, when a tab/column
-    // click requests focus (`focus_pending`), or when the palette / panes overlay
-    // closes over it — mirroring `TermView`.
+    // click requests focus (`focus_pending`) while no composer input is focused or
+    // targeted, or when the palette / panes overlay closes over it — mirroring `TermView`.
+    let was_ready = Cell::new(false);
     let was_open = Cell::new(palette_open.get_untracked());
     {
         let focus = composer_focus.clone();
@@ -5856,14 +5857,23 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
             let ready = column_active.get() && !shell.panes_overlay.get();
             let pending = shell.focus_pending.get();
             let open = palette_open.get();
+            let prev_ready = was_ready.replace(ready);
             let prev_open = was_open.replace(open);
             if open && !prev_open {
-                untracked(|| shell.focus_pending.set(false));
+                if pending {
+                    untracked(|| shell.focus_pending.set(false));
+                }
                 return;
             }
             if ready && (!open || pending) {
-                focus.focus();
-                untracked(|| shell.focus_pending.set(false));
+                let became_ready = !prev_ready;
+                let palette_closed = prev_open && !open;
+                if became_ready || palette_closed || (pending && !focus.has_active_or_requested_focus()) {
+                    focus.focus();
+                }
+                if pending {
+                    untracked(|| shell.focus_pending.set(false));
+                }
             }
         });
     }
@@ -5999,9 +6009,16 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
         .min_h(px(0.0))
         .flex_col()
         .on_press(move |_: &PressEvent| {
-            shell.focus_column(group);
-            press_focus.focus();
-            shell.focus_pending.set(false);
+            let was_active = column_active.get_untracked();
+            if !was_active {
+                shell.focus_column(group);
+            }
+            if !was_active || !press_focus.has_active_or_requested_focus() {
+                press_focus.focus();
+            }
+            if shell.focus_pending.get_untracked() {
+                shell.focus_pending.set(false);
+            }
         })
         .child(
             dot_wave_backdrop(play_wave)
@@ -13068,6 +13085,9 @@ fn caret_at_segment_edges(
     if selection.0 != selection.1 {
         return (false, false);
     }
+    if text.is_empty() {
+        return (true, true);
+    }
     let caret_byte = byte_of(text, selection.0).min(text.len());
     let mut at_top = !text[..caret_byte].contains('\n');
     let mut at_bottom = !text[caret_byte..].contains('\n');
@@ -13150,6 +13170,34 @@ fn navigate_composer_down(live: &LiveAgent, focused_seg_id: u64) -> bool {
     false
 }
 
+/// Handles pressing Left from offset 0 of composer segment `focused_seg_id`,
+/// moving focus to the end of the preceding segment when one exists.
+fn navigate_composer_left(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let prev_id = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
+        idx.checked_sub(1).map(|p| segs[p].id)
+    });
+    if let Some(prev_id) = prev_id {
+        request_segment_focus(live, prev_id, None);
+        return true;
+    }
+    false
+}
+
+/// Handles pressing Right from the end of composer segment `focused_seg_id`,
+/// moving focus to the start of the next segment when one exists.
+fn navigate_composer_right(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let next_id = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
+        segs.get(idx + 1).map(|s| s.id)
+    });
+    if let Some(next_id) = next_id {
+        request_segment_focus(live, next_id, Some(0));
+        return true;
+    }
+    false
+}
+
 /// Coordinates focusing the ACP composer's active/last-used/trailing input
 /// when the ACP pane is clicked, its column becomes active, or the Rivet OS
 /// window regains focus — without disturbing caret position or selection when
@@ -13160,9 +13208,11 @@ struct ComposerFocus {
     group: u64,
     column_active: Memo<bool>,
     focused_seg: Signal<Option<u64>>,
+    requested_seg: Rc<Cell<Option<u64>>>,
     last_focused_seg: Rc<Cell<Option<u64>>>,
     segment_refs: Rc<RefCell<HashMap<u64, ElementRef>>>,
     segments: Signal<Vec<ComposerSegment>>,
+    pending_focus: Signal<Option<(u64, u64, Option<u32>)>>,
 }
 
 impl ComposerFocus {
@@ -13171,43 +13221,106 @@ impl ComposerFocus {
         group: u64,
         column_active: Memo<bool>,
         segments: Signal<Vec<ComposerSegment>>,
+        pending_focus: Signal<Option<(u64, u64, Option<u32>)>>,
     ) -> Self {
         Self {
             shell,
             group,
             column_active,
             focused_seg: signal(None),
+            requested_seg: Rc::new(Cell::new(None)),
             last_focused_seg: Rc::new(Cell::new(None)),
             segment_refs: Rc::new(RefCell::new(HashMap::new())),
             segments,
+            pending_focus,
         }
     }
 
     fn register(&self, seg_id: u64, input_ref: ElementRef) {
         self.segment_refs.borrow_mut().insert(seg_id, input_ref);
         let refs = self.segment_refs.clone();
+        let requested = self.requested_seg.clone();
+        let last = self.last_focused_seg.clone();
         cleanup(move || {
             refs.borrow_mut().remove(&seg_id);
+            if requested.get() == Some(seg_id) {
+                requested.set(None);
+            }
+            if last.get() == Some(seg_id) {
+                last.set(None);
+            }
         });
     }
 
+    fn note_requested(&self, seg_id: u64) {
+        if self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == seg_id)) {
+            self.requested_seg.set(Some(seg_id));
+            self.last_focused_seg.set(Some(seg_id));
+        }
+    }
+
+    fn has_active_or_requested_focus(&self) -> bool {
+        self.focused_seg.get_untracked().is_some()
+            || self.requested_seg.get().is_some()
+            || self.pending_focus.with_untracked(Option::is_some)
+    }
+
     fn on_segment_focus(&self, seg_id: u64) {
+        self.requested_seg.set(None);
         self.last_focused_seg.set(Some(seg_id));
         if !self.column_active.get_untracked() {
             self.shell.focus_column(self.group);
         }
     }
 
+    fn focus_segment(&self, seg_id: u64) {
+        if !self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == seg_id)) {
+            return;
+        }
+        let was_active = self.column_active.get_untracked();
+        let already_focused = self.focused_seg.get_untracked() == Some(seg_id);
+        if already_focused {
+            self.requested_seg.set(None);
+            self.last_focused_seg.set(Some(seg_id));
+        } else {
+            self.note_requested(seg_id);
+        }
+        if !was_active {
+            self.shell.focus_column(self.group);
+        }
+        if self.shell.focus_pending.get_untracked() {
+            self.shell.focus_pending.set(false);
+        }
+        if !was_active || !already_focused {
+            let input_ref = self.segment_refs.borrow().get(&seg_id).copied();
+            if let Some(input_ref) = input_ref {
+                input_ref.focus();
+            }
+        }
+    }
+
     fn focus(&self) {
+        let pending_target = self.pending_focus.with_untracked(|p| p.map(|(_, seg_id, _)| seg_id));
         let input_ref = {
             let refs = self.segment_refs.borrow();
-            let target = self
-                .focused_seg
-                .get_untracked()
-                .or_else(|| self.last_focused_seg.get())
-                .filter(|seg_id| refs.contains_key(seg_id))
-                .or_else(|| self.segments.with_untracked(|segs| segs.last().map(|s| s.id)));
-            target.and_then(|seg_id| refs.get(&seg_id).copied())
+            let valid = |seg_id: &u64| {
+                refs.contains_key(seg_id)
+                    && self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == *seg_id))
+            };
+            if let Some(pid) = pending_target {
+                // If a segment focus transition is pending for a newly mounting segment,
+                // do not steal focus back to a previously focused segment while it mounts.
+                refs.get(&pid).copied()
+            } else {
+                let target = self
+                    .requested_seg
+                    .get()
+                    .filter(valid)
+                    .or_else(|| self.focused_seg.get_untracked().filter(valid))
+                    .or_else(|| self.last_focused_seg.get().filter(valid))
+                    .or_else(|| self.segments.with_untracked(|segs| segs.last().map(|s| s.id)));
+                target.and_then(|seg_id| refs.get(&seg_id).copied())
+            }
         };
         if let Some(input_ref) = input_ref {
             input_ref.focus();
@@ -13239,7 +13352,7 @@ struct ComposerCtx {
 
 /// Editable ordinary text segment inside the composer, preserving inline
 /// `[Image #N]` / `[Note: ...]` / `[↗ ...]` pill rendering, Bolt block caret,
-/// and `$<tag> ` semantic block trigger detection.
+/// and `><tag> ` semantic block trigger detection.
 fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>) -> AnyElement {
     let segments = ctx.live.composer_segments;
     let attachments = ctx.live.attachments;
@@ -13259,6 +13372,9 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
     let input_ref = element_ref();
     ctx.composer_focus.register(seg_id, input_ref);
     let composer_focus_on_focus = ctx.composer_focus.clone();
+    let composer_focus_on_pending = ctx.composer_focus.clone();
+    let composer_focus_on_down = ctx.composer_focus.clone();
+    let composer_focus_on_press = ctx.composer_focus.clone();
     let has_blocks = move || segments.with(|s| s.len() > 1);
     let is_last = move || segments.with(|s| s.last().is_some_and(|last| last.id == seg_id));
     let height = signal(if segments.with_untracked(|s| s.len() > 1) { 36.0_f32 } else { 44.0_f32 });
@@ -13274,6 +13390,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
         let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|t| utf16_of(t, t.len())));
         selection.set((pos as usize, pos as usize));
         force_sel.set((pos, pos));
+        ctx.composer_focus.note_requested(seg_id);
         true
     } else {
         pending_focus.with_untracked(Option::is_none) && ctx.initial_focus_id == Some(seg_id)
@@ -13293,6 +13410,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
             let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|t| utf16_of(t, t.len())));
             selection.set((pos as usize, pos as usize));
             force_sel.set((pos, pos));
+            composer_focus_on_pending.note_requested(seg_id);
             input_ref.focus();
         });
     }
@@ -13322,6 +13440,8 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
         .relative()
         .w_full()
         .overflow_hidden()
+        .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(seg_id))
+        .on_press(move || composer_focus_on_press.focus_segment(seg_id))
         .child(
             view()
                 .absolute()
@@ -13362,6 +13482,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                     sel.set(0);
                     if let Some(trigger) = detect_semantic_trigger(&prev, t, Some(caret_before)) {
                         transform_text_to_semantic_block(&live_change, seg_id, trigger);
+                        focused_visual.set(None);
                         prune_removed_tags(&live_change);
                         return;
                     }
@@ -13444,6 +13565,13 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                 })
                 .on_content_size_change(move |s: &Size<Points>| {
                     content_h.set(s.height.0);
+                    if focused_seg.get_untracked() == Some(seg_id) {
+                        focused_visual.update(|v| {
+                            if let Some((_, _, ch, _)) = v {
+                                *ch = s.height.0;
+                            }
+                        });
+                    }
                     let min_h = if segments.with_untracked(|segs| segs.len() > 1) { 36.0 } else { 44.0 };
                     height.set((s.height.0 + 16.0).clamp(min_h, 160.0));
                 })
@@ -13457,7 +13585,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
                         }
                         return match status.get() {
                             AgentStatus::Exited => "Session exited — type @rivet/reload to restart",
-                            _ => "Continue typing or $tag…",
+                            _ => "Continue typing or >tag…",
                         };
                     }
                     if let Some(is_elicit) = question.with(|q| q.as_ref().map(QuestionPrompt::is_elicitation)) {
@@ -13492,7 +13620,7 @@ fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>
         .into_element()
 }
 
-/// Editable semantic block card inside the composer (`$<tag> ` → card titled `<tag>`).
+/// Editable semantic block card inside the composer (`><tag> ` → card titled `<tag>`).
 /// Serialized client-side as `<tag>content</tag>` on prompt submission.
 fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, content: Signal<String>) -> AnyElement {
     let attachments = ctx.live.attachments;
@@ -13503,6 +13631,10 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
     let input_ref = element_ref();
     ctx.composer_focus.register(seg_id, input_ref);
     let composer_focus_on_focus = ctx.composer_focus.clone();
+    let composer_focus_on_pending = ctx.composer_focus.clone();
+    let composer_focus_on_down = ctx.composer_focus.clone();
+    let composer_focus_on_card = ctx.composer_focus.clone();
+    let composer_focus_on_header = ctx.composer_focus.clone();
     let content_h = signal(0.0_f32);
     let height = signal(34.0_f32);
 
@@ -13517,6 +13649,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
         let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
         selection.set((pos as usize, pos as usize));
         force_sel.set((pos, pos));
+        ctx.composer_focus.note_requested(seg_id);
         true
     } else {
         pending_focus.with_untracked(Option::is_none) && ctx.initial_focus_id == Some(seg_id)
@@ -13536,6 +13669,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
             let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
             selection.set((pos as usize, pos as usize));
             force_sel.set((pos, pos));
+            composer_focus_on_pending.note_requested(seg_id);
             input_ref.focus();
         });
     }
@@ -13562,6 +13696,8 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(SEMANTIC_CARD_BG))
+        .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(seg_id))
+        .on_press(move || composer_focus_on_card.focus_segment(seg_id))
         .child(
             view()
                 .w_full()
@@ -13579,7 +13715,7 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
                         .flex_row()
                         .items_center()
                         .cursor_pointer()
-                        .on_press(move || input_ref.focus())
+                        .on_press(move || composer_focus_on_header.focus_segment(seg_id))
                         .child(
                             text(tag)
                                 .font_family(terminals::font_family())
@@ -13718,6 +13854,13 @@ fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, cont
                         })
                         .on_content_size_change(move |s: &Size<Points>| {
                             content_h.set(s.height.0);
+                            if focused_seg.get_untracked() == Some(seg_id) {
+                                focused_visual.update(|v| {
+                                    if let Some((_, _, ch, _)) = v {
+                                        *ch = s.height.0;
+                                    }
+                                });
+                            }
                             height.set((s.height.0 + 12.0).clamp(34.0, 140.0));
                         })
                         .auto_focus(auto_focus)
@@ -14640,8 +14783,13 @@ fn composer(
         segments.with(|segs| {
             let idx = segs.iter().position(|s| s.id == cid)?;
             let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
-            let (at_top, at_bottom) = segs[idx].text_signal().with(|t| caret_at_segment_edges(t, selection, visual));
-            Some((idx, segs.len(), is_block, at_top, at_bottom))
+            let (at_top, at_bottom, at_start, at_end) = segs[idx].text_signal().with(|t| {
+                let (at_top, at_bottom) = caret_at_segment_edges(t, selection, visual);
+                let collapsed = selection.0 == selection.1;
+                let caret_byte = byte_of(t, selection.0).min(t.len());
+                (at_top, at_bottom, collapsed && caret_byte == 0, collapsed && caret_byte == t.len())
+            });
+            Some((idx, segs.len(), is_block, at_top, at_bottom, at_start, at_end))
         })
     });
     let can_up_from_composer = computed(move || {
@@ -14654,7 +14802,7 @@ fn composer(
         {
             return false;
         }
-        let Some((idx, _, is_block, at_top, _)) = segment_edges.get() else {
+        let Some((idx, _, is_block, at_top, _, _, _)) = segment_edges.get() else {
             return false;
         };
         if !at_top {
@@ -14677,10 +14825,40 @@ fn composer(
         {
             return false;
         }
-        let Some((idx, len, is_block, _, at_bottom)) = segment_edges.get() else {
+        let Some((idx, len, is_block, _, at_bottom, _, _)) = segment_edges.get() else {
             return false;
         };
         at_bottom && (idx + 1 < len || is_block)
+    });
+    let can_left_from_composer = computed(move || {
+        if !any_focused.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || question_keys_active.get()
+            || prompt_nav.get().is_some()
+        {
+            return false;
+        }
+        let Some((idx, _, _, _, _, at_start, _)) = segment_edges.get() else {
+            return false;
+        };
+        at_start && idx > 0
+    });
+    let can_right_from_composer = computed(move || {
+        if !any_focused.get()
+            || open.get().is_some()
+            || mode_menu_open.get()
+            || model_menu_open.get()
+            || question_keys_active.get()
+            || prompt_nav.get().is_some()
+        {
+            return false;
+        }
+        let Some((idx, len, _, _, _, _, at_end)) = segment_edges.get() else {
+            return false;
+        };
+        at_end && idx + 1 < len
     });
 
     let accept_slash: Rc<dyn Fn(&SlashSuggestion)> = Rc::new({
@@ -14773,6 +14951,8 @@ fn composer(
     let shift_tab_live = live.clone();
     let nav_up_live = live.clone();
     let nav_down_live = live.clone();
+    let nav_left_live = live.clone();
+    let nav_right_live = live.clone();
     let qn_left_live = live.clone();
     let qn_right_live = live.clone();
     let qn_up_live = live.clone();
@@ -14914,7 +15094,7 @@ fn composer(
         });
     });
 
-    // Up / Down arrows move across semantic blocks and up from the chat composer into queued and sent prompts.
+    // Up / Down / Left / Right arrows move across semantic blocks (and Up moves from the chat composer into queued and sent prompts).
     effect(move || {
         if !can_up_from_composer.get() {
             return;
@@ -14934,6 +15114,28 @@ fn composer(
         on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
             if let Some(cid) = focused_seg.get_untracked() {
                 navigate_composer_down(&live_down, cid);
+            }
+        });
+    });
+    effect(move || {
+        if !can_left_from_composer.get() {
+            return;
+        }
+        let live_left = nav_left_live.clone();
+        on_key_with("left", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if let Some(cid) = focused_seg.get_untracked() {
+                navigate_composer_left(&live_left, cid);
+            }
+        });
+    });
+    effect(move || {
+        if !can_right_from_composer.get() {
+            return;
+        }
+        let live_right = nav_right_live.clone();
+        on_key_with("right", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+            if let Some(cid) = focused_seg.get_untracked() {
+                navigate_composer_right(&live_right, cid);
             }
         });
     });
@@ -19237,7 +19439,7 @@ Which loader style do you want on the card?
     fn detects_dynamic_semantic_tag_triggers_and_ignores_non_triggers() {
         // Arbitrary dynamic tags: numeric, words, punctuation, Unicode.
         assert_eq!(
-            detect_semantic_trigger("$1", "$1 ", Some(2)),
+            detect_semantic_trigger(">1", ">1 ", Some(2)),
             Some(SemanticTrigger {
                 before: String::new(),
                 tag: "1".into(),
@@ -19245,7 +19447,7 @@ Which loader style do you want on the card?
             })
         );
         assert_eq!(
-            detect_semantic_trigger("$orient", "$orient ", Some(7)),
+            detect_semantic_trigger(">orient", ">orient ", Some(7)),
             Some(SemanticTrigger {
                 before: String::new(),
                 tag: "orient".into(),
@@ -19253,7 +19455,7 @@ Which loader style do you want on the card?
             })
         );
         assert_eq!(
-            detect_semantic_trigger("$role", "$role ", Some(5)),
+            detect_semantic_trigger(">role", ">role ", Some(5)),
             Some(SemanticTrigger {
                 before: String::new(),
                 tag: "role".into(),
@@ -19261,7 +19463,7 @@ Which loader style do you want on the card?
             })
         );
         assert_eq!(
-            detect_semantic_trigger("$-foo", "$-foo ", Some(5)),
+            detect_semantic_trigger(">-foo", ">-foo ", Some(5)),
             Some(SemanticTrigger {
                 before: String::new(),
                 tag: "-foo".into(),
@@ -19269,7 +19471,7 @@ Which loader style do you want on the card?
             })
         );
         assert_eq!(
-            detect_semantic_trigger("$_foo", "$_foo ", Some(5)),
+            detect_semantic_trigger(">_foo", ">_foo ", Some(5)),
             Some(SemanticTrigger {
                 before: String::new(),
                 tag: "_foo".into(),
@@ -19277,7 +19479,7 @@ Which loader style do you want on the card?
             })
         );
         assert_eq!(
-            detect_semantic_trigger("$step.1", "$step.1 ", Some(7)),
+            detect_semantic_trigger(">step.1", ">step.1 ", Some(7)),
             Some(SemanticTrigger {
                 before: String::new(),
                 tag: "step.1".into(),
@@ -19287,7 +19489,7 @@ Which loader style do you want on the card?
 
         // Surrounding text and newlines.
         assert_eq!(
-            detect_semantic_trigger("Intro\n$system-prompt_2\nOutro", "Intro\n$system-prompt_2 \nOutro", Some(22)),
+            detect_semantic_trigger("Intro\n>system-prompt_2\nOutro", "Intro\n>system-prompt_2 \nOutro", Some(22)),
             Some(SemanticTrigger {
                 before: "Intro\n".into(),
                 tag: "system-prompt_2".into(),
@@ -19297,7 +19499,7 @@ Which loader style do you want on the card?
 
         // Trigger after ordinary text and multi-byte UTF-8.
         assert_eq!(
-            detect_semantic_trigger("café $contexté", "café $context é", Some(14)),
+            detect_semantic_trigger("café >contexté", "café >context é", Some(14)),
             Some(SemanticTrigger {
                 before: "café ".into(),
                 tag: "context".into(),
@@ -19307,7 +19509,7 @@ Which loader style do you want on the card?
 
         // Trigger when typing space right before an existing space (disambiguated by caret).
         assert_eq!(
-            detect_semantic_trigger("Hello $orient world", "Hello $orient  world", Some(13)),
+            detect_semantic_trigger("Hello >orient world", "Hello >orient  world", Some(13)),
             Some(SemanticTrigger {
                 before: "Hello ".into(),
                 tag: "orient".into(),
@@ -19315,13 +19517,16 @@ Which loader style do you want on the card?
             })
         );
 
-        // Non-triggers: bare dollar, no leading whitespace boundary, paste, backspace, extra space.
-        assert_eq!(detect_semantic_trigger("$", "$ ", Some(1)), None);
-        assert_eq!(detect_semantic_trigger("foo$orient", "foo$orient ", Some(10)), None);
-        assert_eq!(detect_semantic_trigger("foo$1", "foo$1 ", Some(5)), None);
-        assert_eq!(detect_semantic_trigger("", "echo $HOME is set", Some(0)), None);
-        assert_eq!(detect_semantic_trigger("$orient x", "$orient ", Some(9)), None);
-        assert_eq!(detect_semantic_trigger("$orient ", "$orient  ", Some(8)), None);
+        // Non-triggers: bare `>`, nested `>>`, `>=`, legacy `$tag`, no leading whitespace boundary, paste, backspace, extra space.
+        assert_eq!(detect_semantic_trigger(">", "> ", Some(1)), None);
+        assert_eq!(detect_semantic_trigger(">>", ">> ", Some(2)), None);
+        assert_eq!(detect_semantic_trigger(">=", ">= ", Some(2)), None);
+        assert_eq!(detect_semantic_trigger("$orient", "$orient ", Some(7)), None);
+        assert_eq!(detect_semantic_trigger("foo>orient", "foo>orient ", Some(10)), None);
+        assert_eq!(detect_semantic_trigger("foo>1", "foo>1 ", Some(5)), None);
+        assert_eq!(detect_semantic_trigger("", "echo >HOME is set", Some(0)), None);
+        assert_eq!(detect_semantic_trigger(">orient x", ">orient ", Some(9)), None);
+        assert_eq!(detect_semantic_trigger(">orient ", ">orient  ", Some(8)), None);
     }
 
     #[test]
@@ -19526,9 +19731,9 @@ Which loader style do you want on the card?
                     outage: OutageSignals::new(owner),
                 };
 
-                // 1. Typing `$role ` at start creates [Block(role), Text("")], focusing role.
+                // 1. Typing `>role ` at start creates [Block(role), Text("")], focusing role.
                 let initial_id = live.composer_segments.with_untracked(|s| s[0].id);
-                let trig = detect_semantic_trigger("$role", "$role ", Some(5)).unwrap();
+                let trig = detect_semantic_trigger(">role", ">role ", Some(5)).unwrap();
                 transform_text_to_semantic_block(&live, initial_id, trig);
                 let role_id = live.composer_segments.with_untracked(|s| {
                     assert_eq!(s.len(), 2);
@@ -19540,9 +19745,9 @@ Which loader style do you want on the card?
                 live.composer_segments.with_untracked(|s| s[0].text_signal().set("You are a senior engineer.".into()));
                 assert_eq!(serialize_composer(&live), "<role>You are a senior engineer.</role>");
 
-                // 2. Typing `Hello $task world` in the trailing text splits around the new block.
+                // 2. Typing `Hello >task world` in the trailing text splits around the new block.
                 let trailing_id = live.composer_segments.with_untracked(|s| s[1].id);
-                let trig2 = detect_semantic_trigger("Hello $taskworld", "Hello $task world", Some(11)).unwrap();
+                let trig2 = detect_semantic_trigger("Hello >taskworld", "Hello >task world", Some(11)).unwrap();
                 transform_text_to_semantic_block(&live, trailing_id, trig2);
                 let task_id = live.composer_segments.with_untracked(|s| {
                     assert_eq!(s.len(), 4);
@@ -19571,9 +19776,9 @@ Which loader style do you want on the card?
 
                 // 4. Pruning an empty non-trailing text segment removes it, while trailing stays.
                 let t0_id = live.composer_segments.with_untracked(|s| s[1].id);
-                let trig3 = detect_semantic_trigger("Hello world$notes", "Hello world$notes ", Some(17));
+                let trig3 = detect_semantic_trigger("Hello world>notes", "Hello world>notes ", Some(17));
                 assert!(trig3.is_none());
-                let trig3 = detect_semantic_trigger("Hello $notes", "Hello $notes ", Some(12)).unwrap();
+                let trig3 = detect_semantic_trigger("Hello >notes", "Hello >notes ", Some(12)).unwrap();
                 transform_text_to_semantic_block(&live, t0_id, trig3);
                 let (mid_text_id, notes_id, end_text_id) = live.composer_segments.with_untracked(|s| {
                     assert_eq!(s.len(), 4);
@@ -24031,7 +24236,7 @@ done
             };
             LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
 
-            let composer_focus = ComposerFocus::new(shell, 0, computed(|| true), live.composer_segments);
+            let composer_focus = ComposerFocus::new(shell, 0, computed(|| true), live.composer_segments, live.pending_focus);
             view()
                 .w_full()
                 .child(composer(shell, 999_903, live, composer_focus, false))
@@ -24229,9 +24434,9 @@ done
             assert!(!deleted.contains(&primary_id), "primary button should survive Idle -> Running");
         }
 
-        // Triggering a semantic block (`$ctx `) while busy keeps the submit and stop buttons mounted
+        // Triggering a semantic block (`>ctx `) while busy keeps the submit and stop buttons mounted
         // without panicking or dipping `has_draft` to false mid-update.
-        set_text(&mut core, "$ctx");
+        set_text(&mut core, ">ctx");
         if let Some(batch) = core.commit() {
             tracker.apply(&batch);
         }
@@ -24246,7 +24451,7 @@ done
                 LIVE.with(|slot| {
                     let live = slot.borrow().as_ref().expect("live").clone();
                     let seg_id = live.composer_segments.with_untracked(|segs| segs[0].id);
-                    let trigger = detect_semantic_trigger("$ctx", "$ctx ", Some(4)).expect("semantic trigger");
+                    let trigger = detect_semantic_trigger(">ctx", ">ctx ", Some(4)).expect("semantic trigger");
                     transform_text_to_semantic_block(&live, seg_id, trigger);
                 });
                 Ok(Box::new(()) as Box<dyn ToJs>)
@@ -24288,6 +24493,417 @@ done
         let _ = core.apply(Op::Rust(RustOp {
             call: 7,
             run: RustCall::Op(Box::new(|_| {
+                LIVE.with(|slot| {
+                    if let Some(live) = slot.borrow_mut().take() {
+                        live.owner.dispose();
+                    }
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+    }
+
+    #[test]
+    fn semantic_block_create_type_click_and_arrow_navigation() {
+        use nsh_core::{
+            ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, Op, PayloadValue,
+            desktop::{WindowMode, WindowPlacement, WindowState},
+            element::{Environment, Root, RustCall, RustOp, ToJs},
+            keymap::{Key, Keymap, Keystroke, Modifiers},
+            platform::Os,
+        };
+        use crate::{collapse::Collapse, panes::Columns, settings::Settings, state::AgentTab};
+
+        const TEST_TAB_ID: u64 = 999_904;
+
+        thread_local! {
+            static LIVE: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn TestSemanticHost() -> impl IntoElement {
+            theme::provide();
+            let mut cols = Columns::default();
+            cols.add(TEST_TAB_ID, true);
+            let acp_group = cols.active_group;
+            let mut columns = HashMap::new();
+            columns.insert("/tmp".to_owned(), cols);
+            let shell = Shell {
+                settings: signal(Settings {
+                    directory: "/tmp".into(),
+                    home: "/tmp".into(),
+                    tabs: Vec::new(),
+                    pinned: Vec::new(),
+                    groups: Vec::new(),
+                    group_ids: Default::default(),
+                    bookmarks: Default::default(),
+                    commands: Default::default(),
+                    extra: Default::default(),
+                }),
+                terms: signal(Vec::new()),
+                docs: signal(Vec::new()),
+                webs: signal(Vec::new()),
+                agents: signal(vec![AgentTab {
+                    id: TEST_TAB_ID,
+                    cwd: "/tmp".into(),
+                    program: "omp".into(),
+                    args: vec!["acp".into()],
+                    label: "omp".into(),
+                    command: "omp acp".into(),
+                    status: AgentStatus::Idle,
+                    session_id: None,
+                    daemon_session_id: None,
+                    model: None,
+                    prompt: None,
+                }]),
+                changes: signal(Vec::new()),
+                settings_tab: signal(None),
+                columns: signal(columns),
+                statuses: signal(HashMap::new()),
+                pr_refresh: signal(HashMap::new()),
+                sidebar_open: signal(true),
+                collapse: signal(Collapse::default()),
+                collapse_tick: signal(0),
+                panes_overlay: signal(false),
+                focus_pending: signal(false),
+                key_terminal: signal(None),
+                run_id: signal(0),
+            };
+            provide_context(shell);
+
+            let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+                create_root(|| {
+                    (
+                        signal(Vec::new()),
+                        signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                        signal(Vec::new()),
+                        signal(None),
+                    )
+                })
+            });
+            let live = LiveAgent {
+                owner,
+                agent_name: owner.run(|| signal("Agent".into())),
+                harness: "omp".into(),
+                cwd: "/tmp".into(),
+                client: Rc::new(RefCell::new(None)),
+                generation: Rc::new(Cell::new(1)),
+                entries,
+                tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                permission: owner.run(|| signal(None)),
+                permission_queue_len: owner.run(|| signal(0)),
+                pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                question: owner.run(|| signal(None)),
+                pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                pending_ask_input: Rc::new(RefCell::new(None)),
+                turn_had_ask_tool: Rc::new(Cell::new(false)),
+                turn_had_elicitation: Rc::new(Cell::new(false)),
+                answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                turn_pr_refreshed: Rc::new(Cell::new(false)),
+                last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                error: owner.run(|| signal(None)),
+                composer_segments,
+                attachments,
+                queued_prompts: owner.run(|| signal(Vec::new())),
+                prompt_nav: owner.run(|| signal(None)),
+                supports_steering: owner.run(|| signal(false)),
+                force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                submit_pulse: owner.run(|| signal((0, false))),
+                pending_focus,
+                next_image_num: Rc::new(Cell::new(1)),
+                status: owner.run(|| signal(AgentStatus::Idle)),
+                model: owner.run(|| signal(None)),
+                models: owner.run(|| signal(None)),
+                modes: owner.run(|| signal(None)),
+                usage: owner.run(|| signal(None)),
+                applied_default_mode: Rc::new(Cell::new(false)),
+                commands: owner.run(|| signal(Vec::new())),
+                follow_tail: Rc::new(Cell::new(true)),
+                started_at_ms: 0.0,
+                wave_played: Rc::new(Cell::new(true)),
+                active_todo: owner.run(|| signal(None)),
+                active_todo_expanded: owner.run(|| signal(false)),
+                superseded_todos: owner.run(|| signal(HashSet::new())),
+                parked_walk: owner.run(|| signal(None)),
+                paused_walk_badge: owner.run(|| signal(None)),
+                parked_overlay: owner.run(|| signal(None)),
+                parked_count: owner.run(|| signal(0)),
+                pending_queue_clear: Rc::new(RefCell::new(None)),
+                pending_reload: Rc::new(RefCell::new(None)),
+                outage: OutageSignals::new(owner),
+            };
+            LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
+            SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
+
+            view()
+                .flex_1()
+                .on_press_down(move |_: &PressEvent| shell.focus_column(acp_group))
+                .on_mouse_up(move |_: &MouseEvent| shell.focus_column(acp_group))
+                .child(agent_view().tab(TEST_TAB_ID as u32).group(acp_group as u32).flex_1())
+        }
+
+        let focus_cmds = |batch: Option<&nsh_core::MountBatch>| -> Vec<u32> {
+            batch
+                .into_iter()
+                .flat_map(|b| b.items.iter())
+                .filter_map(|item| match item {
+                    MountItem::Command { id, command: Command::Focus } => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let update_keymap = |batch: Option<&nsh_core::MountBatch>, km: &mut Option<std::sync::Arc<Keymap>>| {
+            if let Some(b) = batch {
+                for item in &b.items {
+                    if let MountItem::Keymap(next) = item {
+                        *km = Some(next.clone());
+                    }
+                }
+            }
+        };
+        let dispatch_key = |core: &mut Core<ApproxTextEngine>, km: &Option<std::sync::Arc<Keymap>>, key: Key| -> bool {
+            let Some(km) = km.as_ref() else {
+                return false;
+            };
+            let Some(id) = km.find(Keystroke { modifiers: Modifiers::default(), key }, true, false).fired() else {
+                return false;
+            };
+            core.component_event(nsh_core::ROOT_ID, EventKind::KeyCommand, &EventPayload::Value(PayloadValue::Number(id as f64)))
+        };
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+        let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        state.focused = true;
+        core.set_environment(Environment { os: Os::MacOs, window_state: Some(state), ..Default::default() });
+        core.mount_root(&Root::new::<TestSemanticHost>(|| ()));
+        let batch1 = core.commit().expect("initial mount");
+        let mut keymap = None;
+        update_keymap(Some(&batch1), &mut keymap);
+
+        let column_id = batch1
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *parent == nsh_core::ROOT_ID => Some(*child),
+                _ => None,
+            })
+            .expect("column_id");
+        let agent_root_id = batch1
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *parent == column_id => Some(*child),
+                _ => None,
+            })
+            .expect("agent_root_id");
+        let text_input_id = batch1
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create { id, kind: nsh_core::ViewKind::Input } => Some(*id),
+                _ => None,
+            })
+            .expect("initial text input");
+
+        // 1. Focus initial text input, simulate a multi-line caret geometry, and type `>ctx `.
+        core.component_event(text_input_id, EventKind::Focus, &EventPayload::None);
+        core.component_event(
+            text_input_id,
+            EventKind::ContentSizeChange,
+            &EventPayload::Map(vec![
+                ("width", nsh_core::PayloadValue::Number(400.0)),
+                ("height", nsh_core::PayloadValue::Number(40.0)),
+            ]),
+        );
+        core.component_event(
+            text_input_id,
+            EventKind::CaretMove,
+            &EventPayload::Map(vec![(
+                "bounds",
+                PayloadValue::Bounds(Bounds::new(point(px(10.0), px(28.0)), size(px(2.0), px(18.0)))),
+            )]),
+        );
+        let b = core.commit();
+        update_keymap(b.as_ref(), &mut keymap);
+
+        core.input_changed(text_input_id, ">ctx", 1);
+        core.component_event(text_input_id, EventKind::ChangeText, &EventPayload::Text { text: ">ctx".into(), count: 1 });
+        core.component_event(
+            text_input_id,
+            EventKind::SelectionChange,
+            &EventPayload::Map(vec![
+                ("start", nsh_core::PayloadValue::Number(4.0)),
+                ("end", nsh_core::PayloadValue::Number(4.0)),
+            ]),
+        );
+        let b = core.commit();
+        update_keymap(b.as_ref(), &mut keymap);
+
+        core.input_changed(text_input_id, ">ctx ", 2);
+        core.component_event(text_input_id, EventKind::ChangeText, &EventPayload::Text { text: ">ctx ".into(), count: 2 });
+        let batch_create = core.commit().expect("after >ctx trigger");
+        update_keymap(Some(&batch_create), &mut keymap);
+
+        let mut block_input_id = None;
+        let mut block_auto_focus = false;
+        let mut block_layout = None;
+        let mut press_nodes: Vec<u32> = Vec::new();
+        for item in &batch_create.items {
+            match item {
+                MountItem::Input { id, config } if config.placeholder == "Write ctx…" => {
+                    block_input_id = Some(*id);
+                    block_auto_focus = config.auto_focus;
+                }
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => {
+                    press_nodes.push(*id);
+                }
+                _ => {}
+            }
+        }
+        let block_input_id = block_input_id.expect("semantic block input should mount");
+        for item in &batch_create.items {
+            if let MountItem::Frame { id, frame } = item
+                && *id == block_input_id
+            {
+                block_layout = Some(*frame);
+            }
+        }
+        assert!(block_auto_focus, "newly created semantic block should set auto_focus=true");
+        let block_bounds = block_layout.expect("semantic block input should have layout bounds");
+        assert!(
+            block_bounds.size.width.0 > 0.0 && block_bounds.size.height.0 > 0.0,
+            "semantic block input should have non-zero size, got {block_bounds:?}"
+        );
+        let create_focus = focus_cmds(Some(&batch_create));
+        assert!(
+            !create_focus.contains(&text_input_id),
+            "creating >ctx semantic block must not refocus the trailing text input, got {create_focus:?}"
+        );
+        let card_root_id = press_nodes[0];
+        let header_press_id = press_nodes[1];
+        let remove_btn_id = press_nodes[2];
+
+        // 2. Typing into the semantic block updates its content and serializes as <ctx>…</ctx>.
+        core.component_event(text_input_id, EventKind::Blur, &EventPayload::None);
+        core.component_event(block_input_id, EventKind::Focus, &EventPayload::None);
+        let b = core.commit();
+        update_keymap(b.as_ref(), &mut keymap);
+        core.input_changed(block_input_id, "hello block", 1);
+        core.component_event(
+            block_input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text { text: "hello block".into(), count: 1 },
+        );
+        core.component_event(
+            block_input_id,
+            EventKind::SelectionChange,
+            &EventPayload::Map(vec![
+                ("start", nsh_core::PayloadValue::Number(11.0)),
+                ("end", nsh_core::PayloadValue::Number(11.0)),
+            ]),
+        );
+        let b = core.commit();
+        update_keymap(b.as_ref(), &mut keymap);
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(|_| {
+                LIVE.with(|slot| {
+                    let live = slot.borrow().as_ref().expect("live").clone();
+                    assert_eq!(serialize_composer(&live), "<ctx>hello block</ctx>");
+                });
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+
+        // 3. Arrow Down and Arrow Right from the end of the semantic block move into the trailing text input.
+        assert!(dispatch_key(&mut core, &keymap, Key::Down), "Down should be bound at bottom of block");
+        let b_down = core.commit();
+        update_keymap(b_down.as_ref(), &mut keymap);
+        assert_eq!(
+            focus_cmds(b_down.as_ref()),
+            vec![text_input_id],
+            "Down from semantic block should focus trailing text input"
+        );
+        assert!(dispatch_key(&mut core, &keymap, Key::Right), "Right should be bound at end of block");
+        let b_right = core.commit();
+        update_keymap(b_right.as_ref(), &mut keymap);
+        assert_eq!(
+            focus_cmds(b_right.as_ref()),
+            vec![text_input_id],
+            "Right at end of semantic block should focus trailing text input"
+        );
+
+        // 4. Move OS focus to trailing empty text input; Arrow Up and Arrow Left enter the semantic block.
+        core.component_event(block_input_id, EventKind::Blur, &EventPayload::None);
+        core.component_event(text_input_id, EventKind::Focus, &EventPayload::None);
+        core.component_event(
+            text_input_id,
+            EventKind::SelectionChange,
+            &EventPayload::Map(vec![
+                ("start", PayloadValue::Number(0.0)),
+                ("end", PayloadValue::Number(0.0)),
+            ]),
+        );
+        let b = core.commit();
+        update_keymap(b.as_ref(), &mut keymap);
+
+        assert!(dispatch_key(&mut core, &keymap, Key::Up), "Up should be bound in trailing text input");
+        let b_up = core.commit();
+        update_keymap(b_up.as_ref(), &mut keymap);
+        assert_eq!(
+            focus_cmds(b_up.as_ref()),
+            vec![block_input_id],
+            "Up from trailing text input should focus semantic block"
+        );
+        assert!(dispatch_key(&mut core, &keymap, Key::Left), "Left should be bound at offset 0");
+        let b_left = core.commit();
+        update_keymap(b_left.as_ref(), &mut keymap);
+        assert_eq!(
+            focus_cmds(b_left.as_ref()),
+            vec![block_input_id],
+            "Left at offset 0 of trailing text input should focus semantic block"
+        );
+
+        // 5. Clicking the semantic card header or card container inside a column must focus the block
+        //    without `column`'s focus_column or `AgentView`'s on_press stealing focus back to `text_input_id`.
+        let mouse = nsh_core::MouseEvent::released(
+            point(px(20.0), px(20.0)),
+            point(px(20.0), px(20.0)),
+            Modifiers::default(),
+            nsh_core::MouseButton::Left,
+        );
+        core.component_event(card_root_id, EventKind::PressDown, &EventPayload::None);
+        core.component_event(column_id, EventKind::PressDown, &EventPayload::None);
+        core.component_event(column_id, EventKind::MouseUp, &EventPayload::Mouse(mouse));
+        core.component_event(header_press_id, EventKind::Press, &EventPayload::None);
+        core.component_event(agent_root_id, EventKind::Press, &EventPayload::None);
+        let b_click = core.commit();
+        let click_focus = focus_cmds(b_click.as_ref());
+        assert_eq!(
+            click_focus,
+            vec![block_input_id],
+            "clicking semantic card inside column should focus only the semantic block, got {click_focus:?}"
+        );
+
+        // 6. Clicking the card's remove `×` button removes the block and focuses the remaining text input.
+        core.component_event(remove_btn_id, EventKind::Press, &EventPayload::None);
+        core.component_event(card_root_id, EventKind::Press, &EventPayload::None);
+        core.component_event(agent_root_id, EventKind::Press, &EventPayload::None);
+        let b_remove = core.commit();
+        assert_eq!(
+            focus_cmds(b_remove.as_ref()),
+            vec![text_input_id],
+            "removing semantic block should focus the remaining text input"
+        );
+
+        // Clean up.
+        let _ = core.apply(Op::Rust(RustOp {
+            call: 2,
+            run: RustCall::Op(Box::new(|_| {
+                close(TEST_TAB_ID);
                 LIVE.with(|slot| {
                     if let Some(live) = slot.borrow_mut().take() {
                         live.owner.dispose();
