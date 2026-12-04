@@ -1083,6 +1083,13 @@ impl AcpClient {
         }
     }
 
+    /// Removes a previously sent user prompt bubble from `acpd`'s replay buffer.
+    pub fn remove_user_prompt(&self, rev_index: usize, text: &str) {
+        if let ClientInner::Daemon(d) = &self.inner {
+            d.remove_user_prompt(rev_index, text);
+        }
+    }
+
     /// Injects a mid-turn steering prompt (`_session/steering` for supporting ACP
     /// servers, or `steer` for `rho --mode rpc`) without cancelling the active turn.
     pub fn steer_prompt_blocks(&self, blocks: &[PromptBlock]) -> Result<(), String> {

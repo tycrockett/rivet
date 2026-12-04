@@ -2561,7 +2561,7 @@ fn activate_prompt_nav(shell: Shell, id: u64, live: &LiveAgent) {
     match nav {
         PromptNav::Sent { entry_key } => {
             live.prompt_nav.set(None);
-            pull_sent_prompt_to_draft(live, entry_key);
+            pull_sent_prompt_to_draft(shell, id, live, entry_key);
         }
         PromptNav::Queued { queued_id, action } => {
             if !live.queued_prompts.with_untracked(|q| q.iter().any(|item| item.id == queued_id)) {
@@ -2652,32 +2652,53 @@ fn pull_queued_prompt_to_draft(live: &LiveAgent, queued_id: u64, allow_replace: 
     true
 }
 
-fn pull_sent_prompt_to_draft(live: &LiveAgent, entry_key: u64) -> bool {
-    let found = live.entries.with_untracked(|entries| {
-        entries.iter().find_map(|e| {
-            if e.key != entry_key {
-                return None;
-            }
-            match e.kind {
-                EntryKind::User { text, attachments, .. } => {
-                    let body = text.get_untracked();
-                    let cloned_attachments = attachments
-                        .get_untracked()
-                        .into_iter()
-                        .map(|mut a| {
-                            a.id = next_key();
-                            a
-                        })
-                        .collect::<Vec<_>>();
-                    Some((body, cloned_attachments))
+fn pull_sent_prompt_to_draft(shell: Shell, id: u64, live: &LiveAgent, entry_key: u64) -> bool {
+    let mut found = None;
+    live.entries.update(|entries| {
+        let mut rev_index = 0usize;
+        let mut target_pos = None;
+        for (pos, e) in entries.iter().enumerate().rev() {
+            if matches!(e.kind, EntryKind::User { .. }) {
+                if e.key == entry_key {
+                    target_pos = Some((pos, rev_index));
+                    break;
                 }
-                _ => None,
+                rev_index += 1;
             }
-        })
+        }
+        let Some((pos, rev_idx)) = target_pos else {
+            return;
+        };
+        let removed = entries.remove(pos);
+        if let EntryKind::User { text, attachments, .. } = removed.kind {
+            let body = text.get_untracked();
+            let cloned_attachments = attachments
+                .get_untracked()
+                .into_iter()
+                .map(|mut a| {
+                    a.id = next_key();
+                    a
+                })
+                .collect::<Vec<_>>();
+            found = Some((rev_idx, body, cloned_attachments));
+        }
     });
-    let Some((text, attachments)) = found else {
+    let Some((rev_index, text, attachments)) = found else {
         return false;
     };
+    if matches!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: k }) if k == entry_key) {
+        live.prompt_nav.set(None);
+    }
+    if let Some(client) = live.client() {
+        client.remove_user_prompt(rev_index, &text);
+    }
+    let last_prompt = live.entries.with_untracked(|list| {
+        list.iter().rev().find_map(|e| match e.kind {
+            EntryKind::User { text, .. } => text.with_untracked(|s| prompt_preview(s)),
+            _ => None,
+        })
+    });
+    shell.update_agent(id, |a| a.prompt = last_prompt);
     load_prompt_into_composer(live, text, attachments);
     true
 }
@@ -6156,6 +6177,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                 move |entry, _| {
                                                     entry_row(
                                                         shell,
+                                                        id,
                                                         live_entry.clone(),
                                                         entry.get_untracked(),
                                                         user_bounds,
@@ -7027,6 +7049,7 @@ fn assistant_markdown_view(
 /// directly into leaf text/style signals without tearing down views.
 fn entry_row(
     shell: Shell,
+    id: u64,
     live: LiveAgent,
     entry: ThreadEntry,
     user_bounds: Signal<HashMap<u64, (f32, f32)>>,
@@ -7123,7 +7146,7 @@ fn entry_row(
                                 .cursor_pointer()
                                 .on_press(move || {
                                     live_edit.prompt_nav.set(None);
-                                    pull_sent_prompt_to_draft(&live_edit, entry_key);
+                                    pull_sent_prompt_to_draft(shell, id, &live_edit, entry_key);
                                 })
                                 .child(
                                     text("↵ Edit")
@@ -21381,7 +21404,7 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                 assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u0_key }));
 
                 // Hitting Enter on highlighted sent prompt u0 pulls its text, semantic blocks,
-                // and cloned attachments into the composer for editing while keeping the entry intact.
+                // and cloned attachments into the composer for editing and removes its chat bubble.
                 activate_prompt_nav(shell, 1, &live);
                 assert_eq!(live.prompt_nav.get_untracked(), None);
                 assert_eq!(
@@ -21389,7 +21412,8 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                     "first sent <ctx>alpha</ctx>"
                 );
                 assert_eq!(live.attachments.with_untracked(Vec::len), 1);
-                assert_eq!(live.entries.with_untracked(Vec::len), 3);
+                assert_eq!(live.entries.with_untracked(Vec::len), 2);
+                assert!(live.entries.with_untracked(|es| es.iter().all(|e| e.key != u0_key)));
 
                 // Re-enter Up from composer -> hits remaining queued prompt qb;
                 // hitting Enter pulls qb out of the queue into the composer (replacing draft).
@@ -21405,12 +21429,26 @@ Active phase 2/2 \"Verify & Push\" (0/2).
                 assert_eq!(serialize_composer_parts(&composer_snapshot(&live)), "queued two");
                 assert!(live.attachments.with_untracked(Vec::is_empty));
 
-                // Down from the bottom-most highlighted prompt exits cleanly back to composer (None).
+                // Up now lands on u1 and stays clamped there (u0 was removed); Down exits back to composer.
                 let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
                 assert!(navigate_composer_up(&live, top_seg));
                 assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
+                assert!(move_prompt_nav_vertical(&live, -1));
+                assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
                 assert!(!move_prompt_nav_vertical(&live, 1));
                 assert_eq!(live.prompt_nav.get_untracked(), None);
+
+                // Editing the last remaining sent prompt u1 removes its chat bubble as well,
+                // leaving only the assistant entry and no navigable prompts left.
+                let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
+                assert!(navigate_composer_up(&live, top_seg));
+                assert_eq!(live.prompt_nav.get_untracked(), Some(PromptNav::Sent { entry_key: u1_key }));
+                activate_prompt_nav(shell, 1, &live);
+                assert_eq!(live.prompt_nav.get_untracked(), None);
+                assert_eq!(serialize_composer_parts(&composer_snapshot(&live)), "second sent");
+                assert_eq!(live.entries.with_untracked(Vec::len), 1);
+                let top_seg = live.composer_segments.with_untracked(|s| s[0].id);
+                assert!(!navigate_composer_up(&live, top_seg));
 
                 Ok(Box::new(()) as Box<dyn ToJs>)
             })),

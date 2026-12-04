@@ -295,6 +295,31 @@ impl ReplayLog {
         self.push_item(ReplayItem::TurnDone { stop_reason, error });
     }
 
+    fn remove_user_prompt(&mut self, rev_index: usize, expected_text: &str) -> bool {
+        let mut seen = 0usize;
+        let mut target = None;
+        for (i, item) in self.items.iter().enumerate().rev() {
+            let item_text = match item {
+                ReplayItem::UserPrompt { text, .. } | ReplayItem::UserChunk { text } => text.as_str(),
+                _ => continue,
+            };
+            if seen == rev_index {
+                if item_text == expected_text {
+                    target = Some(i);
+                }
+                break;
+            }
+            seen += 1;
+        }
+        if let Some(i) = target {
+            if let Some(removed) = self.items.remove(i) {
+                self.bytes = self.bytes.saturating_sub(removed.approx_bytes());
+            }
+            return true;
+        }
+        false
+    }
+
     fn snapshot(&self) -> Vec<ReplayItem> {
         self.items.iter().cloned().collect()
     }
@@ -921,6 +946,14 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                 if s.queued_prompts.is_empty() {
                     s.force_dispatch_on_cancel = false;
                 }
+            }
+        }
+        "remove_user_prompt" => {
+            let daemon_id = text("daemon_id").unwrap_or_default();
+            let rev_index = msg.get("rev_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let expected_text = text("text").unwrap_or_default();
+            if let Some(s) = lock(shared).sessions.get_mut(daemon_id) {
+                s.replay.remove_user_prompt(rev_index, expected_text);
             }
         }
         "session_caps" => {
@@ -1805,6 +1838,15 @@ impl DaemonHandle {
         }));
     }
 
+    pub fn remove_user_prompt(&self, rev_index: usize, text: &str) {
+        self.conn.send(&json!({
+            "type": "remove_user_prompt",
+            "daemon_id": self.daemon_id,
+            "rev_index": rev_index,
+            "text": text,
+        }));
+    }
+
     pub fn force_queued(&self, queued_id: u64, mode: QueueForceMode) -> Result<(), String> {
         let mode_str = match mode {
             QueueForceMode::Steer => "steer",
@@ -2174,6 +2216,35 @@ mod tests {
             ReplayItem::ToolCall { data: tc } if tc.status == crate::acp::ToolStatus::Completed && tc.output == "done"
         ));
         assert!(matches!(&items[3], ReplayItem::Assistant { text } if text == "hello world"));
+    }
+
+    #[test]
+    fn replay_log_remove_user_prompt_matches_reverse_ordinal_and_text() {
+        let mut log = ReplayLog::new(1024 * 1024);
+        log.push_user_chunk("replayed ");
+        log.push_user_chunk("first");
+        log.push_assistant("reply 1");
+        log.push_user_prompt("second".into(), None);
+        log.push_assistant("reply 2");
+
+        // Text mismatch does not remove the wrong bubble.
+        assert!(!log.remove_user_prompt(0, "wrong"));
+        assert_eq!(log.snapshot().len(), 4);
+
+        // rev_index 1 targets the older coalesced UserChunk bubble while keeping replies intact.
+        assert!(log.remove_user_prompt(1, "replayed first"));
+        let items = log.snapshot();
+        assert_eq!(items.len(), 3);
+        assert!(matches!(&items[0], ReplayItem::Assistant { text } if text == "reply 1"));
+        assert!(matches!(&items[1], ReplayItem::UserPrompt { text, .. } if text == "second"));
+        assert!(matches!(&items[2], ReplayItem::Assistant { text } if text == "reply 2"));
+
+        // rev_index 0 now removes the remaining UserPrompt bubble.
+        assert!(log.remove_user_prompt(0, "second"));
+        let items = log.snapshot();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], ReplayItem::Assistant { text } if text == "reply 1"));
+        assert!(matches!(&items[1], ReplayItem::Assistant { text } if text == "reply 2"));
     }
 
     #[test]
