@@ -288,10 +288,29 @@ pub fn ChangesView(props: ChangesViewProps) -> impl IntoElement {
             })
             .await;
             *noted.borrow_mut() = print;
-            // Keep the selected file when it is still there, else the first.
+            // Prefer an explicitly requested `focus_file` (consumed once), else keep
+            // the selected file when it is still there, else the first file.
+            let requested = shell.changes.with_untracked(|c| {
+                c.iter().find(|t| t.id == id).and_then(|t| t.focus_file.clone())
+            });
+            if requested.is_some() {
+                shell.changes.update(|c| {
+                    if let Some(t) = c.iter_mut().find(|t| t.id == id) {
+                        t.focus_file = None;
+                    }
+                });
+            }
             let keep = selected.get_untracked();
             let pick = match &found {
-                Ok(l) => keep.filter(|p| l.files.iter().any(|f| f.path == *p)).or_else(|| l.files.first().map(|f| f.path.clone())),
+                Ok(l) => requested
+                    .and_then(|req| {
+                        l.files
+                            .iter()
+                            .find(|f| f.path == req || f.path.ends_with(&format!("/{req}")))
+                            .map(|f| f.path.clone())
+                    })
+                    .or_else(|| keep.filter(|p| l.files.iter().any(|f| f.path == *p)))
+                    .or_else(|| l.files.first().map(|f| f.path.clone())),
                 Err(_) => None,
             };
             listing.set(Some(found));

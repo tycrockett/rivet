@@ -1145,9 +1145,171 @@ pub(super) fn tool_tile(tool: ToolSignals, selected: Signal<Option<u64>>) -> imp
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawerViewTab {
+    Diff,
+    Input,
+    Output,
+}
+
+/// Resolves structured diffs for a tool drawer, preferring protocol-provided
+/// `ToolCallData.diffs`, then `raw_input` edit diffs, then `Write` content.
+pub(super) fn resolve_tool_diffs(
+    icon: ToolIcon,
+    diffs: &[ToolDiff],
+    raw_input: Option<&serde_json::Value>,
+) -> Vec<ToolDiff> {
+    if !diffs.is_empty() {
+        return diffs.to_vec();
+    }
+    let Some(map) = raw_input.and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let parsed = extract_raw_input_diffs(map);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+    if icon == ToolIcon::Write {
+        let content = map
+            .get("content")
+            .or_else(|| map.get("CodeContent"))
+            .or_else(|| map.get("text"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(text) = content {
+            let path = map
+                .get("file_path")
+                .or_else(|| map.get("path"))
+                .or_else(|| map.get("TargetFile"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            return vec![ToolDiff { path, old_text: None, new_text: text.to_owned() }];
+        }
+    }
+    Vec::new()
+}
+
+/// Resolves the best clickable file target for a tool call, preferring
+/// structured `locations[0]`, then `diffs[0].path`, then `raw_input`, then title.
+pub(super) fn resolve_tool_file_target(
+    locations: &[crate::acp::ToolLocation],
+    diffs: &[ToolDiff],
+    raw_input: Option<&serde_json::Value>,
+    title: &str,
+    cwd: &str,
+) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+    if let Some(loc) = locations.first() {
+        let p = Path::new(&loc.path);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) };
+        return Some((abs, loc.line, None));
+    }
+    if let Some(path) = diffs.first().and_then(|d| d.path.as_deref()) {
+        let p = Path::new(path);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) };
+        return Some((abs, None, None));
+    }
+    if let Some(map) = raw_input.and_then(serde_json::Value::as_object) {
+        if let Some(path) = map
+            .get("file_path")
+            .or_else(|| map.get("path"))
+            .or_else(|| map.get("TargetFile"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            let p = Path::new(path.trim());
+            let abs = if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) };
+            return Some((abs, None, None));
+        }
+    }
+    extract_file_from_title(title, cwd)
+}
+
+fn format_diff_rows_plain(rows: &[DiffRow]) -> String {
+    let mut out = String::new();
+    for r in rows {
+        match r {
+            DiffRow::Context(l) => {
+                out.push_str("  ");
+                out.push_str(l);
+                out.push('\n');
+            }
+            DiffRow::Added(l) => {
+                out.push_str("+ ");
+                out.push_str(l);
+                out.push('\n');
+            }
+            DiffRow::Removed(l) => {
+                out.push_str("- ");
+                out.push_str(l);
+                out.push('\n');
+            }
+            DiffRow::Separator(s) => {
+                out.push_str(s);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn drawer_tab_pill(
+    label: &'static str,
+    tab: DrawerViewTab,
+    active_tab: Signal<DrawerViewTab>,
+    user_picked: Rc<Cell<bool>>,
+) -> impl IntoElement {
+    let is_active = move || active_tab.get() == tab;
+    view()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .bg(move || if is_active() { rgba(0xffffff1a) } else { rgba(0x00000000) })
+        .hover(|s| s.bg(rgba(0xffffff14)))
+        .on_press(move || {
+            user_picked.set(true);
+            active_tab.set(tab);
+        })
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if is_active() { rgb(FG).into() } else { muted() }),
+        )
+}
+
 pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoElement {
-    let icon = move || tool_icon_of(tool);
+    let icon = computed(move || tool_icon_of(tool));
+    let resolved_diffs = computed(move || {
+        let ic = icon.get();
+        let d = tool.diffs.get();
+        tool.raw_input.with(|raw| resolve_tool_diffs(ic, &d, raw.as_ref()))
+    });
+    let has_diffs = computed(move || !resolved_diffs.with(Vec::is_empty));
+    let has_input = computed(move || tool.raw_input.with(Option::is_some));
+    let active_tab = signal(if has_diffs.get_untracked() {
+        DrawerViewTab::Diff
+    } else {
+        DrawerViewTab::Output
+    });
+    // If diffs arrive after the drawer is already opened (streaming tool update),
+    // automatically promote to the Diff view unless the user switched tabs.
+    let user_picked_tab = Rc::new(Cell::new(false));
+    {
+        let user_picked = user_picked_tab.clone();
+        effect(move || {
+            if has_diffs.get() && !user_picked.get() {
+                active_tab.set(DrawerViewTab::Diff);
+            }
+        });
+    }
+    let copied = signal(false);
     let title_cwd = cwd.clone();
+    let changes_cwd = cwd.clone();
+
+    let tab_pill_up1 = user_picked_tab.clone();
+    let tab_pill_up2 = user_picked_tab.clone();
+    let tab_pill_up3 = user_picked_tab.clone();
+
     view()
         .w_full()
         .rounded(px(RADIUS))
@@ -1169,15 +1331,20 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
                         .flex_1()
                         .min_w(px(0.0))
                         .child(
-                            svg(move || ImageSrc::svg_markup(icon().svg()))
+                            svg(move || ImageSrc::svg_markup(icon.get().svg()))
                                 .w(px(16.0))
                                 .h(px(16.0))
                                 .flex_shrink_0()
-                                .text_color(move || Hsla::from(rgb(icon().color(&theme::current().vars)))),
+                                .text_color(move || Hsla::from(rgb(icon.get().color(&theme::current().vars)))),
                         )
                         .child(dynamic(move || {
                             let t = tool.title.get();
-                            if let Some((abs, line, col)) = extract_file_from_title(&t, &title_cwd) {
+                            let locs = tool.locations.get();
+                            let diffs = resolved_diffs.get();
+                            let target = tool.raw_input.with(|raw| {
+                                resolve_tool_file_target(&locs, &diffs, raw.as_ref(), &t, &title_cwd)
+                            });
+                            if let Some((abs, line, col)) = target {
                                 let open_cwd = title_cwd.clone();
                                 Some(
                                     text(t)
@@ -1210,8 +1377,103 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .gap(px(6.0))
                         .flex_shrink_0()
+                        .child(when(
+                            move || matches!(icon.get(), ToolIcon::Edit | ToolIcon::Write),
+                            move || {
+                                let cwd = changes_cwd.clone();
+                                view()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgba(0xffffff0f))
+                                    .hover(|s| s.bg(rgba(0xffffff1a)))
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        let locs = tool.locations.get_untracked();
+                                        let diffs = resolved_diffs.get_untracked();
+                                        let title = tool.title.get_untracked();
+                                        let target_path = tool.raw_input.with_untracked(|raw| {
+                                            resolve_tool_file_target(&locs, &diffs, raw.as_ref(), &title, &cwd)
+                                                .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                                        });
+                                        shell.open_changes_file(cwd.clone(), target_path);
+                                    })
+                                    .child(
+                                        text("Review in Changes")
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || Hsla::from(rgb(theme::current().vars.info))),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || has_diffs.get() || has_input.get(),
+                            move || {
+                                let up1 = tab_pill_up1.clone();
+                                let up2 = tab_pill_up2.clone();
+                                let up3 = tab_pill_up3.clone();
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0x00000033))
+                                    .p(px(2.0))
+                                    .child(when(move || has_diffs.get(), {
+                                        let up = up1.clone();
+                                        move || drawer_tab_pill("Diff", DrawerViewTab::Diff, active_tab, up.clone())
+                                    }))
+                                    .child(drawer_tab_pill("Output", DrawerViewTab::Output, active_tab, up2.clone()))
+                                    .child(when(move || has_input.get(), {
+                                        let up = up3.clone();
+                                        move || drawer_tab_pill("Input", DrawerViewTab::Input, active_tab, up.clone())
+                                    }))
+                            },
+                        ))
+                        .child(
+                            view()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(rgba(0xffffff0a))
+                                .hover(|s| s.bg(rgba(0xffffff16)))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let text_to_copy = match active_tab.get_untracked() {
+                                        DrawerViewTab::Diff => {
+                                            let diffs = resolved_diffs.get_untracked();
+                                            let (rows, _, _) = build_diff_rows_from_diffs(&diffs, 2000, false);
+                                            format_diff_rows_plain(&rows)
+                                        }
+                                        DrawerViewTab::Input => tool
+                                            .raw_input
+                                            .with_untracked(|v| {
+                                                v.as_ref()
+                                                    .and_then(|val| serde_json::to_string_pretty(val).ok())
+                                                    .unwrap_or_default()
+                                            }),
+                                        DrawerViewTab::Output => tool.output.get_untracked(),
+                                    };
+                                    if !text_to_copy.is_empty() {
+                                        set_clipboard(text_to_copy);
+                                        copied.set(true);
+                                        set_timeout(Duration::from_millis(1200), move || copied.set(false));
+                                    }
+                                })
+                                .child(
+                                    text(move || if copied.get() { "Copied" } else { "Copy" })
+                                        .text_size(px(10.0))
+                                        .text_color(move || {
+                                            if copied.get() {
+                                                Hsla::from(rgb(theme::current().vars.success))
+                                            } else {
+                                                muted().into()
+                                            }
+                                        }),
+                                ),
+                        )
                         .child(chip(
                             move || SharedString::from(tool_glyph(tool.status.get())),
                             move || SharedString::from(tool.status.get().label()),
@@ -1228,34 +1490,123 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
                 ),
         )
         .child(dynamic(move || {
-            let out = tool.output.get();
-            if out.is_empty() {
-                Some(
-                    view()
-                        .border_t_1()
-                        .border_color(line())
-                        .px_3()
-                        .py_2()
-                        .child(text("No output").text_size(px(11.0)).text_color(faint()))
-                        .into_element(),
-                )
-            } else {
-                Some(
-                    scroll()
-                        .max_h(px(260.0))
-                        .border_t_1()
-                        .border_color(line())
-                        .px_3()
-                        .py_2()
-                        .child(
-                            text(out)
-                                .font_family(terminals::font_family())
-                                .text_size(px(11.0))
-                                .line_height(px(18.0))
-                                .text_color(muted()),
+            let tab = active_tab.get();
+            match tab {
+                DrawerViewTab::Diff => {
+                    let diffs = resolved_diffs.get();
+                    if diffs.is_empty() {
+                        return Some(
+                            view()
+                                .border_t_1()
+                                .border_color(line())
+                                .px_3()
+                                .py_2()
+                                .child(text("No diff available").text_size(px(11.0)).text_color(faint()))
+                                .into_element(),
+                        );
+                    }
+                    let (rows, added, removed) = build_diff_rows_from_diffs(&diffs, 240, false);
+                    Some(
+                        view()
+                            .border_t_1()
+                            .border_color(line())
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .px_3()
+                                    .py(px(4.0))
+                                    .bg(rgba(0x00000024))
+                                    .child(
+                                        text(format!("+{added}"))
+                                            .font_family(terminals::font_family())
+                                            .text_size(px(10.0))
+                                            .text_color(move || Hsla::from(rgb(theme::current().vars.success))),
+                                    )
+                                    .child(
+                                        text(format!("-{removed}"))
+                                            .font_family(terminals::font_family())
+                                            .text_size(px(10.0))
+                                            .text_color(move || Hsla::from(rgb(theme::current().vars.error))),
+                                    ),
+                            )
+                            .child(
+                                scroll()
+                                    .max_h(px(320.0))
+                                    .px_3()
+                                    .py_2()
+                                    .child(render_diff_rows(&rows)),
+                            )
+                            .into_element(),
+                    )
+                }
+                DrawerViewTab::Input => {
+                    let pretty = tool.raw_input.with(|v| {
+                        v.as_ref()
+                            .and_then(|val| serde_json::to_string_pretty(val).ok())
+                            .unwrap_or_default()
+                    });
+                    if pretty.is_empty() {
+                        Some(
+                            view()
+                                .border_t_1()
+                                .border_color(line())
+                                .px_3()
+                                .py_2()
+                                .child(text("No input").text_size(px(11.0)).text_color(faint()))
+                                .into_element(),
                         )
-                        .into_element(),
-                )
+                    } else {
+                        Some(
+                            scroll()
+                                .max_h(px(260.0))
+                                .border_t_1()
+                                .border_color(line())
+                                .px_3()
+                                .py_2()
+                                .child(
+                                    text(pretty)
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(11.0))
+                                        .line_height(px(18.0))
+                                        .text_color(muted()),
+                                )
+                                .into_element(),
+                        )
+                    }
+                }
+                DrawerViewTab::Output => {
+                    let out = tool.output.get();
+                    if out.is_empty() {
+                        Some(
+                            view()
+                                .border_t_1()
+                                .border_color(line())
+                                .px_3()
+                                .py_2()
+                                .child(text("No output").text_size(px(11.0)).text_color(faint()))
+                                .into_element(),
+                        )
+                    } else {
+                        Some(
+                            scroll()
+                                .max_h(px(260.0))
+                                .border_t_1()
+                                .border_color(line())
+                                .px_3()
+                                .py_2()
+                                .child(
+                                    text(out)
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(11.0))
+                                        .line_height(px(18.0))
+                                        .text_color(muted()),
+                                )
+                                .into_element(),
+                        )
+                    }
+                }
             }
         }))
 }

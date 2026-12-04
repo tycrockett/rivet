@@ -97,6 +97,9 @@ pub struct Changes {
     pub spec: Option<String>,
     /// Changes each time `diff` runs, so the tab loads again.
     pub n: u64,
+    /// Optional repo-relative file path to pre-select on the next load
+    /// (consumed once by `ChangesView`, e.g. from an agent edit tool's "Review in Changes").
+    pub focus_file: Option<String>,
 }
 
 /// A web tab of a workspace: its page
@@ -1037,7 +1040,44 @@ impl Shell {
             return;
         }
         let id = next_id();
-        self.changes.update(|c| c.push(Changes { id, cwd: cwd.clone(), spec, n }));
+        self.changes.update(|c| c.push(Changes { id, cwd: cwd.clone(), spec, n, focus_file: None }));
+        let new_column = self.opens_new_column();
+        self.columns.update(|c| c.entry(cwd).or_default().add(id, new_column));
+    }
+
+    /// Opens `cwd`'s Changes tab focused on a specific repo-relative (or absolute
+    /// under `cwd`) file path.
+    pub fn open_changes_file(&self, cwd: String, file_path: Option<String>) {
+        let normalized = file_path.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = std::path::Path::new(trimmed);
+            let rel = if p.is_absolute() {
+                p.strip_prefix(&cwd).ok().map(|r| r.to_string_lossy().into_owned())
+            } else {
+                Some(trimmed.trim_start_matches("./").to_owned())
+            };
+            rel.filter(|s| !s.is_empty())
+        });
+        let n = next_id();
+        let open = self.changes.with_untracked(|c| c.iter().find(|c| c.cwd == cwd).map(|c| c.id));
+        if let Some(id) = open {
+            self.changes.update(|c| {
+                if let Some(tab) = c.iter_mut().find(|c| c.id == id) {
+                    tab.spec = None;
+                    tab.focus_file = normalized.clone();
+                    tab.n = n;
+                }
+            });
+            self.show(id);
+            return;
+        }
+        let id = next_id();
+        self.changes.update(|c| {
+            c.push(Changes { id, cwd: cwd.clone(), spec: None, n, focus_file: normalized });
+        });
         let new_column = self.opens_new_column();
         self.columns.update(|c| c.entry(cwd).or_default().add(id, new_column));
     }

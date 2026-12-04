@@ -7602,3 +7602,33 @@ fn virtual_window_mounts_only_visible_slice_with_accurate_spacers_and_offsets() 
     assert!((y100 - (16.0 + 100.0 * 112.0)).abs() < 0.01);
     assert!((h100 - 100.0).abs() < 0.01);
 }
+
+
+#[test]
+fn tool_drawer_resolves_structured_diffs_write_previews_and_locations() {
+    // 1. Structured diffs from ToolCallData take precedence over raw_input.
+    let proto_diff = vec![crate::acp::ToolDiff {
+        path: Some("src/lib.rs".into()),
+        old_text: Some("let a = 1;".into()),
+        new_text: "let a = 2;".into(),
+    }];
+    let resolved = resolve_tool_diffs(ToolIcon::Edit, &proto_diff, None);
+    assert_eq!(resolved, proto_diff);
+
+    // 2. Write tool without explicit diffs falls back to raw_input content as full '+' diff.
+    let write_input = serde_json::json!({
+        "file_path": "src/new_mod.rs",
+        "content": "pub fn hi() {}\n",
+    });
+    let write_diffs = resolve_tool_diffs(ToolIcon::Write, &[], Some(&write_input));
+    assert_eq!(write_diffs.len(), 1);
+    assert_eq!(write_diffs[0].path.as_deref(), Some("src/new_mod.rs"));
+    assert_eq!(write_diffs[0].old_text, None);
+    assert_eq!(write_diffs[0].new_text, "pub fn hi() {}\n");
+
+    // 3. Structured `locations[0]` resolves clickable file target + line even when title lacks path.
+    let locs = vec![crate::acp::ToolLocation { path: "src/lib.rs".into(), line: Some(42) }];
+    let target = resolve_tool_file_target(&locs, &[], None, "Edit", "/repo").expect("file target");
+    assert_eq!(target.0, PathBuf::from("/repo/src/lib.rs"));
+    assert_eq!(target.1, Some(42));
+}
