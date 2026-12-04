@@ -40,8 +40,8 @@ use nsh_core::{
 use crate::{
     acp::{
         AcpClient, AcpEvent, ContextUsage, ElicitationFieldKind, ElicitationRequest, PermissionDiff,
-        PermissionOption, PermissionRequest, PromptBlock, QueueForceMode, SessionModels, SessionModes, SlashCommand,
-        ToolCallData, ToolStatus,
+        PermissionOption, PermissionRequest, PlanEntry, PromptBlock, QueueForceMode, SessionConfigOption,
+        SessionModels, SessionModes, SlashCommand, ToolCallData, ToolDiff, ToolLocation, ToolStatus, TurnUsage,
     },
     acp_sessions::SessionSummary,
     acpd::{AttachedSession, DaemonQueuedPrompt, DaemonStatus, ReplayItem},
@@ -181,6 +181,8 @@ struct ToolSignals {
     status: Signal<ToolStatus>,
     output: Signal<String>,
     raw_input: Signal<Option<serde_json::Value>>,
+    diffs: Signal<Vec<ToolDiff>>,
+    locations: Signal<Vec<ToolLocation>>,
     /// Independent open/closed state for subagent cards so parallel delegated
     /// workers can be inspected side-by-side without collapsing each other.
     expanded: Signal<bool>,
@@ -306,6 +308,10 @@ struct LiveAgent {
     model: Signal<Option<String>>,
     models: Signal<Option<SessionModels>>,
     modes: Signal<Option<SessionModes>>,
+    config_options: Signal<Vec<SessionConfigOption>>,
+    plan: Signal<Vec<PlanEntry>>,
+    activity_status: Signal<Option<String>>,
+    last_turn_usage: Rc<RefCell<Option<TurnUsage>>>,
     usage: Signal<Option<ContextUsage>>,
     applied_default_mode: Rc<Cell<bool>>,
     commands: Signal<Vec<SlashCommand>>,

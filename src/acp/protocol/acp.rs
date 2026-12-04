@@ -299,6 +299,13 @@ impl HarnessAdapter for AcpAdapter {
         }
     }
 
+    fn set_config_option(&self, client: &LocalClient, config_id: &str, value: &str) -> Result<(), String> {
+        if client.session_id.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return Err("Session is not ready yet".to_owned());
+        }
+        self.send_set_config_option(client, config_id, value, false)
+    }
+
     fn respond_permission(&self, client: &LocalClient, request_id: Value, option_id: Option<&str>) {
         let outcome = match option_id {
             Some(id) => json!({ "outcome": "selected", "optionId": id }),
@@ -652,6 +659,13 @@ pub(in crate::acp) fn handle_message(
                     models,
                     modes,
                 });
+                let cfg_opts: Vec<SessionConfigOption> = parse_config_options(result.get("configOptions"))
+                    .into_iter()
+                    .filter(|o| !o.is_model_or_mode())
+                    .collect();
+                if !cfg_opts.is_empty() {
+                    let _ = tx.send(AcpEvent::ConfigOptions(cfg_opts));
+                }
             } else {
                 let _ = tx.send(AcpEvent::Error("session/new returned no sessionId".into()));
             }
@@ -675,6 +689,13 @@ pub(in crate::acp) fn handle_message(
                 models,
                 modes,
             });
+            let cfg_opts: Vec<SessionConfigOption> = parse_config_options(result.get("configOptions"))
+                .into_iter()
+                .filter(|o| !o.is_model_or_mode())
+                .collect();
+            if !cfg_opts.is_empty() {
+                let _ = tx.send(AcpEvent::ConfigOptions(cfg_opts));
+            }
         }
         PendingMethod::SessionPrompt => {
             if let Some(parsed) = extract_usage_from_value(result, None, state.last_usage.and_then(|u| u.size), false, false) {
@@ -744,6 +765,14 @@ pub(in crate::acp) fn handle_message(
         }
         PendingMethod::SessionSetConfigOption { config_id, value, .. } => {
             let mut emitted_specific = false;
+            let cfg_opts: Vec<SessionConfigOption> = parse_config_options(result.get("configOptions"))
+                .into_iter()
+                .filter(|o| !o.is_model_or_mode())
+                .collect();
+            if !cfg_opts.is_empty() {
+                let _ = tx.send(AcpEvent::ConfigOptions(cfg_opts));
+                emitted_specific = true;
+            }
             if let Some(modes) = extract_modes_from_config_options(result.get("configOptions")) {
                 let _ = tx.send(AcpEvent::Modes(modes));
                 emitted_specific = true;
@@ -765,7 +794,7 @@ pub(in crate::acp) fn handle_message(
             if !emitted_specific {
                 if config_id.eq_ignore_ascii_case("mode") {
                     let _ = tx.send(AcpEvent::CurrentMode(value));
-                } else {
+                } else if config_id.eq_ignore_ascii_case("model") {
                     state.note_model(Some(&value));
                     let _ = tx.send(AcpEvent::CurrentModel(value));
                 }
@@ -788,6 +817,13 @@ pub(in crate::acp) fn parse_session_updates_with_state(params: Option<&Value>, s
     if kind == "config_option_update" {
         let mut out = Vec::new();
         let opts = update.get("configOptions");
+        let parsed_opts: Vec<SessionConfigOption> = parse_config_options(opts)
+            .into_iter()
+            .filter(|o| !o.is_model_or_mode())
+            .collect();
+        if !parsed_opts.is_empty() {
+            out.push(AcpEvent::ConfigOptions(parsed_opts));
+        }
         if let Some(model) = extract_model_from_config_options(opts) {
             state.note_model(Some(&model));
             out.push(AcpEvent::Model(model));
@@ -860,9 +896,20 @@ pub(in crate::acp) fn parse_session_update(params: Option<&Value>) -> Option<Acp
                 .unwrap_or_else(|| "Tool call".to_owned());
             let tool_kind = update.get("kind").and_then(Value::as_str).map(str::to_owned);
             let status = update.get("status").and_then(Value::as_str).map_or(ToolStatus::Pending, ToolStatus::from_str);
-            let output = format_tool_content(update.get("content"), update.get("rawOutput"));
+            let (output, diffs) = extract_tool_content_and_diffs(update.get("content"), update.get("rawOutput"));
+            let locations = extract_tool_locations(update.get("locations"));
             let raw_input = update.get("rawInput").filter(|v| !v.is_null()).cloned();
-            Some(AcpEvent::ToolCall(ToolCallData { id, title, name, kind: tool_kind, status, output, raw_input }))
+            Some(AcpEvent::ToolCall(ToolCallData {
+                id,
+                title,
+                name,
+                kind: tool_kind,
+                status,
+                output,
+                raw_input,
+                diffs,
+                locations,
+            }))
         }
         "tool_call_update" => {
             let id = update.get("toolCallId")?.as_str()?.to_owned();
@@ -870,10 +917,27 @@ pub(in crate::acp) fn parse_session_update(params: Option<&Value>) -> Option<Acp
             let name = update.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let tool_kind = update.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let status = update.get("status").and_then(Value::as_str).map(ToolStatus::from_str);
-            let output_str = format_tool_content(update.get("content"), update.get("rawOutput"));
+            let (output_str, diffs_vec) = extract_tool_content_and_diffs(update.get("content"), update.get("rawOutput"));
             let output = (!output_str.is_empty()).then_some(output_str);
+            let diffs = (!diffs_vec.is_empty()).then_some(diffs_vec);
+            let locations_vec = extract_tool_locations(update.get("locations"));
+            let locations = (!locations_vec.is_empty()).then_some(locations_vec);
             let raw_input = update.get("rawInput").filter(|v| !v.is_null()).cloned();
-            Some(AcpEvent::ToolCallUpdate(ToolCallPatch { id, title, name, kind: tool_kind, status, output, raw_input }))
+            Some(AcpEvent::ToolCallUpdate(ToolCallPatch {
+                id,
+                title,
+                name,
+                kind: tool_kind,
+                status,
+                output,
+                raw_input,
+                diffs,
+                locations,
+            }))
+        }
+        "plan" => {
+            let entries = parse_plan_entries(update.get("entries"));
+            Some(AcpEvent::Plan(entries))
         }
         "session_info_update" => update.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|t| AcpEvent::Title(t.to_owned())),
         "current_mode_update" => update
@@ -916,19 +980,27 @@ pub(in crate::acp) fn parse_session_update(params: Option<&Value>) -> Option<Acp
                 .get("message")
                 .or_else(|| update.get("error"))
                 .or_else(|| update.get("reason"))
+                .or_else(|| update.get("status"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or_else(|| extract_content_text(update.get("content")));
             let is_retry = matches!(kind, "retry" | "api_retry");
-            let sig = raw.as_deref().and_then(crate::outage::classify_error_text).or_else(|| {
+            if let Some(sig) = raw.as_deref().and_then(crate::outage::classify_error_text).or_else(|| {
                 is_retry.then(|| crate::outage::SessionOutageSignal {
                     kind: crate::outage::SessionOutageKind::Retrying,
                     title: "Retrying model request".to_owned(),
-                    detail: raw.unwrap_or_else(|| "Agent is retrying the model request".to_owned()),
+                    detail: raw.clone().unwrap_or_else(|| "Agent is retrying the model request".to_owned()),
                     retrying: true,
                 })
-            })?;
-            Some(AcpEvent::OutageNotice(sig))
+            }) {
+                return Some(AcpEvent::OutageNotice(sig));
+            }
+            if kind == "status_update" {
+                return Some(AcpEvent::ActivityStatus(raw));
+            }
+            None
         }
         _ => None,
     }
@@ -1152,8 +1224,33 @@ pub(in crate::acp) fn extract_content_text(content: Option<&Value>) -> Option<St
     None
 }
 
-pub(in crate::acp) fn format_tool_content(content: Option<&Value>, raw_output: Option<&Value>) -> String {
+pub(in crate::acp) fn extract_tool_locations(locations: Option<&Value>) -> Vec<ToolLocation> {
+    locations
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let path = item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_owned();
+                    let line = item.get("line").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+                    Some(ToolLocation { path, line })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(in crate::acp) fn extract_tool_content_and_diffs(
+    content: Option<&Value>,
+    raw_output: Option<&Value>,
+) -> (String, Vec<ToolDiff>) {
     let mut parts = Vec::new();
+    let mut diffs = Vec::new();
     if let Some(arr) = content.and_then(Value::as_array) {
         for item in arr {
             match item.get("type").and_then(Value::as_str) {
@@ -1163,9 +1260,12 @@ pub(in crate::acp) fn format_tool_content(content: Option<&Value>, raw_output: O
                     }
                 }
                 Some("diff") => {
-                    let path = item.get("path").and_then(Value::as_str).unwrap_or("(file)");
-                    let new_text = item.get("newText").and_then(Value::as_str).unwrap_or("");
-                    parts.push(format!("diff: {path}\n{new_text}"));
+                    let path = item.get("path").and_then(Value::as_str).map(str::to_owned);
+                    let old_text = item.get("oldText").and_then(Value::as_str).map(str::to_owned);
+                    let new_text = item.get("newText").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let label = path.as_deref().unwrap_or("(file)");
+                    parts.push(format!("diff: {label}\n{new_text}"));
+                    diffs.push(ToolDiff { path, old_text, new_text });
                 }
                 _ => {
                     if let Some(text) = extract_content_text(Some(item)) {
@@ -1186,7 +1286,110 @@ pub(in crate::acp) fn format_tool_content(content: Option<&Value>, raw_output: O
             }
         }
     }
-    cap_tool_output(parts.join("\n"), MAX_TOOL_OUTPUT_BYTES)
+    (cap_tool_output(parts.join("\n"), MAX_TOOL_OUTPUT_BYTES), diffs)
+}
+
+pub(in crate::acp) fn parse_plan_entries(entries: Option<&Value>) -> Vec<PlanEntry> {
+    entries
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| {
+                    let content = e
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_owned();
+                    let priority = e
+                        .get("priority")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let status = e
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("pending")
+                        .to_owned();
+                    Some(PlanEntry { content, priority, status })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(in crate::acp) fn parse_config_options(options: Option<&Value>) -> Vec<SessionConfigOption> {
+    let Some(arr) = options.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|opt| {
+            let id = opt.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_owned();
+            let name = opt
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_owned();
+            let description = opt
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let category = opt
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let current_value = opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let mut choices = Vec::new();
+            let mut push_choice = |v: &Value| {
+                let Some(val) = v.get("value").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                let cname = v
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(val)
+                    .to_owned();
+                let cdesc = v
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                choices.push(SessionConfigChoice { value: val.to_owned(), name: cname, description: cdesc });
+            };
+            if let Some(items) = opt.get("options").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(sub) = item.get("options").and_then(Value::as_array) {
+                        for s in sub {
+                            push_choice(s);
+                        }
+                    } else {
+                        push_choice(item);
+                    }
+                }
+            }
+            if choices.is_empty() {
+                return None;
+            }
+            Some(SessionConfigOption { id, name, description, category, current_value, options: choices })
+        })
+        .collect()
 }
 
 pub(in crate::acp) fn extract_model_from_config_options(options: Option<&Value>) -> Option<String> {

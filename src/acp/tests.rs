@@ -161,6 +161,8 @@ fn parses_session_update_variants() {
             status: ToolStatus::InProgress,
             output: String::new(),
             raw_input: None,
+            diffs: Vec::new(),
+            locations: Vec::new(),
         }))
     );
 
@@ -183,6 +185,8 @@ fn parses_session_update_variants() {
             status: Some(ToolStatus::Completed),
             output: Some("ok".into()),
             raw_input: None,
+            diffs: None,
+            locations: None,
         }))
     );
 }
@@ -1185,6 +1189,8 @@ fn parses_cancelled_and_error_tool_statuses_and_marks_acp_cancel_stop_reason() {
             status: Some(ToolStatus::Cancelled),
             output: None,
             raw_input: None,
+            diffs: None,
+            locations: None,
         }))
     );
 
@@ -1936,4 +1942,107 @@ done
 
     client.close();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preserves_structured_tool_diffs_old_text_and_locations_plus_claude_multiedit() {
+    let update = json!({
+        "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc_diff",
+            "name": "edit_file",
+            "title": "Edit src/lib.rs",
+            "kind": "edit",
+            "status": "completed",
+            "locations": [{ "path": "src/lib.rs", "line": 42 }],
+            "content": [{
+                "type": "diff",
+                "path": "src/lib.rs",
+                "oldText": "let x = 1;",
+                "newText": "let x = 2;"
+            }]
+        }
+    });
+    match parse_session_update(Some(&update)) {
+        Some(AcpEvent::ToolCall(tc)) => {
+            assert_eq!(tc.locations, vec![ToolLocation { path: "src/lib.rs".into(), line: Some(42) }]);
+            assert_eq!(
+                tc.diffs,
+                vec![ToolDiff {
+                    path: Some("src/lib.rs".into()),
+                    old_text: Some("let x = 1;".into()),
+                    new_text: "let x = 2;".into(),
+                }]
+            );
+        }
+        other => panic!("expected ToolCall, got {other:?}"),
+    }
+
+    // Claude MultiEdit input extraction
+    let multi = json!({
+        "file_path": "/repo/src/main.rs",
+        "edits": [
+            { "old_string": "foo", "new_string": "bar" },
+            { "old_string": "baz", "new_string": "qux" }
+        ]
+    });
+    let (diffs, locs) = extract_input_diffs_and_locations("MultiEdit", Some(&multi));
+    assert_eq!(locs, vec![ToolLocation { path: "/repo/src/main.rs".into(), line: None }]);
+    assert_eq!(diffs.len(), 2);
+    assert_eq!(diffs[0].old_text.as_deref(), Some("foo"));
+    assert_eq!(diffs[1].new_text, "qux");
+}
+
+#[test]
+fn parses_acp_plan_generic_config_options_and_activity_status() {
+    let plan_update = json!({
+        "update": {
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "Inspect code", "priority": "high", "status": "completed" },
+                { "content": "Write patch", "status": "in_progress" }
+            ]
+        }
+    });
+    assert_eq!(
+        parse_session_update(Some(&plan_update)),
+        Some(AcpEvent::Plan(vec![
+            PlanEntry { content: "Inspect code".into(), priority: Some("high".into()), status: "completed".into() },
+            PlanEntry { content: "Write patch".into(), priority: None, status: "in_progress".into() },
+        ]))
+    );
+
+    let cfg_update = json!({
+        "update": {
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {
+                    "id": "thought_level",
+                    "name": "Reasoning",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ]
+        }
+    });
+    let evs = parse_session_updates(Some(&cfg_update));
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        AcpEvent::ConfigOptions(opts) if opts.len() == 1 && opts[0].id == "thought_level" && opts[0].current_name() == "High"
+    )));
+
+    let status_update = json!({
+        "update": {
+            "sessionUpdate": "status_update",
+            "status": "Indexing workspace…"
+        }
+    });
+    assert_eq!(
+        parse_session_update(Some(&status_update)),
+        Some(AcpEvent::ActivityStatus(Some("Indexing workspace…".into())))
+    );
 }

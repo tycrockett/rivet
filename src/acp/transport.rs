@@ -133,6 +133,10 @@ impl LocalClient {
         self.adapter.set_model(self, config_id, model_id)
     }
 
+    pub(super) fn set_config_option(&self, config_id: &str, value: &str) -> Result<(), String> {
+        self.adapter.set_config_option(self, config_id, value)
+    }
+
     pub(super) fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
         self.adapter.respond_permission(self, request_id, option_id);
     }

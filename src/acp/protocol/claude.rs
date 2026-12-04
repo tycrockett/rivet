@@ -116,6 +116,10 @@ impl HarnessAdapter for ClaudeAdapter {
         )
     }
 
+    fn set_config_option(&self, _client: &LocalClient, _config_id: &str, _value: &str) -> Result<(), String> {
+        Err("Generic config options are not supported in Claude stream-json mode".into())
+    }
+
     fn respond_permission(&self, client: &LocalClient, request_id: Value, option_id: Option<&str>) {
         if let Some(req_id) = request_id.as_str() {
             let stored = self.approvals.lock().unwrap_or_else(|e| e.into_inner()).remove(req_id);
@@ -252,6 +256,7 @@ pub(in crate::acp) struct ClaudeReadState {
     pub(in crate::acp) last_used: Option<u64>,
     pub(in crate::acp) saw_stream_events_this_turn: bool,
     pub(in crate::acp) seen_tool_ids: HashSet<String>,
+    pub(in crate::acp) has_activity_status: bool,
 }
 
 pub(in crate::acp) fn generate_uuid_v4() -> String {
@@ -1039,6 +1044,17 @@ pub(in crate::acp) fn handle_claude_stream_message(
                     if let Some(pm) = msg.get("permissionMode").and_then(Value::as_str) {
                         let _ = tx.send(AcpEvent::CurrentMode(normalize_claude_mode(pm).to_owned()));
                     }
+                    if let Some(st) = msg.get("status") {
+                        let activity = st.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+                            if s.eq_ignore_ascii_case("compacting") {
+                                "Compacting context…".to_owned()
+                            } else {
+                                s.to_owned()
+                            }
+                        });
+                        state.has_activity_status = activity.is_some();
+                        let _ = tx.send(AcpEvent::ActivityStatus(activity));
+                    }
                 }
                 "commands_changed" => {
                     if let Some(cmds) = msg.get("commands").and_then(Value::as_array) {
@@ -1123,6 +1139,8 @@ pub(in crate::acp) fn handle_claude_stream_message(
                                     status: ToolStatus::InProgress,
                                     output: String::new(),
                                     raw_input: None,
+                                    diffs: Vec::new(),
+                                    locations: Vec::new(),
                                 }));
                             }
                         }
@@ -1203,6 +1221,7 @@ pub(in crate::acp) fn handle_claude_stream_message(
                         let input = block.get("input").filter(|v| !v.is_null()).cloned();
                         let title = claude_tool_title(&name, input.as_ref());
                         let kind = claude_tool_kind(&name);
+                        let (diffs, locations) = extract_input_diffs_and_locations(&name, input.as_ref());
                         if state.seen_tool_ids.insert(id.clone()) {
                             let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
                                 id,
@@ -1212,6 +1231,8 @@ pub(in crate::acp) fn handle_claude_stream_message(
                                 status: ToolStatus::InProgress,
                                 output: String::new(),
                                 raw_input: input,
+                                diffs,
+                                locations,
                             }));
                         } else {
                             let _ = tx.send(AcpEvent::ToolCallUpdate(ToolCallPatch {
@@ -1222,6 +1243,8 @@ pub(in crate::acp) fn handle_claude_stream_message(
                                 status: None,
                                 output: None,
                                 raw_input: input,
+                                diffs: (!diffs.is_empty()).then_some(diffs),
+                                locations: (!locations.is_empty()).then_some(locations),
                             }));
                         }
                     }
@@ -1269,6 +1292,8 @@ pub(in crate::acp) fn handle_claude_stream_message(
                     status: Some(if is_error { ToolStatus::Failed } else { ToolStatus::Completed }),
                     output: Some(output),
                     raw_input: None,
+                    diffs: None,
+                    locations: None,
                 }));
             }
         }
@@ -1304,6 +1329,24 @@ pub(in crate::acp) fn handle_claude_stream_message(
                     state.last_used = Some(used);
                     let _ = tx.send(AcpEvent::Usage(ContextUsage { used, size: state.context_window }));
                 }
+            }
+            let turn_usage = TurnUsage {
+                input_tokens: msg.pointer("/usage/input_tokens").and_then(Value::as_u64),
+                output_tokens: msg.pointer("/usage/output_tokens").and_then(Value::as_u64),
+                cached_read_tokens: msg.pointer("/usage/cache_read_input_tokens").and_then(Value::as_u64),
+                cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
+                duration_ms: msg.get("duration_ms").and_then(Value::as_u64),
+            };
+            if turn_usage.input_tokens.is_some()
+                || turn_usage.output_tokens.is_some()
+                || turn_usage.cost_usd.is_some()
+                || turn_usage.duration_ms.is_some()
+            {
+                let _ = tx.send(AcpEvent::TurnUsage(turn_usage));
+            }
+            if state.has_activity_status {
+                state.has_activity_status = false;
+                let _ = tx.send(AcpEvent::ActivityStatus(None));
             }
             let is_error = msg.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             let stop_reason = msg

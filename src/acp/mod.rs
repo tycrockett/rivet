@@ -103,8 +103,9 @@ pub use self::settings::{
 pub(crate) use self::types::{MAX_TOOL_OUTPUT_BYTES, cap_tool_output};
 pub use self::types::{
     AcpEvent, CommandSpec, ContextUsage, ElicitationField, ElicitationFieldKind, ElicitationOption,
-    ElicitationRequest, McpServerConfig, PermissionDiff, PermissionOption, PermissionRequest, PromptBlock,
-    QueueForceMode, SessionMode, SessionModel, SessionModels, SessionModes, SlashCommand, ToolCallData,
-    ToolCallPatch, ToolStatus,
+    ElicitationRequest, McpServerConfig, PermissionDiff, PermissionOption, PermissionRequest, PlanEntry,
+    PromptBlock, QueueForceMode, SessionConfigChoice, SessionConfigOption, SessionMode, SessionModel,
+    SessionModels, SessionModes, SlashCommand, ToolCallData, ToolCallPatch, ToolDiff, ToolLocation, ToolStatus,
+    TurnUsage,
 };
-use self::types::PendingMethod;
+use self::types::{PendingMethod, extract_input_diffs_and_locations};

@@ -228,6 +228,8 @@ impl StreamBatcher {
             status: signal(tc.status),
             output: signal(tc.output),
             raw_input: signal(tc.raw_input),
+            diffs: signal(tc.diffs),
+            locations: signal(tc.locations),
             expanded: signal(false),
             animate_in: signal(None),
         });
@@ -573,6 +575,10 @@ pub fn start(
                 model,
                 models,
                 modes,
+                config_options: owner.run(|| signal(Vec::new())),
+                plan: owner.run(|| signal(Vec::new())),
+                activity_status: owner.run(|| signal(None)),
+                last_turn_usage: Rc::new(RefCell::new(None)),
                 usage,
                 applied_default_mode,
                 commands,
@@ -640,6 +646,10 @@ pub fn start(
                         model,
                         models,
                         modes,
+                        config_options: owner.run(|| signal(Vec::new())),
+                        plan: owner.run(|| signal(Vec::new())),
+                        activity_status: owner.run(|| signal(None)),
+                        last_turn_usage: Rc::new(RefCell::new(None)),
                         usage,
                         applied_default_mode,
                         commands,
@@ -753,6 +763,10 @@ pub fn attach(
         model,
         models,
         modes,
+        config_options: owner.run(|| signal(Vec::new())),
+        plan: owner.run(|| signal(Vec::new())),
+        activity_status: owner.run(|| signal(None)),
+        last_turn_usage: Rc::new(RefCell::new(None)),
         usage,
         // Don't override whatever mode the live session is already running in.
         applied_default_mode: Rc::new(Cell::new(snapshot.status != DaemonStatus::Starting)),
@@ -804,6 +818,8 @@ pub(super) fn reconcile_daemon_snapshot(
     live.model.set(snapshot.model.clone());
     live.models.set(snapshot.models.clone());
     live.modes.set(snapshot.modes.clone());
+    live.config_options.set(snapshot.config_options.clone());
+    live.plan.set(snapshot.plan.clone());
     live.commands.set(snapshot.commands.clone());
     let pending_permissions = snapshot.all_pending_permissions();
     let pending_elicitations = snapshot.all_pending_elicitations();
@@ -1696,6 +1712,18 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 }
             });
         }
+        AcpEvent::ConfigOptions(opts) => {
+            live.config_options.set(opts);
+        }
+        AcpEvent::Plan(entries) => {
+            live.plan.set(entries);
+        }
+        AcpEvent::ActivityStatus(status) => {
+            live.activity_status.set(status);
+        }
+        AcpEvent::TurnUsage(u) => {
+            *live.last_turn_usage.borrow_mut() = Some(u);
+        }
         AcpEvent::AvailableCommands(cmds) => {
             live.commands.set(cmds);
         }
@@ -1744,6 +1772,12 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 if tc.raw_input.is_some() {
                     tool.raw_input.set(tc.raw_input);
                 }
+                if !tc.diffs.is_empty() {
+                    tool.diffs.set(tc.diffs);
+                }
+                if !tc.locations.is_empty() {
+                    tool.locations.set(tc.locations);
+                }
                 if !was_todo && tool_icon_untracked(tool).is_todo() {
                     focus_latest_todo_card(live, tool);
                 }
@@ -1761,6 +1795,8 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                     status: signal(tc.status),
                     output: signal(tc.output),
                     raw_input: signal(tc.raw_input),
+                    diffs: signal(tc.diffs),
+                    locations: signal(tc.locations),
                     expanded: signal(false),
                     animate_in: signal(None),
                 });
@@ -1807,6 +1843,16 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 );
                 if patch.raw_input.is_some() {
                     tool.raw_input.set(patch.raw_input);
+                }
+                if let Some(diffs) = patch.diffs {
+                    if !diffs.is_empty() {
+                        tool.diffs.set(diffs);
+                    }
+                }
+                if let Some(locs) = patch.locations {
+                    if !locs.is_empty() {
+                        tool.locations.set(locs);
+                    }
                 }
                 maybe_refresh_pr_for_tool(shell, live, &patch.id, tool);
             }

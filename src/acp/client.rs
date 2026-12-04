@@ -189,6 +189,14 @@ impl AcpClient {
         }
     }
 
+    /// Updates any generic ACP `configOption` (such as `thought_level` / reasoning effort).
+    pub fn set_config_option(&self, config_id: &str, value: &str) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.set_config_option(config_id, value),
+            ClientInner::Daemon(d) => d.set_config_option(config_id, value),
+        }
+    }
+
     /// Responds to an inbound `session/request_permission` (or `rho` approval) request from the agent.
     pub fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
         match &self.inner {

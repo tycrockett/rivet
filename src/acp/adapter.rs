@@ -12,6 +12,7 @@ pub(super) trait HarnessAdapter: Send + Sync {
     fn cancel(&self, client: &LocalClient);
     fn set_mode(&self, client: &LocalClient, mode_id: &str) -> Result<(), String>;
     fn set_model(&self, client: &LocalClient, config_id: Option<&str>, model_id: &str) -> Result<(), String>;
+    fn set_config_option(&self, client: &LocalClient, config_id: &str, value: &str) -> Result<(), String>;
     fn respond_permission(&self, client: &LocalClient, request_id: Value, option_id: Option<&str>);
     fn respond_elicitation(
         &self,

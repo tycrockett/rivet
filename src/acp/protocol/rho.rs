@@ -87,6 +87,10 @@ impl HarnessAdapter for RhoAdapter {
         }))
     }
 
+    fn set_config_option(&self, _client: &LocalClient, _config_id: &str, _value: &str) -> Result<(), String> {
+        Err("Generic config options are not supported in rho RPC mode".into())
+    }
+
     fn respond_permission(&self, client: &LocalClient, request_id: Value, option_id: Option<&str>) {
         if let Some(approval_id) = request_id.as_str() {
             let decision = option_id.unwrap_or("deny");
@@ -300,14 +304,18 @@ pub(in crate::acp) fn handle_rho_rpc_message(
                                     let output = entry.get("output").and_then(Value::as_str).unwrap_or("").to_owned();
                                     let is_error = entry.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                                     let raw_input = entry.get("arguments").filter(|v| !v.is_null()).cloned();
+                                    let (diffs, locations) =
+                                        extract_input_diffs_and_locations(&tool, raw_input.as_ref());
                                     let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
                                         id: state.next_tool_id(),
                                         title: tool.clone(),
                                         name: Some(tool),
                                         kind: None,
                                         status: if is_error { ToolStatus::Failed } else { ToolStatus::Completed },
-                                        output,
+                                        output: cap_tool_output(output, MAX_TOOL_OUTPUT_BYTES),
                                         raw_input,
+                                        diffs,
+                                        locations,
                                     }));
                                 }
                                 _ => {}
@@ -422,6 +430,7 @@ pub(in crate::acp) fn handle_rho_rpc_message(
                 .map(str::to_owned)
                 .unwrap_or_else(|| state.next_tool_id());
             let raw_input = msg.get("arguments").filter(|v| !v.is_null()).cloned();
+            let (diffs, locations) = extract_input_diffs_and_locations(&tool, raw_input.as_ref());
             state.record_tool_start(&tool, call_id.clone());
             let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
                 id: call_id,
@@ -431,6 +440,8 @@ pub(in crate::acp) fn handle_rho_rpc_message(
                 status: ToolStatus::InProgress,
                 output: String::new(),
                 raw_input,
+                diffs,
+                locations,
             }));
         }
         "tool_call_result" => {
@@ -451,6 +462,8 @@ pub(in crate::acp) fn handle_rho_rpc_message(
                     status: Some(status),
                     output: Some(output),
                     raw_input: None,
+                    diffs: None,
+                    locations: None,
                 }));
             } else {
                 let _ = tx.send(AcpEvent::ToolCall(ToolCallData {
@@ -461,6 +474,8 @@ pub(in crate::acp) fn handle_rho_rpc_message(
                     status,
                     output,
                     raw_input: None,
+                    diffs: Vec::new(),
+                    locations: Vec::new(),
                 }));
             }
         }
@@ -528,7 +543,13 @@ pub(in crate::acp) fn handle_rho_rpc_message(
             }
             _ => {}
         },
+        "auto_compaction_start" => {
+            let _ = tx.send(AcpEvent::ActivityStatus(Some("Compacting context…".into())));
+        }
         "usage_update" | "compaction" | "context_compacted" | "auto_compaction_end" => {
+            if !matches!(msg.get("type").and_then(Value::as_str), Some("usage_update")) {
+                let _ = tx.send(AcpEvent::ActivityStatus(None));
+            }
             if let Some(usage) = extract_rho_usage(msg, state, false) {
                 let _ = tx.send(AcpEvent::Usage(usage));
             }

@@ -38,8 +38,9 @@ use serde_json::{Value, json};
 use crate::{
     acp::{
         AcpClient, AcpEvent, ContextUsage, ElicitationRequest, EventReceiver, EventSender,
-        MAX_TOOL_OUTPUT_BYTES, McpServerConfig, PermissionRequest, PromptBlock, QueueForceMode, SessionModels,
-        SessionModes, SlashCommand, ToolCallData, ToolCallPatch, cap_tool_output, event_channel,
+        MAX_TOOL_OUTPUT_BYTES, McpServerConfig, PermissionRequest, PlanEntry, PromptBlock, QueueForceMode,
+        SessionConfigOption, SessionModels, SessionModes, SlashCommand, ToolCallData, ToolCallPatch,
+        cap_tool_output, event_channel,
     },
     ptyd::{encode, read_frame, unix_ms},
     settings::data_dir,
@@ -141,12 +142,25 @@ fn json_approx_bytes(v: &Value) -> usize {
 }
 
 fn tool_call_approx_bytes(tc: &ToolCallData) -> usize {
+    let diffs_bytes: usize = tc
+        .diffs
+        .iter()
+        .map(|d| {
+            d.path.as_ref().map_or(0, String::len)
+                + d.old_text.as_ref().map_or(0, String::len)
+                + d.new_text.len()
+                + 24
+        })
+        .sum();
+    let locs_bytes: usize = tc.locations.iter().map(|l| l.path.len() + 12).sum();
     tc.id.len()
         + tc.title.len()
         + tc.name.as_ref().map_or(0, String::len)
         + tc.kind.as_ref().map_or(0, String::len)
         + tc.output.len()
         + tc.raw_input.as_ref().map_or(0, json_approx_bytes)
+        + diffs_bytes
+        + locs_bytes
         + 64
 }
 
@@ -315,6 +329,12 @@ impl ReplayLog {
                 if tc.raw_input.is_some() {
                     existing.raw_input = tc.raw_input;
                 }
+                if !tc.diffs.is_empty() {
+                    existing.diffs = tc.diffs;
+                }
+                if !tc.locations.is_empty() {
+                    existing.locations = tc.locations;
+                }
                 tool_call_approx_bytes(existing)
             } else {
                 before
@@ -352,6 +372,16 @@ impl ReplayLog {
                 }
                 if patch.raw_input.is_some() {
                     existing.raw_input = patch.raw_input.clone();
+                }
+                if let Some(diffs) = &patch.diffs {
+                    if !diffs.is_empty() {
+                        existing.diffs = diffs.clone();
+                    }
+                }
+                if let Some(locs) = &patch.locations {
+                    if !locs.is_empty() {
+                        existing.locations = locs.clone();
+                    }
                 }
                 tool_call_approx_bytes(existing)
             } else {
@@ -436,6 +466,10 @@ pub struct AttachedSession {
     #[serde(default)]
     pub models: Option<SessionModels>,
     pub modes: Option<SessionModes>,
+    #[serde(default)]
+    pub config_options: Vec<SessionConfigOption>,
+    #[serde(default)]
+    pub plan: Vec<PlanEntry>,
     pub commands: Vec<SlashCommand>,
     pub usage: Option<ContextUsage>,
     pub status: DaemonStatus,
@@ -493,6 +527,8 @@ struct DaemonSession {
     model: Option<String>,
     models: Option<SessionModels>,
     modes: Option<SessionModes>,
+    config_options: Vec<SessionConfigOption>,
+    plan: Vec<PlanEntry>,
     commands: Vec<SlashCommand>,
     usage: Option<ContextUsage>,
     status: DaemonStatus,
@@ -585,6 +621,8 @@ impl DaemonSession {
             model: self.model.clone(),
             models: self.models.clone(),
             modes: self.modes.clone(),
+            config_options: self.config_options.clone(),
+            plan: self.plan.clone(),
             commands: self.commands.clone(),
             usage: self.usage,
             status: self.status,
@@ -969,6 +1007,8 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         model: None,
                         models: None,
                         modes: None,
+                        config_options: Vec::new(),
+                        plan: Vec::new(),
                         commands: Vec::new(),
                         usage: None,
                         status: DaemonStatus::Starting,
@@ -1360,6 +1400,17 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             };
             shared.reply(client, id, res);
         }
+        "set_config_option" => {
+            let daemon_id = text("daemon_id").unwrap_or_default();
+            let config_id = text("config_id").unwrap_or_default();
+            let value = text("value").unwrap_or_default();
+            let acp_client = shared.get_session(daemon_id).map(|slot| slot.lock().client.clone());
+            let res = match acp_client {
+                Some(c) => c.set_config_option(config_id, value).map(|()| json!({})),
+                None => Err("Agent session is closed".into()),
+            };
+            shared.reply(client, id, res);
+        }
         "respond_permission" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let request_id = msg.get("request_id").cloned().unwrap_or(Value::Null);
@@ -1575,6 +1626,15 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             }
             PumpAction::None
         }
+        AcpEvent::ConfigOptions(opts) => {
+            s.config_options = opts.clone();
+            PumpAction::None
+        }
+        AcpEvent::Plan(entries) => {
+            s.plan = entries.clone();
+            PumpAction::None
+        }
+        AcpEvent::ActivityStatus(_) | AcpEvent::TurnUsage(_) => PumpAction::None,
         AcpEvent::AvailableCommands(cmds) => {
             s.commands = cmds.clone();
             PumpAction::None
@@ -2233,6 +2293,20 @@ impl DaemonHandle {
             .map(|_| ())
     }
 
+    pub fn set_config_option(&self, config_id: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .request(
+                json!({
+                    "type": "set_config_option",
+                    "daemon_id": self.daemon_id,
+                    "config_id": config_id,
+                    "value": value,
+                }),
+                None,
+            )
+            .map(|_| ())
+    }
+
     pub fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
         self.conn.send(&json!({
             "type": "respond_permission",
@@ -2531,6 +2605,8 @@ mod tests {
             status: crate::acp::ToolStatus::InProgress,
             output: String::new(),
             raw_input: None,
+            diffs: Vec::new(),
+            locations: Vec::new(),
         });
         log.apply_tool_patch(&ToolCallPatch {
             id: "t1".into(),
@@ -2540,6 +2616,8 @@ mod tests {
             status: Some(crate::acp::ToolStatus::Completed),
             output: Some("done".into()),
             raw_input: None,
+            diffs: None,
+            locations: None,
         });
         log.push_assistant("hello ");
         log.push_assistant("world");
@@ -3242,6 +3320,8 @@ mod tests {
             status: crate::acp::ToolStatus::InProgress,
             output: String::new(),
             raw_input: Some(json!({ "cmd": "echo hi" })),
+            diffs: Vec::new(),
+            locations: Vec::new(),
         });
         log.push_user_prompt("second".into(), None);
         log.push_tool_call(ToolCallData {
@@ -3252,6 +3332,8 @@ mod tests {
             status: crate::acp::ToolStatus::InProgress,
             output: String::new(),
             raw_input: None,
+            diffs: Vec::new(),
+            locations: Vec::new(),
         });
 
         // Remove the middle user prompt ("second"), shifting t2's deque index down by 1.
@@ -3264,6 +3346,8 @@ mod tests {
             status: Some(crate::acp::ToolStatus::Completed),
             output: Some("patched after remove".into()),
             raw_input: None,
+            diffs: None,
+            locations: None,
         });
         let snap = log.snapshot();
         assert!(snap.iter().any(|item| matches!(
@@ -3281,6 +3365,8 @@ mod tests {
             status: None,
             output: None,
             raw_input: None,
+            diffs: None,
+            locations: None,
         });
         assert!(log.snapshot().iter().any(|item| matches!(
             item,
@@ -3301,6 +3387,8 @@ mod tests {
             status: crate::acp::ToolStatus::Completed,
             output: huge,
             raw_input: None,
+            diffs: Vec::new(),
+            locations: Vec::new(),
         });
         let snap = log.snapshot();
         assert_eq!(snap.len(), 2);
@@ -3361,6 +3449,8 @@ mod tests {
             status: crate::acp::ToolStatus::InProgress,
             output: String::new(),
             raw_input: None,
+            diffs: Vec::new(),
+            locations: Vec::new(),
         };
         let events = vec![
             AcpEvent::ThoughtChunk("a".into()),

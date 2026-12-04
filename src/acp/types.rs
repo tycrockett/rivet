@@ -32,6 +32,17 @@ impl ToolStatus {
     }
 }
 
+/// One file location associated with a tool call (`tool_call.locations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolLocation {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+/// Alias so tool-call diffs and permission diffs share one structured type.
+pub type ToolDiff = PermissionDiff;
+
 /// Initial metadata for a tool call announced via `session/update` (`tool_call`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallData {
@@ -42,6 +53,10 @@ pub struct ToolCallData {
     pub status: ToolStatus,
     pub output: String,
     pub raw_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffs: Vec<ToolDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<ToolLocation>,
 }
 
 /// Incremental patch for an existing tool call (`tool_call_update`).
@@ -54,6 +69,10 @@ pub struct ToolCallPatch {
     pub status: Option<ToolStatus>,
     pub output: Option<String>,
     pub raw_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffs: Option<Vec<ToolDiff>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locations: Option<Vec<ToolLocation>>,
 }
 
 /// One selectable choice inside an ACP `elicitation/create` form field.
@@ -187,6 +206,72 @@ impl SessionModels {
     }
 }
 
+/// One selectable choice inside a generic ACP `configOptions` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfigChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One generic selectable session config option advertised by an ACP agent
+/// (such as `thought_level` / reasoning effort, model, mode, or harness toggles).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfigOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    pub current_value: String,
+    pub options: Vec<SessionConfigChoice>,
+}
+
+impl SessionConfigOption {
+    pub fn current_name(&self) -> &str {
+        self.options
+            .iter()
+            .find(|o| o.value == self.current_value)
+            .map(|o| o.name.as_str())
+            .unwrap_or(&self.current_value)
+    }
+
+    pub fn is_model_or_mode(&self) -> bool {
+        let cat = self.category.as_deref().unwrap_or("");
+        cat.eq_ignore_ascii_case("model")
+            || cat.eq_ignore_ascii_case("mode")
+            || self.id.eq_ignore_ascii_case("model")
+            || self.id.eq_ignore_ascii_case("mode")
+    }
+}
+
+/// One step in a native ACP `sessionUpdate: "plan"` checklist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    pub status: String,
+}
+
+/// Per-turn token/cost/duration summary reported at turn completion when
+/// exposed by the harness (e.g. Claude `result`, ACP `usage_update`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct TurnUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 /// Context window usage reported by an ACP agent (`usage_update` notifications
 /// or `usage` blocks on `session/new`, `session/load`, `session/prompt`, and
 /// `session/update`).
@@ -215,6 +300,15 @@ pub enum AcpEvent {
     CurrentModel(String),
     Modes(SessionModes),
     CurrentMode(String),
+    /// Full set of generic ACP `configOptions` advertised by the agent
+    /// (including `thought_level` / reasoning effort and harness-specific options).
+    ConfigOptions(Vec<SessionConfigOption>),
+    /// Native ACP `sessionUpdate: "plan"` task checklist.
+    Plan(Vec<PlanEntry>),
+    /// Transient live activity label reported by the harness (e.g. `"Compacting context…"`).
+    ActivityStatus(Option<String>),
+    /// Per-turn token/cost/duration report emitted when a turn completes.
+    TurnUsage(TurnUsage),
     AvailableCommands(Vec<SlashCommand>),
     Usage(ContextUsage),
     UserChunk(String),
@@ -256,6 +350,97 @@ pub enum AcpEvent {
     /// Synthesized client-side when the Unix socket to `acpd` drops so open UI
     /// tabs can show a reconnecting indicator and auto-reattach instead of freezing.
     DaemonDisconnected,
+}
+
+/// Extracts structured [`ToolDiff`]s and [`ToolLocation`]s from common tool
+/// input payloads (`Edit`, `MultiEdit`, `Write`, `Read`, `Patch`, Rho args).
+pub(in crate::acp) fn extract_input_diffs_and_locations(
+    tool_name: &str,
+    input: Option<&Value>,
+) -> (Vec<ToolDiff>, Vec<ToolLocation>) {
+    let Some(obj) = input.and_then(Value::as_object) else {
+        return (Vec::new(), Vec::new());
+    };
+    let path = obj
+        .get("file_path")
+        .or_else(|| obj.get("path"))
+        .or_else(|| obj.get("notebook_path"))
+        .or_else(|| obj.get("TargetFile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let line = obj
+        .get("line")
+        .or_else(|| obj.get("offset"))
+        .or_else(|| obj.get("StartLine"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+
+    let mut locations = Vec::new();
+    if let Some(ref p) = path {
+        locations.push(ToolLocation { path: p.clone(), line });
+    }
+
+    let mut diffs = Vec::new();
+    // Single edit: old_string/new_string or oldText/newText
+    if let Some(new_s) = obj
+        .get("new_string")
+        .or_else(|| obj.get("newText"))
+        .or_else(|| obj.get("ReplacementContent"))
+        .and_then(Value::as_str)
+    {
+        let old_s = obj
+            .get("old_string")
+            .or_else(|| obj.get("oldText"))
+            .or_else(|| obj.get("TargetContent"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        diffs.push(ToolDiff { path: path.clone(), old_text: old_s, new_text: new_s.to_owned() });
+    } else if let Some(edits) = obj
+        .get("edits")
+        .or_else(|| obj.get("ReplacementChunks"))
+        .and_then(Value::as_array)
+    {
+        // MultiEdit / ReplacementChunks
+        for edit in edits {
+            let Some(eobj) = edit.as_object() else { continue };
+            let Some(new_s) = eobj
+                .get("new_string")
+                .or_else(|| eobj.get("newText"))
+                .or_else(|| eobj.get("ReplacementContent"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let old_s = eobj
+                .get("old_string")
+                .or_else(|| eobj.get("oldText"))
+                .or_else(|| eobj.get("TargetContent"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let epath = eobj
+                .get("file_path")
+                .or_else(|| eobj.get("path"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| path.clone());
+            diffs.push(ToolDiff { path: epath, old_text: old_s, new_text: new_s.to_owned() });
+        }
+    } else if matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "write" | "write_file" | "write_to_file" | "create_file"
+    ) {
+        if let Some(content) = obj
+            .get("content")
+            .or_else(|| obj.get("CodeContent"))
+            .and_then(Value::as_str)
+        {
+            diffs.push(ToolDiff { path: path.clone(), old_text: None, new_text: content.to_owned() });
+        }
+    }
+
+    (diffs, locations)
 }
 
 /// Maximum byte size retained for any single tool call's output across all
