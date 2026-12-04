@@ -196,6 +196,7 @@ impl LocalClient {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.adapter.on_close();
         // Dropping the sender closes stdin on the writer thread.
         self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {

@@ -1982,6 +1982,13 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 }
             }
         }
+        AcpEvent::FileModified { path } => {
+            if let Some(cwd) = shell.agents.with_untracked(|list| {
+                list.iter().find(|a| a.id == id).map(|a| a.cwd.clone())
+            }) {
+                shell.notify_file_modified(&cwd, &path);
+            }
+        }
         AcpEvent::DaemonDisconnected => {
             start_daemon_reconnect(shell, id, live);
         }

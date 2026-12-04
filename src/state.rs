@@ -178,6 +178,12 @@ pub struct Shell {
     /// Per-workspace counter bumped whenever something (such as an ACP session
     /// creating a PR) knows a workspace's PR state may have changed.
     pub pr_refresh: Signal<HashMap<String, u64>>,
+    /// Per-file counter bumped when an agent modifies a file via `fs/write_text_file`
+    /// so open `DocView` tabs reload from disk (unless actively dirty).
+    pub file_refresh: Signal<HashMap<String, u64>>,
+    /// Per-workspace counter bumped when an agent modifies a file so open
+    /// `ChangesView` tabs refresh immediately.
+    pub changes_refresh: Signal<HashMap<String, u64>>,
     pub sidebar_open: Signal<bool>,
     /// The strip's collapse state (Pinned, the groups, the ⌘0 cycle).
     pub collapse: Signal<Collapse>,
@@ -266,6 +272,8 @@ pub fn provide() -> Shell {
         columns: signal(HashMap::new()),
         statuses: signal(HashMap::new()),
         pr_refresh: signal(HashMap::new()),
+        file_refresh: signal(HashMap::new()),
+        changes_refresh: signal(HashMap::new()),
         sidebar_open: signal(true),
         collapse: signal(Collapse::load()),
         collapse_tick: signal(0),
@@ -814,6 +822,24 @@ impl Shell {
                 *n = n.wrapping_add(1);
             });
         });
+    }
+
+    /// Notifies open file viewers and Changes tabs that `path` inside `cwd`
+    /// was modified on disk (e.g. via ACP `fs/write_text_file`).
+    pub fn notify_file_modified(&self, cwd: &str, path: &str) {
+        let p = path.to_owned();
+        self.file_refresh.update(|m| {
+            let n = m.entry(p).or_insert(0);
+            *n = n.wrapping_add(1);
+        });
+        if !cwd.is_empty() {
+            let c = cwd.to_owned();
+            self.changes_refresh.update(|m| {
+                let n = m.entry(c).or_insert(0);
+                *n = n.wrapping_add(1);
+            });
+            self.refresh_status(cwd.to_owned());
+        }
     }
 
     /// Opens a terminal in `cwd` and shows it (`openTerminalAtom`): in the

@@ -71,6 +71,7 @@ const STDERR_TAIL_LINES: usize = 20;
 mod adapter;
 mod client;
 mod discovery;
+mod host_caps;
 mod pr_detect;
 mod protocol;
 mod settings;

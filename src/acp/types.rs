@@ -347,6 +347,11 @@ pub enum AcpEvent {
         code: Option<i32>,
         stderr: String,
     },
+    /// Emitted when an agent writes a file via the headless `fs/write_text_file`
+    /// client capability so open file/changes tabs can refresh.
+    FileModified {
+        path: String,
+    },
     /// Synthesized client-side when the Unix socket to `acpd` drops so open UI
     /// tabs can show a reconnecting indicator and auto-reattach instead of freezing.
     DaemonDisconnected,

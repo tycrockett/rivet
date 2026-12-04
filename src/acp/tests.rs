@@ -2115,3 +2115,150 @@ done
     );
     client.close();
 }
+
+#[test]
+fn handles_headless_fs_and_terminal_capabilities_without_deadlocking_read_loop() {
+    let dir = std::env::temp_dir().join(format!(
+        "rivet_acp_host_caps_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cwd = dir.to_string_lossy().into_owned();
+
+    let py = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    return json.loads(line)
+
+def recv_by_id(expected):
+    pending = {}
+    while True:
+        msg = recv()
+        if "id" in msg and msg["id"] == expected:
+            return msg
+        pending[msg.get("id")] = msg
+
+# 1. Initialize & check advertised fs + terminal capabilities
+init = recv()
+caps = init["params"]["clientCapabilities"]
+assert caps["fs"]["readTextFile"] is True, caps
+assert caps["fs"]["writeTextFile"] is True, caps
+assert caps["terminal"] is True, caps
+send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+
+# 2. session/new
+snew = recv()
+send({"jsonrpc": "2.0", "id": snew["id"], "result": {"sessionId": "sess_caps"}})
+
+# 3. Wait for prompt
+prompt = recv()
+assert prompt["method"] == "session/prompt"
+
+# 4. fs/write_text_file + fs/read_text_file (with line & limit)
+send({"jsonrpc": "2.0", "id": 100, "method": "fs/write_text_file", "params": {"path": "sub/hello.txt", "content": "L1\nL2\nL3\nL4\n"}})
+wresp = recv()
+assert wresp["id"] == 100 and "result" in wresp, wresp
+
+send({"jsonrpc": "2.0", "id": 101, "method": "fs/read_text_file", "params": {"path": "sub/hello.txt", "line": 2, "limit": 2}})
+rresp = recv()
+assert rresp["id"] == 101 and rresp["result"]["content"] == "L2\nL3\n", rresp
+
+# 5. terminal/create + concurrent terminal/wait_for_exit AND terminal/output (proves read_loop doesn't block!)
+send({"jsonrpc": "2.0", "id": 200, "method": "terminal/create", "params": {
+    "command": "/bin/sh",
+    "args": ["-c", "echo first; sleep 0.25; echo second"],
+}})
+cresp = recv()
+tid1 = cresp["result"]["terminalId"]
+
+# Send wait_for_exit first, then immediately send terminal/output + fs/read_text_file before wait_for_exit finishes!
+send({"jsonrpc": "2.0", "id": 201, "method": "terminal/wait_for_exit", "params": {"terminalId": tid1}})
+send({"jsonrpc": "2.0", "id": 202, "method": "terminal/output", "params": {"terminalId": tid1}})
+
+got = {}
+while 201 not in got or 202 not in got:
+    m = recv()
+    got[m["id"]] = m
+assert got[201]["result"]["exitCode"] == 0, got[201]
+
+send({"jsonrpc": "2.0", "id": 203, "method": "terminal/output", "params": {"terminalId": tid1}})
+oresp = recv()
+assert "first" in oresp["result"]["output"] and "second" in oresp["result"]["output"], oresp
+assert oresp["result"]["exitStatus"]["exitCode"] == 0, oresp
+assert oresp["result"]["truncated"] is False, oresp
+
+send({"jsonrpc": "2.0", "id": 204, "method": "terminal/release", "params": {"terminalId": tid1}})
+assert recv()["id"] == 204
+
+# 6. Long-running terminal killed via terminal/kill while wait_for_exit is pending
+send({"jsonrpc": "2.0", "id": 300, "method": "terminal/create", "params": {
+    "command": "/bin/sh",
+    "args": ["-c", "sleep 30"],
+}})
+tid2 = recv()["result"]["terminalId"]
+send({"jsonrpc": "2.0", "id": 301, "method": "terminal/wait_for_exit", "params": {"terminalId": tid2}})
+send({"jsonrpc": "2.0", "id": 302, "method": "terminal/kill", "params": {"terminalId": tid2}})
+got2 = {}
+while 301 not in got2 or 302 not in got2:
+    m = recv()
+    got2[m["id"]] = m
+assert got2[301]["result"]["signal"] in ("SIGTERM", "SIGKILL"), got2[301]
+send({"jsonrpc": "2.0", "id": 303, "method": "terminal/release", "params": {"terminalId": tid2}})
+assert recv()["id"] == 303
+
+send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "caps ok"}}}})
+send({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}})
+"#;
+
+    let (client, mut rx) = AcpClient::spawn_with_mode(
+        &cwd,
+        "python3",
+        &["-u".into(), "-c".into(), py.into()],
+        Vec::new(),
+        SessionStartMode::New,
+    )
+    .expect("spawn python mock acp");
+
+    match next_steer_event(&mut rx) {
+        AcpEvent::Ready { session_id, .. } => assert_eq!(session_id, "sess_caps"),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+
+    client
+        .send_prompt("exercise host caps", None, &[PromptBlock::Text("exercise host caps".into())])
+        .expect("send prompt");
+
+    let mut saw_file_modified = None;
+    let mut saw_text = String::new();
+    loop {
+        match next_steer_event(&mut rx) {
+            AcpEvent::FileModified { path } => saw_file_modified = Some(path),
+            AcpEvent::TextChunk(s) => saw_text.push_str(&s),
+            AcpEvent::TurnDone { stop_reason, error } => {
+                assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+                assert_eq!(error, None);
+                break;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(saw_text, "caps ok");
+    let expected_path = dir.join("sub/hello.txt");
+    assert_eq!(saw_file_modified.as_deref(), Some(expected_path.to_string_lossy().as_ref()));
+    assert_eq!(std::fs::read_to_string(&expected_path).unwrap(), "L1\nL2\nL3\nL4\n");
+
+    client.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -98,6 +98,7 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
             }
         }
     });
+    let reload_pending = pending.clone();
     let save: Rc<dyn Fn(String)> = {
         let generation = Rc::new(std::cell::Cell::new(0_u64));
         Rc::new(move |text: String| {
@@ -117,12 +118,18 @@ pub fn DocView(props: DocViewProps) -> impl IntoElement {
         })
     };
 
-    spawn({
-        let path = path.clone();
-        async move {
+    let reload_path = path.clone();
+    effect(move || {
+        let _rev = shell.file_refresh.with(|m| m.get(&reload_path).copied().unwrap_or(0));
+        // Don't clobber local typing awaiting the 400ms auto-save timer.
+        if reload_pending.borrow().is_some() {
+            return;
+        }
+        let path = reload_path.clone();
+        spawn(async move {
             let result = git::off_thread(move || load(&path)).await;
             loaded.set(Some(result));
-        }
+        });
     });
 
     let changed = computed(move || loaded.with(|l| matches!(l, Some(Ok(Loaded { text, head: Some(head) })) if text != head)));

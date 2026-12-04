@@ -276,6 +276,7 @@ pub fn ChangesView(props: ChangesViewProps) -> impl IntoElement {
     effect(move || {
         let Some((cwd, spec, _)) = tab.get() else { return };
         reload.get();
+        let _rev = shell.changes_refresh.with(|m| m.get(&cwd).copied().unwrap_or(0));
         loading.set(true);
         let noted = noted.clone();
         spawn(async move {

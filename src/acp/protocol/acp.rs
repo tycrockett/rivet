@@ -7,6 +7,7 @@ pub(in crate::acp) struct AcpAdapter {
     pending: Mutex<HashMap<u64, PendingMethod>>,
     list_waiters: Mutex<HashMap<u64, std_mpsc::Sender<Result<crate::acp_sessions::SessionListPage, String>>>>,
     read_state: Mutex<ReadState>,
+    terminals: crate::acp::host_caps::TerminalManager,
 }
 
 impl AcpAdapter {
@@ -18,6 +19,7 @@ impl AcpAdapter {
             pending: Mutex::new(HashMap::new()),
             list_waiters: Mutex::new(HashMap::new()),
             read_state: Mutex::new(ReadState::new()),
+            terminals: crate::acp::host_caps::TerminalManager::new(),
         }
     }
 
@@ -60,6 +62,11 @@ impl AcpAdapter {
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "clientCapabilities": {
+                    "fs": {
+                        "readTextFile": true,
+                        "writeTextFile": true
+                    },
+                    "terminal": true,
                     "elicitation": {
                         "form": {}
                     }
@@ -463,6 +470,10 @@ impl HarnessAdapter for AcpAdapter {
         let mut state = self.read_state.lock().unwrap_or_else(|e| e.into_inner());
         handle_message(self, client, &self.cwd, &self.mcp_servers, &mut start_mode, msg, &mut state, tx);
     }
+
+    fn on_close(&self) {
+        self.terminals.kill_all();
+    }
 }
 
 pub(in crate::acp) struct ReadState {
@@ -621,6 +632,38 @@ pub(in crate::acp) fn handle_message(
                 }
                 Err(reason) => {
                     adapter.respond_invalid_params(client, id.clone(), reason);
+                }
+            }
+            return;
+        }
+        if method == "terminal/wait_for_exit" {
+            adapter.terminals.wait_for_exit_async(client, id.clone(), msg.get("params"));
+            return;
+        }
+        let host_result = match method {
+            "fs/read_text_file" => Some(crate::acp::host_caps::handle_fs_read_text_file(cwd, msg.get("params"))),
+            "fs/write_text_file" => Some(crate::acp::host_caps::handle_fs_write_text_file(cwd, msg.get("params"), tx)),
+            "terminal/create" => Some(adapter.terminals.create(cwd, msg.get("params"))),
+            "terminal/output" => Some(adapter.terminals.output(msg.get("params"))),
+            "terminal/kill" => Some(adapter.terminals.kill(msg.get("params"))),
+            "terminal/release" => Some(adapter.terminals.release(msg.get("params"))),
+            _ => None,
+        };
+        if let Some(res) = host_result {
+            match res {
+                Ok(result) => {
+                    let _ = client.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    }));
+                }
+                Err((code, message)) => {
+                    let _ = client.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": code, "message": message },
+                    }));
                 }
             }
             return;

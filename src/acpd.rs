@@ -1791,7 +1791,9 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             s.pending_steer_fallback = None;
             PumpAction::None
         }
-        AcpEvent::QueuedPromptDispatched { .. } | AcpEvent::DaemonDisconnected => PumpAction::None,
+        AcpEvent::QueuedPromptDispatched { .. }
+        | AcpEvent::FileModified { .. }
+        | AcpEvent::DaemonDisconnected => PumpAction::None,
     }
 }
 
