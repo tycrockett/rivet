@@ -200,25 +200,43 @@ pub(super) fn assistant_markdown_view(
     )
 }
 
-fn copy_pill(source: Signal<String>, copied: Signal<bool>) -> View {
+fn copy_hover_shadow() -> [nsh_core::BoxShadow; 2] {
+    [
+        nsh_core::BoxShadow {
+            offset_x: Points(0.0),
+            offset_y: Points(0.0),
+            blur: Points(0.0),
+            spread: Points(1.0),
+            color: Hsla::from(rgba(0xffffff1a)).into(),
+            inset: false,
+        },
+        nsh_core::BoxShadow {
+            offset_x: Points(0.0),
+            offset_y: Points(2.0),
+            blur: Points(14.0),
+            spread: Points(0.0),
+            color: Hsla::from(rgba(0xffffff14)).into(),
+            inset: false,
+        },
+    ]
+}
+
+pub(super) fn copy_icon_button_with(copied: Signal<bool>, on_copy: impl Fn() + 'static) -> View {
     view()
-        .px(px(6.0))
-        .py(px(2.0))
+        .w(px(22.0))
+        .h(px(22.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
         .rounded(px(5.0))
         .bg(rgba(0xffffff0a))
         .hover(|s| s.bg(rgba(0xffffff18)))
         .cursor_pointer()
-        .on_press(move || {
-            let txt = source.get_untracked();
-            if !txt.is_empty() {
-                set_clipboard(txt);
-                copied.set(true);
-                set_timeout(Duration::from_millis(1200), move || copied.set(false));
-            }
-        })
+        .on_press(on_copy)
         .child(
-            text(move || if copied.get() { "Copied" } else { "Copy" })
-                .text_size(px(10.0))
+            svg(move || ImageSrc::svg_markup(if copied.get() { icons::CHECK_SVG } else { icons::COPY_SVG }))
+                .w(px(12.0))
+                .h(px(12.0))
                 .text_color(move || {
                     if copied.get() {
                         Hsla::from(rgb(theme::current().vars.success))
@@ -227,6 +245,17 @@ fn copy_pill(source: Signal<String>, copied: Signal<bool>) -> View {
                     }
                 }),
         )
+}
+
+fn copy_icon_button(source: Signal<String>, copied: Signal<bool>) -> View {
+    copy_icon_button_with(copied, move || {
+        let txt = source.get_untracked();
+        if !txt.is_empty() {
+            set_clipboard(txt);
+            copied.set(true);
+            set_timeout(Duration::from_millis(1200), move || copied.set(false));
+        }
+    })
 }
 
 /// Mounts a single thread entry once; all streaming/status updates flow
@@ -301,29 +330,47 @@ pub(super) fn entry_row(
 
             let framed = view()
                 .items_end()
-                .gap(px(4.0))
-                .child(
-                    view()
-                        .items_end()
-                        .rounded(px(RADIUS + 3.0))
-                        .p(px(2.0))
-                        .border_1()
-                        .border_color(move || {
-                            if is_sel() {
-                                Hsla::from(rgb(theme::current().vars.accent)).opacity(0.80)
-                            } else {
-                                rgba(0x00000000).into()
-                            }
-                        })
-                        .bg(move || {
-                            if is_sel() {
-                                Hsla::from(rgb(theme::current().vars.accent)).opacity(0.10)
-                            } else {
-                                rgba(0x00000000).into()
-                            }
-                        })
-                        .child(content),
-                )
+                .rounded(px(RADIUS + 3.0))
+                .p(px(2.0))
+                .border_1()
+                .border_color(move || {
+                    if is_sel() {
+                        Hsla::from(rgb(theme::current().vars.accent)).opacity(0.80)
+                    } else {
+                        rgba(0x00000000).into()
+                    }
+                })
+                .bg(move || {
+                    if is_sel() {
+                        Hsla::from(rgb(theme::current().vars.accent)).opacity(0.10)
+                    } else {
+                        rgba(0x00000000).into()
+                    }
+                })
+                .group_hover(|s| s.shadow(copy_hover_shadow()))
+                .child(content);
+
+            let bubble = if animate {
+                let progress = animated_value(0.0);
+                let scale = progress.interpolate(&[0.0, 1.0], &[PROMPT_ENTER_SCALE, 1.0]);
+                let offset_y = progress.interpolate(&[0.0, 1.0], &[PROMPT_ENTER_OFFSET_Y, 0.0]);
+                let _ = progress.timing(1.0, PROMPT_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+                cleanup(move || progress.stop());
+                framed
+                    .bind_opacity(&progress)
+                    .bind_scale(&scale)
+                    .bind_translate_y(&offset_y)
+            } else {
+                framed
+            };
+
+            let footer_slot = view()
+                .w_full()
+                .h(px(22.0))
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
                 .child(when(is_sel, move || {
                     let live_edit = live.clone();
                     view()
@@ -364,14 +411,16 @@ pub(super) fn entry_row(
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(copy_pill(body, copied))
+                            .child(copy_icon_button(body, copied))
                             .child(when(
                                 move || is_latest_user_and_idle.get(),
                                 move || {
                                     view()
+                                        .h(px(22.0))
                                         .px(px(6.0))
-                                        .py(px(2.0))
                                         .rounded(px(5.0))
+                                        .items_center()
+                                        .justify_center()
                                         .bg(rgba(0xffffff0a))
                                         .hover(|s| s.bg(rgba(0xffffff18)))
                                         .cursor_pointer()
@@ -386,23 +435,11 @@ pub(super) fn entry_row(
                     },
                 ));
 
-            let bubble = if animate {
-                let progress = animated_value(0.0);
-                let scale = progress.interpolate(&[0.0, 1.0], &[PROMPT_ENTER_SCALE, 1.0]);
-                let offset_y = progress.interpolate(&[0.0, 1.0], &[PROMPT_ENTER_OFFSET_Y, 0.0]);
-                let _ = progress.timing(1.0, PROMPT_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
-                cleanup(move || progress.stop());
-                framed
-                    .bind_opacity(&progress)
-                    .bind_scale(&scale)
-                    .bind_translate_y(&offset_y)
-            } else {
-                framed
-            };
-
             view()
                 .w_full()
                 .items_end()
+                .gap(px(2.0))
+                .group()
                 .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
                 .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                 .opacity(move || {
@@ -425,6 +462,7 @@ pub(super) fn entry_row(
                     }
                 })
                 .child(bubble)
+                .child(footer_slot)
                 .into_element()
         }
 
@@ -470,212 +508,223 @@ pub(super) fn entry_row(
             let has_blocks = computed(move || parsed_parts.with(Option::is_some));
             view()
                 .w_full()
-                .px_1()
-                .py(px(2.0))
-                .gap(px(4.0))
+                .gap(px(2.0))
+                .group()
                 .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
                 .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
-                .child(dynamic(move || {
-                    if !has_blocks.get() {
-                        let md_cwd = cwd.clone();
-                        let click_cwd = cwd.clone();
-                        return assistant_markdown_view(
-                            shell,
-                            md_cwd,
-                            click_cwd,
-                            streaming,
-                            path_cache_rev,
-                            move || body.get(),
-                        );
-                    }
-                    let row_cwd = cwd.clone();
+                .child(
                     view()
                         .w_full()
-                        .gap(px(8.0))
-                        .child(each(
-                            move || shape.get(),
-                            |(idx, tag)| (*idx, tag.clone()),
-                            move |item, _| {
-                                let (idx, tag) = item.get_untracked();
-                                let md_cwd = row_cwd.clone();
-                                let click_cwd = row_cwd.clone();
-                                match tag {
-                                    None => assistant_markdown_view(
-                                        shell,
-                                        md_cwd,
-                                        click_cwd,
-                                        streaming,
-                                        path_cache_rev,
-                                        move || {
-                                            parsed_parts.with(|opt| match opt.as_ref().and_then(|v| v.get(idx)) {
-                                                Some(ComposerPart::Text(t)) => t.clone(),
-                                                _ => String::new(),
-                                            })
-                                        },
-                                    ),
-                                    Some(tag_name) => {
-                                        let md_cwd_body = md_cwd.clone();
-                                        let click_cwd_body = click_cwd.clone();
-                                        view()
-                                            .w_full()
-                                            .rounded(px(8.0))
-                                            .overflow_hidden()
-                                            .bg(rgb(SEMANTIC_CARD_BG))
-                                            .px(px(12.0))
-                                            .py(px(8.0))
-                                            .gap(px(4.0))
-                                            .child(
-                                                text(tag_name)
-                                                    .font_family(terminals::font_family())
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .number_of_lines(1)
-                                                    .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
-                                            )
-                                            .child(when(
+                        .rounded(px(RADIUS))
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .group_hover(|s| s.bg(rgba(0xffffff06)).shadow(copy_hover_shadow()))
+                        .child(dynamic(move || {
+                            if !has_blocks.get() {
+                                let md_cwd = cwd.clone();
+                                let click_cwd = cwd.clone();
+                                return assistant_markdown_view(
+                                    shell,
+                                    md_cwd,
+                                    click_cwd,
+                                    streaming,
+                                    path_cache_rev,
+                                    move || body.get(),
+                                );
+                            }
+                            let row_cwd = cwd.clone();
+                            view()
+                                .w_full()
+                                .gap(px(8.0))
+                                .child(each(
+                                    move || shape.get(),
+                                    |(idx, tag)| (*idx, tag.clone()),
+                                    move |item, _| {
+                                        let (idx, tag) = item.get_untracked();
+                                        let md_cwd = row_cwd.clone();
+                                        let click_cwd = row_cwd.clone();
+                                        match tag {
+                                            None => assistant_markdown_view(
+                                                shell,
+                                                md_cwd,
+                                                click_cwd,
+                                                streaming,
+                                                path_cache_rev,
                                                 move || {
-                                                    parsed_parts.with(|opt| {
-                                                        match opt.as_ref().and_then(|v| v.get(idx)) {
-                                                            Some(ComposerPart::Block { content, .. }) => !content.is_empty(),
-                                                            _ => false,
-                                                        }
+                                                    parsed_parts.with(|opt| match opt.as_ref().and_then(|v| v.get(idx)) {
+                                                        Some(ComposerPart::Text(t)) => t.clone(),
+                                                        _ => String::new(),
                                                     })
                                                 },
-                                                move || {
-                                                    let md_cwd = md_cwd_body.clone();
-                                                    let click_cwd = click_cwd_body.clone();
-                                                    assistant_markdown_view(
-                                                        shell,
-                                                        md_cwd,
-                                                        click_cwd,
-                                                        streaming,
-                                                        path_cache_rev,
+                                            ),
+                                            Some(tag_name) => {
+                                                let md_cwd_body = md_cwd.clone();
+                                                let click_cwd_body = click_cwd.clone();
+                                                view()
+                                                    .w_full()
+                                                    .rounded(px(8.0))
+                                                    .overflow_hidden()
+                                                    .bg(rgb(SEMANTIC_CARD_BG))
+                                                    .px(px(12.0))
+                                                    .py(px(8.0))
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        text(tag_name)
+                                                            .font_family(terminals::font_family())
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .number_of_lines(1)
+                                                            .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                                    )
+                                                    .child(when(
                                                         move || {
                                                             parsed_parts.with(|opt| {
                                                                 match opt.as_ref().and_then(|v| v.get(idx)) {
-                                                                    Some(ComposerPart::Block { content, .. }) => content.clone(),
-                                                                    _ => String::new(),
+                                                                    Some(ComposerPart::Block { content, .. }) => !content.is_empty(),
+                                                                    _ => false,
                                                                 }
                                                             })
                                                         },
-                                                    )
-                                                },
-                                            ))
-                                            .into_element()
-                                    }
-                                }
-                            },
-                        ))
-                        .into_element()
-                }))
-                .child(dynamic(move || {
-                    if streaming.get() {
-                        return None;
-                    }
-                    let meta = turn_meta.get();
-                    let show_actions = hovered.get() || copied.get();
-                    if meta.is_none() && !show_actions {
-                        return None;
-                    }
-                    let mut row = view()
+                                                        move || {
+                                                            let md_cwd = md_cwd_body.clone();
+                                                            let click_cwd = click_cwd_body.clone();
+                                                            assistant_markdown_view(
+                                                                shell,
+                                                                md_cwd,
+                                                                click_cwd,
+                                                                streaming,
+                                                                path_cache_rev,
+                                                                move || {
+                                                                    parsed_parts.with(|opt| {
+                                                                        match opt.as_ref().and_then(|v| v.get(idx)) {
+                                                                            Some(ComposerPart::Block { content, .. }) => content.clone(),
+                                                                            _ => String::new(),
+                                                                        }
+                                                                    })
+                                                                },
+                                                            )
+                                                        },
+                                                    ))
+                                                    .into_element()
+                                            }
+                                        }
+                                    },
+                                ))
+                                .into_element()
+                        })),
+                )
+                .child(
+                    view()
                         .w_full()
+                        .h(px(22.0))
+                        .px(px(6.0))
                         .flex_row()
                         .items_center()
-                        .justify_between()
                         .gap(px(8.0))
-                        .pt(px(2.0));
-
-                    if let Some(m) = meta {
-                        let mut parts: Vec<String> = Vec::new();
-                        if let Some(ms) = m.duration_ms {
-                            parts.push(format_duration_compact(ms));
-                        }
-                        match (m.input_tokens, m.output_tokens) {
-                            (Some(inp), Some(out)) => {
-                                parts.push(format!(
-                                    "{} in / {} out",
-                                    format_tokens_compact(inp),
-                                    format_tokens_compact(out)
-                                ));
-                            }
-                            (Some(inp), None) => parts.push(format!("{} in", format_tokens_compact(inp))),
-                            (None, Some(out)) => parts.push(format!("{} out", format_tokens_compact(out))),
-                            (None, None) => {}
-                        }
-                        if let Some(cost) = m.cost_usd {
-                            parts.push(format!("${cost:.3}"));
-                        }
-                        let mut left = view().flex_row().items_center().gap(px(8.0));
-                        if !parts.is_empty() {
-                            left = left.child(
-                                text(parts.join(" · "))
-                                    .font_family(terminals::font_family())
-                                    .text_size(px(10.0))
-                                    .text_color(faint()),
-                            );
-                        }
-                        if !m.edited_files.is_empty() {
-                            let count = m.edited_files.len();
-                            let first_file = m.edited_files.first().cloned();
-                            let cwd_for_changes = meta_cwd.clone();
-                            let label = if count == 1 {
-                                "Edited 1 file".to_owned()
-                            } else {
-                                format!("Edited {count} files")
-                            };
-                            left = left.child(
-                                view()
-                                    .px(px(6.0))
-                                    .py(px(1.5))
-                                    .rounded(px(5.0))
-                                    .bg(rgba(0xffffff0a))
-                                    .hover(|s| s.bg(rgba(0xffffff18)))
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        shell.open_changes_file(cwd_for_changes.clone(), first_file.clone());
-                                    })
-                                    .child(
-                                        text(label)
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || Hsla::from(rgb(theme::current().vars.info))),
-                                    ),
-                            );
-                        }
-                        row = row.child(left);
-                    } else {
-                        row = row.child(view());
-                    }
-
-                    if show_actions {
-                        let can_fork = fork_live
-                            .client()
-                            .is_some_and(|c| c.capabilities().fork_session)
-                            && shell.agent(id).and_then(|a| a.session_id).is_some();
-                        let mut actions = view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(copy_pill(body, copied));
-                        if can_fork {
-                            let live_for_fork = fork_live.clone();
-                            actions = actions.child(
-                                view()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgba(0xffffff0a))
-                                    .hover(|s| s.bg(rgba(0xffffff18)))
-                                    .cursor_pointer()
-                                    .on_press(move || fork_session_tab(shell, id, &live_for_fork))
-                                    .child(text("Fork").text_size(px(10.0)).text_color(muted())),
-                            );
-                        }
-                        row = row.child(actions);
-                    }
-
-                    Some(row.into_element())
-                }))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(dynamic(move || {
+                                    if streaming.get() {
+                                        return None;
+                                    }
+                                    let m = turn_meta.get()?;
+                                    let mut parts: Vec<String> = Vec::new();
+                                    if let Some(ms) = m.duration_ms {
+                                        parts.push(format_duration_compact(ms));
+                                    }
+                                    match (m.input_tokens, m.output_tokens) {
+                                        (Some(inp), Some(out)) => {
+                                            parts.push(format!(
+                                                "{} in / {} out",
+                                                format_tokens_compact(inp),
+                                                format_tokens_compact(out)
+                                            ));
+                                        }
+                                        (Some(inp), None) => parts.push(format!("{} in", format_tokens_compact(inp))),
+                                        (None, Some(out)) => parts.push(format!("{} out", format_tokens_compact(out))),
+                                        (None, None) => {}
+                                    }
+                                    if let Some(cost) = m.cost_usd {
+                                        parts.push(format!("${cost:.3}"));
+                                    }
+                                    let mut left = view().flex_row().items_center().gap(px(8.0));
+                                    if !parts.is_empty() {
+                                        left = left.child(
+                                            text(parts.join(" · "))
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(10.0))
+                                                .text_color(faint()),
+                                        );
+                                    }
+                                    if !m.edited_files.is_empty() {
+                                        let count = m.edited_files.len();
+                                        let first_file = m.edited_files.first().cloned();
+                                        let cwd_for_changes = meta_cwd.clone();
+                                        let label = if count == 1 {
+                                            "Edited 1 file".to_owned()
+                                        } else {
+                                            format!("Edited {count} files")
+                                        };
+                                        left = left.child(
+                                            view()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(5.0))
+                                                .bg(rgba(0xffffff0a))
+                                                .hover(|s| s.bg(rgba(0xffffff18)))
+                                                .cursor_pointer()
+                                                .on_press(move || {
+                                                    shell.open_changes_file(cwd_for_changes.clone(), first_file.clone());
+                                                })
+                                                .child(
+                                                    text(label)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || Hsla::from(rgb(theme::current().vars.info))),
+                                                ),
+                                        );
+                                    }
+                                    Some(left.into_element())
+                                })),
+                        )
+                        .child(when(
+                            move || !streaming.get() && (hovered.get() || copied.get()),
+                            move || {
+                                let can_fork = fork_live
+                                    .client()
+                                    .is_some_and(|c| c.capabilities().fork_session)
+                                    && shell.agent(id).and_then(|a| a.session_id).is_some();
+                                let mut actions = view()
+                                    .flex_row()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap(px(4.0))
+                                    .child(copy_icon_button(body, copied));
+                                if can_fork {
+                                    let live_for_fork = fork_live.clone();
+                                    actions = actions.child(
+                                        view()
+                                            .h(px(22.0))
+                                            .px(px(6.0))
+                                            .rounded(px(5.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(rgba(0xffffff0a))
+                                            .hover(|s| s.bg(rgba(0xffffff18)))
+                                            .cursor_pointer()
+                                            .on_press(move || fork_session_tab(shell, id, &live_for_fork))
+                                            .child(text("Fork").text_size(px(10.0)).text_color(muted())),
+                                    );
+                                }
+                                actions
+                            },
+                        )),
+                )
                 .into_element()
         }
 

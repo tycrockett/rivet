@@ -1412,48 +1412,26 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
                                     }))
                             },
                         ))
-                        .child(
-                            view()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(rgba(0xffffff0a))
-                                .hover(|s| s.bg(rgba(0xffffff16)))
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    let text_to_copy = match active_tab.get_untracked() {
-                                        DrawerViewTab::Diff => {
-                                            let diffs = resolved_diffs.get_untracked();
-                                            let (rows, _, _) = build_diff_rows_from_diffs(&diffs, 2000, false);
-                                            format_diff_rows_plain(&rows)
-                                        }
-                                        DrawerViewTab::Input => tool
-                                            .raw_input
-                                            .with_untracked(|v| {
-                                                v.as_ref()
-                                                    .and_then(|val| serde_json::to_string_pretty(val).ok())
-                                                    .unwrap_or_default()
-                                            }),
-                                        DrawerViewTab::Output => tool.output.get_untracked(),
-                                    };
-                                    if !text_to_copy.is_empty() {
-                                        set_clipboard(text_to_copy);
-                                        copied.set(true);
-                                        set_timeout(Duration::from_millis(1200), move || copied.set(false));
-                                    }
-                                })
-                                .child(
-                                    text(move || if copied.get() { "Copied" } else { "Copy" })
-                                        .text_size(px(10.0))
-                                        .text_color(move || {
-                                            if copied.get() {
-                                                Hsla::from(rgb(theme::current().vars.success))
-                                            } else {
-                                                muted().into()
-                                            }
-                                        }),
-                                ),
-                        )
+                        .child(copy_icon_button_with(copied, move || {
+                            let text_to_copy = match active_tab.get_untracked() {
+                                DrawerViewTab::Diff => {
+                                    let diffs = resolved_diffs.get_untracked();
+                                    let (rows, _, _) = build_diff_rows_from_diffs(&diffs, 2000, false);
+                                    format_diff_rows_plain(&rows)
+                                }
+                                DrawerViewTab::Input => tool.raw_input.with_untracked(|v| {
+                                    v.as_ref()
+                                        .and_then(|val| serde_json::to_string_pretty(val).ok())
+                                        .unwrap_or_default()
+                                }),
+                                DrawerViewTab::Output => tool.output.get_untracked(),
+                            };
+                            if !text_to_copy.is_empty() {
+                                set_clipboard(text_to_copy);
+                                copied.set(true);
+                                set_timeout(Duration::from_millis(1200), move || copied.set(false));
+                            }
+                        }))
                         .child(chip(
                             move || SharedString::from(tool_glyph(tool.status.get())),
                             move || SharedString::from(tool.status.get().label()),
