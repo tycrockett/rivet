@@ -11,6 +11,20 @@ cargo test --lib                # parser, settings and workspace-rule tests
 RIVET_DATA_DIR=/tmp/rv cargo run   # throwaway settings
 ```
 
+### The `rivet` command
+
+`scripts/rivet-run` builds in release mode behind a progress display (spinner, crate count, elapsed time, warnings,
+only the errors on failure; full log at `~/.cache/rivet/last-build.log`), then runs `cargo run --release`, passing its
+arguments to the app. It finds the repo through its own path, so install it by symlinking it onto `PATH`, from the
+repo root:
+
+```sh
+mkdir -p ~/.local/bin && ln -sf "$PWD/scripts/rivet-run" ~/.local/bin/rivet   # ~/.local/bin must be on PATH
+rivet                           # from any directory
+```
+
+`RIVET_DIR` points it at another checkout. Without a terminal (piped, redirected) it skips the display.
+
 ## What it reads and writes
 
 Settings are `settings.json` in Rivet's data directory (`~/Library/Application Support/Rivet`, or `$RIVET_DATA_DIR`):
