@@ -1544,6 +1544,45 @@ done
 }
 
 #[test]
+fn bridges_user_http_mcp_servers_to_stdio_when_agent_lacks_http_capability() {
+    let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+*'"method":"initialize"'*)
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"stdio-only","version":"0.1"},"agentCapabilities":{}}}'
+  ;;
+*'"method":"session/new"'*)
+  if printf '%s' "$line" | grep -q '"name":"slack"' \
+    && printf '%s' "$line" | grep -q '"--mcp-http-bridge"' \
+    && ! printf '%s' "$line" | grep -q '"name":"rivet"' \
+    && ! printf '%s' "$line" | grep -q '"type":"http"'; then
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_bridge_ok"}}'
+  else
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"unexpected bridged mcpServers payload"}}'
+  fi
+  ;;
+  esac
+done
+"#;
+    let servers = vec![
+        McpServerConfig::Http {
+            name: "rivet".into(),
+            url: "http://127.0.0.1:41779/mcp?tab=1".into(),
+            headers: Vec::new(),
+        },
+        McpServerConfig::Http {
+            name: "slack".into(),
+            url: "https://mcp.slack.com/mcp".into(),
+            headers: vec![("Authorization".into(), "Bearer tok".into())],
+        },
+    ];
+    let (client, mut rx) =
+        AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], servers, None).unwrap();
+    assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { session_id, .. } if session_id == "sess_bridge_ok"));
+    client.close();
+}
+
+#[test]
 fn parses_login_shell_env_output_and_filters_transient_vars() {
     let mut raw = Vec::new();
     raw.extend_from_slice(b"Last login: noisy zsh startup banner\n");

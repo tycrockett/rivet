@@ -19,9 +19,11 @@
 //! A request carrying an `Origin` that is not this machine is refused: a web
 //! page could otherwise post to it and type into terminals.
 
+pub mod bridge;
 pub mod config;
 mod editor;
 mod notes;
+pub mod oauth;
 mod remote;
 mod secrets;
 mod terminals;

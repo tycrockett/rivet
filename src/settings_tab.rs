@@ -313,7 +313,7 @@ fn acp_mcp_editor(shell: Shell) -> impl IntoElement {
                                 .text_color(move || color(theme::current().vars.fg)),
                         )
                         .child(
-                            text("MCP servers passed to ACP agents on session start (stdio command or HTTP/SSE URL). Open mcp.json for env, headers, or harness filters")
+                            text("MCP servers passed to ACP agents on session start (stdio command or HTTP/SSE URL). OAuth servers stay inactive until you click Authenticate; open mcp.json for oauth, env, headers, or harness filters")
                                 .text_xs()
                                 .mt(px(2.0))
                                 .text_color(move || color(theme::current().vars.fg_muted).opacity(0.7)),
@@ -346,10 +346,105 @@ fn acp_mcp_editor(shell: Shell) -> impl IntoElement {
             for entry in servers {
                 let name_toggle = entry.name.clone();
                 let name_del = entry.name.clone();
+                let name_cancel = entry.name.clone();
+                let entry_for_auth = entry.clone();
+                let entry_for_signout = entry.clone();
                 let enabled = entry.enabled;
+                let auth_status = mcp::oauth::status_for(&entry);
                 let transport = entry.config.transport_label();
                 let summary = entry.config.summary();
                 let harness_note = (!entry.harnesses.is_empty()).then(|| format!(" [{}]", entry.harnesses.join(", ")));
+                let auth_err = match &auth_status {
+                    mcp::oauth::McpAuthStatus::Failed(err) => Some(err.clone()),
+                    _ => None,
+                };
+                let auth_badge: Option<(&'static str, fn() -> u32)> = match &auth_status {
+                    mcp::oauth::McpAuthStatus::Authenticated => Some(("· authenticated", || theme::current().vars.success)),
+                    mcp::oauth::McpAuthStatus::NeedsAuth => Some(("· needs auth", || theme::current().vars.accent)),
+                    mcp::oauth::McpAuthStatus::Authenticating => Some(("· authenticating…", || theme::current().vars.info)),
+                    mcp::oauth::McpAuthStatus::Expired => Some(("· auth expired", || theme::current().vars.accent)),
+                    mcp::oauth::McpAuthStatus::Failed(_) => Some(("· auth failed", || theme::current().vars.error)),
+                    mcp::oauth::McpAuthStatus::NotRequired => None,
+                };
+                let show_auth_btn = matches!(
+                    auth_status,
+                    mcp::oauth::McpAuthStatus::NeedsAuth
+                        | mcp::oauth::McpAuthStatus::Expired
+                        | mcp::oauth::McpAuthStatus::Failed(_)
+                );
+                let show_cancel_btn = matches!(auth_status, mcp::oauth::McpAuthStatus::Authenticating);
+                let show_signout_btn = matches!(auth_status, mcp::oauth::McpAuthStatus::Authenticated);
+
+                let mut info_col = view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                text(entry.name)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || color(theme::current().vars.fg)),
+                            )
+                            .child(
+                                text(format!(
+                                    "{transport}{}",
+                                    harness_note.as_deref().unwrap_or("")
+                                ))
+                                .text_size(px(10.0))
+                                .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
+                            )
+                            .child(when(move || auth_badge.is_some(), move || {
+                                let (label, color_fn) = auth_badge.unwrap();
+                                text(label)
+                                    .text_size(px(10.0))
+                                    .text_color(move || color(color_fn()))
+                            })),
+                    )
+                    .child(
+                        text(summary)
+                            .number_of_lines(1)
+                            .text_size(px(11.0))
+                            .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
+                    );
+                if let Some(err) = auth_err {
+                    info_col = info_col.child(
+                        text(err)
+                            .number_of_lines(2)
+                            .text_size(px(10.0))
+                            .text_color(move || color(theme::current().vars.error)),
+                    );
+                }
+
+                let mut actions = view().flex_row().items_center().gap_1().flex_shrink(0.0);
+                if show_auth_btn {
+                    actions = actions.child(button("Authenticate", move || {
+                        err_msg.set(None);
+                        mcp::oauth::start_auth(entry_for_auth.clone());
+                        rev.update(|n| *n += 1);
+                    }));
+                } else if show_cancel_btn {
+                    actions = actions.child(button("Cancel", move || {
+                        mcp::oauth::cancel_auth(&name_cancel);
+                        rev.update(|n| *n += 1);
+                    }));
+                } else if show_signout_btn {
+                    actions = actions.child(button("Sign out", move || {
+                        mcp::oauth::sign_out(&entry_for_signout);
+                        rev.update(|n| *n += 1);
+                    }));
+                }
+                actions = actions.child(button("×", move || match mcp::config::remove(&name_del) {
+                    Ok(()) => {
+                        err_msg.set(None);
+                        rev.update(|n| *n += 1);
+                    }
+                    Err(e) => err_msg.set(Some(e)),
+                }));
+
                 list = list.child(
                     view()
                         .flex_row()
@@ -366,44 +461,8 @@ fn acp_mcp_editor(shell: Shell) -> impl IntoElement {
                                 Err(e) => err_msg.set(Some(e)),
                             },
                         ))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            text(entry.name)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || color(theme::current().vars.fg)),
-                                        )
-                                        .child(
-                                            text(format!(
-                                                "{transport}{}",
-                                                harness_note.as_deref().unwrap_or("")
-                                            ))
-                                            .text_size(px(10.0))
-                                            .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
-                                        ),
-                                )
-                                .child(
-                                    text(summary)
-                                        .number_of_lines(1)
-                                        .text_size(px(11.0))
-                                        .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
-                                ),
-                        )
-                        .child(button("×", move || match mcp::config::remove(&name_del) {
-                            Ok(()) => {
-                                err_msg.set(None);
-                                rev.update(|n| *n += 1);
-                            }
-                            Err(e) => err_msg.set(Some(e)),
-                        })),
+                        .child(info_col)
+                        .child(actions),
                 );
             }
             Some(list)

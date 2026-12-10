@@ -939,6 +939,23 @@ extern "C" fn enter(argc: libc::c_int, argv: *const *const libc::c_char) {
             }
         });
     }
+    if arg1 == c"--mcp-http-bridge" {
+        // SAFETY: setting a signal's disposition touches no memory.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        let mut bridge_args = Vec::with_capacity((argc - 2).max(0) as usize);
+        for i in 2..argc {
+            // SAFETY: `argv` holds `argc` NUL-terminated strings.
+            let cstr = unsafe { std::ffi::CStr::from_ptr(*argv.add(i as usize)) };
+            bridge_args.push(cstr.to_string_lossy().into_owned());
+        }
+        std::process::exit(match crate::mcp::bridge::run_cli(&bridge_args) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("rivet: mcp http bridge: {e}");
+                1
+            }
+        });
+    }
 }
 
 /// Bridges raw framed bytes between `stdin`/`stdout` and the local `acpd.sock`

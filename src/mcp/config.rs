@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     acp::{McpServerConfig, harness_key},
+    mcp::oauth::{self, McpOAuthConfig},
     settings,
 };
 
@@ -125,6 +126,7 @@ pub struct ConfiguredMcpServer {
     pub name: String,
     pub enabled: bool,
     pub harnesses: Vec<String>,
+    pub oauth: Option<McpOAuthConfig>,
     pub config: McpServerConfig,
 }
 
@@ -151,14 +153,34 @@ pub fn load() -> Vec<ConfiguredMcpServer> {
     load_from(&path())
 }
 
-/// Builds the full list of ACP MCP servers for tab `tab_id` running `harness`:
-/// Rivet's built-in `rivet` HTTP server first, followed by enabled servers from
-/// `mcp.json` matching `harness` (skipping any duplicate `"rivet"` entry).
-pub fn servers_for_tab(tab_id: u64, harness: &str) -> Vec<McpServerConfig> {
-    servers_for_tab_from(&path(), tab_id, harness)
+pub(crate) fn load_by_name_from(config_path: &Path, name: &str) -> Option<ConfiguredMcpServer> {
+    load_from(config_path).into_iter().find(|e| e.name == name)
 }
 
+/// Builds the full list of ACP MCP servers for tab `tab_id` running `harness`:
+/// Rivet's built-in `rivet` HTTP server first, followed by enabled servers from
+/// `mcp.json` matching `harness` (skipping any duplicate `"rivet"` entry and
+/// withholding any OAuth / `mcp-remote` server that has not been authenticated
+/// by the user yet).
+pub fn servers_for_tab(tab_id: u64, harness: &str) -> Vec<McpServerConfig> {
+    servers_for_tab_with_auth_dir(&path(), &oauth::auth_dir(), tab_id, harness)
+}
+
+#[cfg(test)]
 pub(crate) fn servers_for_tab_from(config_path: &Path, tab_id: u64, harness: &str) -> Vec<McpServerConfig> {
+    let auth_dir = config_path
+        .parent()
+        .map(|p| p.join("mcp-auth"))
+        .unwrap_or_else(oauth::auth_dir);
+    servers_for_tab_with_auth_dir(config_path, &auth_dir, tab_id, harness)
+}
+
+pub(crate) fn servers_for_tab_with_auth_dir(
+    config_path: &Path,
+    auth_dir: &Path,
+    tab_id: u64,
+    harness: &str,
+) -> Vec<McpServerConfig> {
     let target_harness = harness_key(harness);
     let mut out = vec![super::acp_server_for_tab(tab_id)];
     let mut seen: HashSet<String> = HashSet::from(["rivet".to_owned()]);
@@ -169,11 +191,31 @@ pub(crate) fn servers_for_tab_from(config_path: &Path, tab_id: u64, harness: &st
         if !entry.harnesses.is_empty() && !entry.harnesses.iter().any(|h| h == &target_harness) {
             continue;
         }
+        // Never hand an unauthenticated OAuth (or legacy interactive `mcp-remote`)
+        // server to an agent: the user must explicitly authenticate it first.
+        let mut cfg = entry.config.clone();
+        if entry.oauth.is_some() {
+            let Some(token) = oauth::cached_access_token_in(auth_dir, &entry) else {
+                continue;
+            };
+            inject_bearer_header(&mut cfg, &token);
+        } else if oauth::status_for_in(auth_dir, &entry).is_gated() {
+            continue;
+        }
         if seen.insert(entry.name) {
-            out.push(entry.config);
+            out.push(cfg);
         }
     }
     out
+}
+
+fn inject_bearer_header(config: &mut McpServerConfig, token: &str) {
+    let headers = match config {
+        McpServerConfig::Http { headers, .. } | McpServerConfig::Sse { headers, .. } => headers,
+        McpServerConfig::Stdio { .. } => return,
+    };
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+    headers.push(("Authorization".into(), format!("Bearer {token}")));
 }
 
 fn load_from(config_path: &Path) -> Vec<ConfiguredMcpServer> {
@@ -226,13 +268,15 @@ fn parse_entry(raw_name: &str, val: &Value) -> Option<ConfiguredMcpServer> {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
 
-    let config = if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+    let (config, oauth) = if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         let headers = parse_pairs(obj.get("headers"));
-        if transport.as_deref() == Some("sse") {
+        let oauth = oauth::parse_oauth_config(obj.get("oauth"));
+        let cfg = if transport.as_deref() == Some("sse") {
             McpServerConfig::Sse { name: name.to_owned(), url: url.to_owned(), headers }
         } else {
             McpServerConfig::Http { name: name.to_owned(), url: url.to_owned(), headers }
-        }
+        };
+        (cfg, oauth)
     } else if let Some(command) = obj
         .get("command")
         .and_then(Value::as_str)
@@ -245,12 +289,15 @@ fn parse_entry(raw_name: &str, val: &Value) -> Option<ConfiguredMcpServer> {
             .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
             .unwrap_or_default();
         let env = parse_pairs(obj.get("env"));
-        McpServerConfig::Stdio {
-            name: name.to_owned(),
-            command: command.to_owned(),
-            args,
-            env,
-        }
+        (
+            McpServerConfig::Stdio {
+                name: name.to_owned(),
+                command: command.to_owned(),
+                args,
+                env,
+            },
+            None,
+        )
     } else {
         return None;
     };
@@ -259,6 +306,7 @@ fn parse_entry(raw_name: &str, val: &Value) -> Option<ConfiguredMcpServer> {
         name: name.to_owned(),
         enabled,
         harnesses,
+        oauth,
         config,
     })
 }
@@ -620,5 +668,91 @@ mod tests {
         assert_eq!(remaining[0].name, "linear");
 
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn oauth_and_legacy_mcp_remote_servers_are_gated_until_authenticated() {
+        let p = temp_config("oauth-gate");
+        let root_dir = p.parent().unwrap();
+        let auth_dir = root_dir.join("mcp-auth");
+        let legacy_dir = root_dir.join("legacy-mcp-auth");
+        fs::write(
+            &p,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "slack_native": {
+                        "type": "http",
+                        "url": "https://mcp.slack.com/mcp",
+                        "oauth": {
+                            "clientId": "1601185624273.8899143856786",
+                            "callbackPort": 3118,
+                            "callbackPath": "/callback"
+                        }
+                    },
+                    "slack_legacy": {
+                        "command": "npx",
+                        "args": ["-y", "mcp-remote", "https://mcp.slack.com/mcp", "3118"],
+                        "env": { "MCP_REMOTE_CONFIG_DIR": legacy_dir.to_string_lossy() }
+                    },
+                    "linear_static": {
+                        "command": "npx",
+                        "args": ["-y", "mcp-remote", "https://mcp.linear.app/mcp", "--header", "Authorization:Bearer tok"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let parsed = load_from(&p);
+        let slack_native = parsed.iter().find(|e| e.name == "slack_native").unwrap();
+        assert_eq!(
+            slack_native.oauth.as_ref().and_then(|o| o.client_id.as_deref()),
+            Some("1601185624273.8899143856786")
+        );
+        assert_eq!(slack_native.oauth.as_ref().and_then(|o| o.callback_port), Some(3118));
+
+        // Before authentication, BOTH slack_native and slack_legacy are withheld;
+        // linear_static (static Authorization header) passes through.
+        let before = servers_for_tab_with_auth_dir(&p, &auth_dir, 1, "agy");
+        let before_names: Vec<&str> = before.iter().map(McpServerConfig::name).collect();
+        assert_eq!(before_names, vec!["rivet", "linear_static"]);
+
+        // Save a cached token for slack_native -> now included with Bearer header.
+        let oauth_cfg = slack_native.oauth.as_ref().unwrap();
+        let stored = oauth::StoredOAuthState {
+            server_url: "https://mcp.slack.com/mcp".into(),
+            access_token: "xoxe.xoxp-test-token".into(),
+            token_type: Some("Bearer".into()),
+            refresh_token: None,
+            expires_at: None,
+            scope: None,
+            client_id: oauth_cfg.client_id.clone(),
+            client_secret: None,
+            token_endpoint: None,
+            authorization_server: None,
+            resource: None,
+            refresh_failed: false,
+        };
+        oauth::write_stored_state(
+            &oauth::token_path_in(&auth_dir, "https://mcp.slack.com/mcp", oauth_cfg),
+            &stored,
+        )
+        .unwrap();
+
+        let after = servers_for_tab_with_auth_dir(&p, &auth_dir, 1, "agy");
+        let after_names: Vec<&str> = after.iter().map(McpServerConfig::name).collect();
+        assert_eq!(after_names, vec!["rivet", "linear_static", "slack_native"]);
+        let slack_cfg = after.iter().find(|s| s.name() == "slack_native").unwrap();
+        assert_eq!(
+            slack_cfg,
+            &McpServerConfig::Http {
+                name: "slack_native".into(),
+                url: "https://mcp.slack.com/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer xoxe.xoxp-test-token".into())],
+            }
+        );
+
+        let _ = fs::remove_dir_all(root_dir);
     }
 }

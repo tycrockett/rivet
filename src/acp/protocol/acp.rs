@@ -84,7 +84,7 @@ impl AcpAdapter {
         &self,
         client: &LocalClient,
         cwd: &str,
-        mcp_servers: &[&McpServerConfig],
+        mcp_servers: &[McpServerConfig],
         method: &str,
         kind: PendingMethod,
         session_id: Option<&str>,
@@ -530,13 +530,19 @@ impl ReadState {
         }
     }
 
-    pub(in crate::acp) fn filter_mcp_servers<'a>(&self, servers: &'a [McpServerConfig]) -> Vec<&'a McpServerConfig> {
+    pub(in crate::acp) fn filter_mcp_servers(&self, servers: &[McpServerConfig]) -> Vec<McpServerConfig> {
         servers
             .iter()
-            .filter(|s| match s {
-                McpServerConfig::Stdio { .. } => true,
-                McpServerConfig::Http { .. } => self.supports_http_mcp,
-                McpServerConfig::Sse { .. } => self.supports_sse_mcp,
+            .filter_map(|s| match s {
+                McpServerConfig::Stdio { .. } => Some(s.clone()),
+                McpServerConfig::Http { .. } => {
+                    if self.supports_http_mcp {
+                        Some(s.clone())
+                    } else {
+                        crate::mcp::bridge::stdio_bridge_config(s)
+                    }
+                }
+                McpServerConfig::Sse { .. } => self.supports_sse_mcp.then(|| s.clone()),
             })
             .collect()
     }
