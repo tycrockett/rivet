@@ -145,6 +145,87 @@ fn sticky_prompt_floats_only_after_scrolling_past_last_prompt() {
 }
 
 #[test]
+fn resolve_sticky_prompt_tracks_active_turn_handoff_and_scroll_up() {
+    // Three chronological prompts: P1 (y=20, h=40), P2 (y=900, h=40), P3 (y=1900, h=40).
+    let prompts = [(1, 20.0, 40.0), (2, 900.0, 40.0), (3, 1900.0, 40.0)];
+
+    // At top of thread: nothing floats.
+    assert_eq!(resolve_sticky_prompt(0.0, &prompts, None), None);
+    assert_eq!(resolve_sticky_prompt(11.5, &prompts, None), None);
+
+    // Scrolling past P1 sticks P1 at STICKY_TOP.
+    assert_eq!(
+        resolve_sticky_prompt(12.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 1, top: STICKY_TOP })
+    );
+    assert_eq!(
+        resolve_sticky_prompt(500.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 1, top: STICKY_TOP })
+    );
+
+    // Approaching P2 smoothly pushes P1 upward while maintaining STICKY_PUSH_GAP (8px) above P2.
+    assert_eq!(
+        resolve_sticky_prompt(844.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 1, top: STICKY_TOP })
+    );
+    assert_eq!(
+        resolve_sticky_prompt(860.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 1, top: -8.0 })
+    );
+
+    // Reaching P2's trigger hands off cleanly to P2 at STICKY_TOP.
+    assert_eq!(
+        resolve_sticky_prompt(892.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 2, top: STICKY_TOP })
+    );
+    assert_eq!(
+        resolve_sticky_prompt(1400.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 2, top: STICKY_TOP })
+    );
+
+    // Scrolling down into P3 sticks P3.
+    assert_eq!(
+        resolve_sticky_prompt(2400.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 3, top: STICKY_TOP })
+    );
+
+    // Scrolling UP past the last prompt (P3) brings P2 back as sticky, then P1.
+    assert_eq!(
+        resolve_sticky_prompt(1850.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 2, top: 2.0 })
+    );
+    assert_eq!(
+        resolve_sticky_prompt(1400.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 2, top: STICKY_TOP })
+    );
+    assert_eq!(
+        resolve_sticky_prompt(400.0, &prompts, None),
+        Some(ActiveStickyPrompt { key: 1, top: STICKY_TOP })
+    );
+
+    // Tall next prompt (h=200): P1 pushes completely offscreen and hides while user reads tall P2.
+    let tall = [(1, 20.0, 40.0), (2, 900.0, 200.0)];
+    assert_eq!(resolve_sticky_prompt(892.0, &tall, None), None);
+    assert_eq!(resolve_sticky_prompt(950.0, &tall, None), None);
+    assert_eq!(
+        resolve_sticky_prompt(1028.0, &tall, None),
+        Some(ActiveStickyPrompt { key: 2, top: STICKY_TOP })
+    );
+
+    // Newly submitted P4 near the bottom (y=2600) while scrolled at y=2050:
+    // P4 stays inline (does not prematurely float); P3 stays sticky until scrolled past P4.
+    let with_new = [(1, 20.0, 40.0), (2, 900.0, 40.0), (3, 1900.0, 40.0), (4, 2600.0, 40.0)];
+    assert_eq!(
+        resolve_sticky_prompt(2050.0, &with_new, None),
+        Some(ActiveStickyPrompt { key: 3, top: STICKY_TOP })
+    );
+    assert_eq!(
+        resolve_sticky_prompt(2592.0, &with_new, None),
+        Some(ActiveStickyPrompt { key: 4, top: STICKY_TOP })
+    );
+}
+
+#[test]
 fn dot_wave_shader_compiles_with_expected_uniforms_and_active_states() {
     let compiled = Shader::compile(DOT_WAVE_WGSL).expect("dot-wave WGSL should compile and validate");
     assert!(!compiled.animated(), "dot-wave clock should be driven by animated phase uniform for cooldown");
@@ -9062,6 +9143,427 @@ fn multi_column_acp_tabs_never_steal_focus_from_each_other_or_palette() {
             TEST_HUB.with(|h| h.borrow_mut().take());
             LIVE_A.with(|s| s.borrow_mut().take());
             LIVE_B.with(|s| s.borrow_mut().take());
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
+#[test]
+fn agent_view_sticky_prompt_tracks_real_layout_submission_and_scroll_up() {
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, Op, PayloadValue, Size,
+        element::{JsEvent, Root, RustCall, RustOp, ToJs},
+    };
+    use crate::{
+        collapse::Collapse,
+        hub::Hub,
+        panes::Columns,
+        settings::Settings,
+        state::AgentTab,
+    };
+
+    const TAB_ID: u64 = 999_884;
+    const P1: &str = "STICKY_TEST_PROMPT_ONE";
+    const P2: &str = "STICKY_TEST_PROMPT_TWO";
+    const P3: &str = "STICKY_TEST_PROMPT_THREE";
+    const P4: &str = "STICKY_TEST_PROMPT_FOUR";
+
+    thread_local! {
+        static TEST_LIVE: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+        static TEST_GROUP: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn push_user(live: &LiveAgent, body: &str) {
+        let (text, attachments, animate_in) = live.owner.run(|| {
+            (signal(body.to_owned()), signal(Vec::new()), signal(None))
+        });
+        live.entries.update(|list| {
+            list.push(ThreadEntry {
+                key: next_key(),
+                kind: EntryKind::User { text, attachments, animate_in },
+            });
+        });
+    }
+
+    fn push_long_assistant(live: &LiveAgent, label: &str) {
+        let body: String = (0..45)
+            .map(|i| format!("{label} paragraph line {i} with enough content to push the transcript vertically."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let (text, streaming, turn_meta) = live.owner.run(|| {
+            (signal(body), signal(false), signal(None))
+        });
+        live.entries.update(|list| {
+            list.push(ThreadEntry {
+                key: next_key(),
+                kind: EntryKind::Assistant { text, streaming, turn_meta },
+            });
+        });
+    }
+
+    #[component]
+    fn StickyTestHost() -> impl IntoElement {
+        theme::provide();
+        let mut cols = Columns::default();
+        cols.add(TAB_ID, true);
+        let group_id = cols.active_group;
+        TEST_GROUP.with(|g| g.set(group_id));
+
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp/ws-sticky".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![AgentTab {
+                id: TAB_ID,
+                cwd: "/tmp/ws-sticky".into(),
+                program: "omp".into(),
+                args: vec!["acp".into()],
+                label: "omp-sticky".into(),
+                command: "omp acp".into(),
+                status: AgentStatus::Idle,
+                session_id: None,
+                daemon_session_id: None,
+                model: None,
+                prompt: None,
+            }]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(HashMap::from([("/tmp/ws-sticky".into(), cols)])),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            file_refresh: signal(HashMap::new()),
+            changes_refresh: signal(HashMap::new()),
+            sidebar_open: signal(false),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+        provide_context(Hub {
+            shell,
+            thread: signal(Vec::new()),
+            palette: signal(None),
+            palette_input: element_ref(),
+            palette_focused: signal(false),
+            commands: signal(Vec::new()),
+            navigating: signal(false),
+        });
+
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                let seg = ComposerSegment::new_text_in_current_owner(String::new());
+                (signal(Vec::new()), signal(vec![seg]), signal(Vec::new()), signal(None))
+            })
+        });
+        let live = LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp/ws-sticky".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            permission_queue: owner.run(|| signal(Vec::new())),
+            permission_cursor: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Idle)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            config_options: owner.run(|| signal(Vec::new())),
+            plan: owner.run(|| signal(Vec::new())),
+            activity_status: owner.run(|| signal(None)),
+            last_turn_usage: Rc::new(RefCell::new(None)),
+            turn_started_at_ms: Rc::new(Cell::new(None)),
+            turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+            path_cache_rev: owner.run(|| signal(0)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(false)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+            mcp_drift_dismissed_rev: owner.run(|| signal(0)),
+            outage: OutageSignals::new(owner),
+        };
+        push_user(&live, P1);
+        push_long_assistant(&live, "RESP_1");
+        push_user(&live, P2);
+        push_long_assistant(&live, "RESP_2");
+        push_user(&live, P3);
+        push_long_assistant(&live, "RESP_3");
+
+        TEST_LIVE.with(|s| *s.borrow_mut() = Some(live.clone()));
+        SESSIONS.with(|s| {
+            s.borrow_mut().insert(TAB_ID, live);
+        });
+
+        view()
+            .flex_1()
+            .flex_col()
+            .child(agent_view().tab(TAB_ID as u32).group(group_id as u32).flex_1())
+    }
+
+    struct StickySim {
+        scroll_id: u32,
+        y: f32,
+        content_h: f32,
+        viewport_h: f32,
+        applied: u32,
+        parents: HashMap<u32, u32>,
+        texts: HashMap<u32, String>,
+    }
+
+    impl StickySim {
+        fn new() -> Self {
+            Self {
+                scroll_id: 0,
+                y: 0.0,
+                content_h: 0.0,
+                viewport_h: 0.0,
+                applied: 0,
+                parents: HashMap::new(),
+                texts: HashMap::new(),
+            }
+        }
+
+        fn max_y(&self) -> f32 {
+            (self.content_h - self.viewport_h).max(0.0)
+        }
+
+        fn is_inside_scroll(&self, mut id: u32) -> bool {
+            while let Some(&p) = self.parents.get(&id) {
+                if p == self.scroll_id {
+                    return true;
+                }
+                id = p;
+            }
+            false
+        }
+
+        fn scroll_payload(&self) -> EventPayload {
+            EventPayload::Map(vec![
+                ("offset", PayloadValue::Point(point(px(0.0), px(self.y)))),
+                ("contentSize", PayloadValue::Size(Size::new(px(760.0), px(self.content_h)))),
+                ("size", PayloadValue::Size(Size::new(px(760.0), px(self.viewport_h)))),
+                ("zoomScale", PayloadValue::Number(1.0)),
+            ])
+        }
+
+        fn apply_batch(&mut self, batch: &nsh_core::MountBatch, core: &mut Core<ApproxTextEngine>) -> bool {
+            let mut moved = false;
+            for item in &batch.items {
+                match item {
+                    MountItem::Create { id, kind: nsh_core::ViewKind::Scroll } => {
+                        if self.scroll_id == 0 {
+                            self.scroll_id = *id;
+                        }
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        self.parents.insert(*child, *parent);
+                    }
+                    MountItem::Delete { id } => {
+                        self.parents.remove(id);
+                        self.texts.remove(id);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        self.texts.insert(*id, text.text.clone());
+                    }
+                    MountItem::Frame { id, frame } if *id == self.scroll_id => {
+                        self.viewport_h = frame.size.height.0;
+                    }
+                    MountItem::ScrollContent { id, size } if *id == self.scroll_id => {
+                        self.content_h = size.height.0;
+                    }
+                    MountItem::ScrollBy { id, dy, .. } if *id == self.scroll_id => {
+                        self.applied += 1;
+                        self.y = (self.y + dy.0).clamp(0.0, self.max_y());
+                        moved = true;
+                    }
+                    MountItem::Command { id, command: Command::ScrollTo { y, .. } } if *id == self.scroll_id => {
+                        self.applied += 1;
+                        self.y = y.0.clamp(0.0, self.max_y());
+                        moved = true;
+                    }
+                    _ => {}
+                }
+            }
+            if moved && self.scroll_id != 0 {
+                core.set_scroll_offset(self.scroll_id, point(px(0.0), px(self.y)), self.applied);
+                let payload = self.scroll_payload();
+                let _ = core.component_event(self.scroll_id, EventKind::Scroll, &payload);
+            }
+            moved
+        }
+
+        fn pump(&mut self, core: &mut Core<ApproxTextEngine>) {
+            let mut events = Vec::new();
+            for _ in 0..40 {
+                core.begin_mount_turn();
+                let batch = core.commit();
+                let mut activity = false;
+                if let Some(ref b) = batch {
+                    activity |= self.apply_batch(b, core);
+                }
+                events.clear();
+                core.take_events(&mut events);
+                for ev in events.drain(..) {
+                    if let JsEvent::Event(id, kind, payload) = ev {
+                        let _ = core.component_event(id, kind, &payload);
+                        activity = true;
+                    }
+                }
+                if !activity && !core.has_paced_mounts() {
+                    break;
+                }
+            }
+        }
+
+        fn scroll_to(&mut self, core: &mut Core<ApproxTextEngine>, target_y: f32) {
+            self.applied += 1;
+            self.y = target_y.clamp(0.0, self.max_y());
+            core.set_scroll_offset(self.scroll_id, point(px(0.0), px(self.y)), self.applied);
+            let payload = self.scroll_payload();
+            let _ = core.component_event(self.scroll_id, EventKind::Scroll, &payload);
+            self.pump(core);
+        }
+
+        /// A prompt is floating in the sticky overlay iff its text node is mounted
+        /// outside the transcript scroll view (inside `sticky_prompt_overlay`).
+        fn is_sticky(&self, needle: &str) -> bool {
+            self.texts
+                .iter()
+                .any(|(&id, t)| t.as_str() == needle && !self.is_inside_scroll(id))
+        }
+
+        fn is_inline_visible(&self, needle: &str) -> bool {
+            self.texts
+                .iter()
+                .any(|(&id, t)| t.as_str() == needle && self.is_inside_scroll(id))
+        }
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<StickyTestHost>(|| ()));
+    let mut sim = StickySim::new();
+    let initial = core.commit().expect("initial mount");
+    sim.apply_batch(&initial, &mut core);
+    sim.pump(&mut core);
+    assert!(sim.content_h > 2500.0, "expected tall 3-turn transcript, got {}", sim.content_h);
+
+    // At the bottom of Turn 3: P3 is sticky; P1 and P2 are not.
+    assert!(sim.is_sticky(P3), "expected P3 to stick at bottom (y={}, ch={})", sim.y, sim.content_h);
+    assert!(!sim.is_sticky(P1));
+    assert!(!sim.is_sticky(P2));
+
+    // Submitting P4 at the bottom must NOT float P4 at the top right;
+    // P4 sits inline at the bottom while P3 stays sticky for Turn 3's tail.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let live = TEST_LIVE.with(|s| s.borrow().clone().expect("live"));
+            live.follow_tail.set(true);
+            live.status.set(AgentStatus::Running);
+            push_user(&live, P4);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    sim.pump(&mut core);
+    assert!(
+        sim.is_inline_visible(P4) && !sim.is_sticky(P4),
+        "newly submitted P4 at the bottom must sit inline and NOT float at top right (y={}, ch={})",
+        sim.y,
+        sim.content_h
+    );
+    assert!(sim.is_sticky(P3), "P3 should remain sticky while P4 is still visible at the bottom");
+
+    // Once Turn 4's response scrolls past P4, P4 sticks at the top!
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(|_| {
+            let live = TEST_LIVE.with(|s| s.borrow().clone().expect("live"));
+            push_long_assistant(&live, "RESP_4");
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    sim.pump(&mut core);
+    assert!(sim.is_sticky(P4), "P4 should stick once scrolled past it (y={}, ch={})", sim.y, sim.content_h);
+    assert!(!sim.is_sticky(P3));
+
+    // Scrolling UP past the last prompt (P4) into Turn 3 makes P3 sticky.
+    let mid_turn_3 = sim.content_h * 0.62;
+    sim.scroll_to(&mut core, mid_turn_3);
+    assert!(sim.is_sticky(P3), "scrolling up past P4 into Turn 3 should stick P3 (y={mid_turn_3})");
+    assert!(!sim.is_sticky(P4));
+
+    // Scrolling further UP past P3 into Turn 2 makes P2 sticky.
+    let mid_turn_2 = sim.content_h * 0.37;
+    sim.scroll_to(&mut core, mid_turn_2);
+    assert!(sim.is_sticky(P2), "scrolling up past P3 into Turn 2 should stick P2 (y={mid_turn_2})");
+    assert!(!sim.is_sticky(P3));
+
+    // Scrolling further UP past P2 into Turn 1 makes P1 sticky.
+    let mid_turn_1 = sim.content_h * 0.12;
+    sim.scroll_to(&mut core, mid_turn_1);
+    assert!(sim.is_sticky(P1), "scrolling up past P2 into Turn 1 should stick P1 (y={mid_turn_1})");
+    assert!(!sim.is_sticky(P2));
+
+    // Scrolling all the way to the top un-sticks P1.
+    sim.scroll_to(&mut core, 0.0);
+    assert!(!sim.is_sticky(P1) && !sim.is_sticky(P2) && !sim.is_sticky(P3) && !sim.is_sticky(P4));
+
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 3,
+        run: RustCall::Op(Box::new(|_| {
+            close(TAB_ID);
+            TEST_LIVE.with(|s| s.borrow_mut().take());
             Ok(Box::new(()) as Box<dyn ToJs>)
         })),
     }));

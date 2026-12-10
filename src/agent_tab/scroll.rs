@@ -1011,22 +1011,68 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
             })
         }
     });
-    let last_user = computed({
+    let sticky_overlay_h: Signal<Option<(u64, f32)>> = signal(None);
+    let sticky_state = computed({
+        let entries = live.entries;
+        let heights = measured_heights.clone();
+        move || {
+            let sy = scroll_y.get();
+            if sy <= 0.5 {
+                return None;
+            }
+            let win = virtual_window.get();
+            let oh = sticky_overlay_h.get();
+            let prompts: Vec<(u64, f32, f32)> = entries.with(|list| {
+                let measured = heights.borrow();
+                let mut out = Vec::new();
+                let mut est_y = 16.0_f32;
+                user_bounds.with(|ub| {
+                    for (idx, e) in list.iter().enumerate() {
+                        let row_h = entry_height_or_est(e, &measured);
+                        if matches!(e.kind, EntryKind::User { .. }) {
+                            let mounted = idx >= win.start && idx < win.end;
+                            let (row_y, actual_row_h) = if mounted {
+                                ub.get(&e.key).copied().unwrap_or((est_y, row_h))
+                            } else {
+                                (est_y, row_h)
+                            };
+                            if actual_row_h > 0.0 {
+                                let bubble_y = row_y + USER_ROW_TOP_INSET;
+                                let bubble_h = (actual_row_h - USER_ROW_CHROME_V).max(1.0);
+                                out.push((e.key, bubble_y, bubble_h));
+                            }
+                        }
+                        est_y += row_h + VIRTUALIZE_ENTRY_GAP_PX;
+                    }
+                });
+                out
+            });
+            let active = resolve_sticky_prompt(sy, &prompts, None)?;
+            let measured_oh = oh.and_then(|(k, h)| (k == active.key).then_some(h));
+            if measured_oh.is_some() {
+                resolve_sticky_prompt(sy, &prompts, measured_oh)
+            } else {
+                Some(active)
+            }
+        }
+    });
+    let sticky_prompt = computed({
         let entries = live.entries;
         move || {
+            let key = sticky_state.get()?.key;
             entries.with(|list| {
-                list.iter().rev().find_map(|e| match e.kind {
-                    EntryKind::User { text, attachments, .. } => Some((e.key, text, attachments)),
-                    _ => None,
+                list.iter().find_map(|e| {
+                    if e.key == key {
+                        if let EntryKind::User { text, attachments, .. } = e.kind {
+                            return Some((e.key, text, attachments));
+                        }
+                    }
+                    None
                 })
             })
         }
     });
-    let sticky_prompt = computed(move || {
-        let (key, text, attachments) = last_user.get()?;
-        let (y, h) = user_bounds.with(|m| m.get(&key).copied())?;
-        should_float_prompt(scroll_y.get(), y, h).then_some((key, text, attachments))
-    });
+    let sticky_top = computed(move || sticky_state.get().map_or(STICKY_TOP, |s| s.top));
     let show_scroll_down = computed(move || can_scroll_down(scroll_y.get(), content_h.get(), viewport_h.get()));
     let follow_on_viewport = live.follow_tail.clone();
     let follow_on_scroll = live.follow_tail.clone();
@@ -1324,6 +1370,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                 move |entry, _| {
                                                     let item = entry.get_untracked();
                                                     let key = item.key;
+                                                    let is_user = matches!(item.kind, EntryKind::User { .. });
                                                     let heights = heights.clone();
                                                     let is_search_hit = move || active_match_key.get() == Some(key);
                                                     view()
@@ -1340,12 +1387,28 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                         .on_layout(move |b: &Bounds<Points>| {
                                                             let h = b.size.height.0;
                                                             if h > 1.0 {
-                                                                let mut map = heights.borrow_mut();
-                                                                let same = map
-                                                                    .get(&key)
-                                                                    .is_some_and(|prev| (*prev - h).abs() < 1.0);
-                                                                if !same {
-                                                                    map.insert(key, h);
+                                                                {
+                                                                    let mut map = heights.borrow_mut();
+                                                                    let same = map
+                                                                        .get(&key)
+                                                                        .is_some_and(|prev| (*prev - h).abs() < 1.0);
+                                                                    if !same {
+                                                                        map.insert(key, h);
+                                                                    }
+                                                                }
+                                                                if is_user {
+                                                                    let next = (b.origin.y.0, h);
+                                                                    let same_ub = user_bounds.with_untracked(|m| {
+                                                                        m.get(&key).is_some_and(|&(py, ph)| {
+                                                                            (py - next.0).abs() < 0.5
+                                                                                && (ph - next.1).abs() < 0.5
+                                                                        })
+                                                                    });
+                                                                    if !same_ub {
+                                                                        user_bounds.update(|m| {
+                                                                            m.insert(key, next);
+                                                                        });
+                                                                    }
                                                                 }
                                                             }
                                                         })
@@ -1354,7 +1417,6 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                             id,
                                                             live_entry.clone(),
                                                             item,
-                                                            user_bounds,
                                                             sticky_prompt,
                                                         ))
                                                 }
@@ -1436,6 +1498,10 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                         .child(sticky_prompt_overlay(
                             shell,
                             sticky_prompt,
+                            sticky_top,
+                            sticky_overlay_h,
+                            live.entries,
+                            measured_heights.clone(),
                             user_bounds,
                             scroll_ref,
                             live.follow_tail.clone(),
@@ -1993,8 +2059,21 @@ pub(super) fn apply_tail_seek_action(
 
 pub(super) const STICKY_TOP: f32 = 8.0;
 pub(super) const STICKY_MAX_HEIGHT: f32 = 64.0;
+pub(super) const STICKY_PUSH_GAP: f32 = 8.0;
+/// Top inset from a user row's outer wrapper (`border_1`) through the bubble's
+/// selection frame (`border_1` + `p(2)`) to the visual prompt bubble top.
+pub(super) const USER_ROW_TOP_INSET: f32 = 4.0;
+/// Total vertical non-bubble chrome inside a user row wrapper: wrapper top/bottom
+/// border (2px) + selection frame top/bottom (6px) + gap (2px) + hover footer (22px).
+pub(super) const USER_ROW_CHROME_V: f32 = 32.0;
 
-/// Returns whether the last user prompt (at `prompt_y`, height `prompt_h` inside
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ActiveStickyPrompt {
+    pub(super) key: u64,
+    pub(super) top: f32,
+}
+
+/// Returns whether a user prompt (at `prompt_y`, bubble height `prompt_h` inside
 /// the scroll content) has scrolled past the top sticky zone and should float.
 pub(super) fn should_float_prompt(scroll_y: f32, prompt_y: f32, prompt_h: f32) -> bool {
     if prompt_h <= 0.0 || scroll_y <= 0.5 {
@@ -2004,9 +2083,43 @@ pub(super) fn should_float_prompt(scroll_y: f32, prompt_y: f32, prompt_h: f32) -
     scroll_y >= trigger_y
 }
 
+/// Selects the active sticky prompt from all chronological user prompts
+/// `(key, prompt_y, prompt_h)` at `scroll_y` and computes its viewport `top`
+/// offset (smoothly pushed upward as the next prompt approaches the top zone).
+pub(super) fn resolve_sticky_prompt(
+    scroll_y: f32,
+    prompts: &[(u64, f32, f32)],
+    overlay_h: Option<f32>,
+) -> Option<ActiveStickyPrompt> {
+    if scroll_y <= 0.5 || prompts.is_empty() {
+        return None;
+    }
+    let active_idx = prompts
+        .iter()
+        .rposition(|&(_, y, h)| should_float_prompt(scroll_y, y, h))?;
+    let (key, _y, h) = prompts[active_idx];
+    let sticky_h = overlay_h
+        .filter(|oh| *oh > 1.0)
+        .unwrap_or_else(|| h.min(STICKY_MAX_HEIGHT));
+    let top = if let Some(&(_, next_y, _)) = prompts.get(active_idx + 1) {
+        let next_viewport_y = next_y - scroll_y;
+        STICKY_TOP.min(next_viewport_y - sticky_h - STICKY_PUSH_GAP)
+    } else {
+        STICKY_TOP
+    };
+    if top + sticky_h <= 0.0 {
+        return None;
+    }
+    Some(ActiveStickyPrompt { key, top })
+}
+
 pub(super) fn sticky_prompt_overlay(
     shell: Shell,
     sticky: Memo<Option<(u64, Signal<String>, Signal<Vec<Attachment>>)>>,
+    sticky_top: Memo<f32>,
+    sticky_overlay_h: Signal<Option<(u64, f32)>>,
+    entries: Signal<Vec<ThreadEntry>>,
+    heights: Rc<RefCell<HashMap<u64, f32>>>,
     user_bounds: Signal<HashMap<u64, (f32, f32)>>,
     scroll_ref: ElementRef,
     follow_tail: Rc<Cell<bool>>,
@@ -2024,10 +2137,17 @@ pub(super) fn sticky_prompt_overlay(
         }
         let follow = follow_tail.clone();
         let cancel_seek = on_cancel_seek.clone();
+        let heights_jump = heights.clone();
         let jump_to_prompt = Rc::new(move || {
             follow.set(false);
             cancel_seek();
-            if let Some((y, _)) = user_bounds.with_untracked(|m| m.get(&key).copied()) {
+            let target_y = user_bounds
+                .with_untracked(|m| m.get(&key).copied())
+                .or_else(|| {
+                    entries.with_untracked(|list| estimate_entry_offset(list, &heights_jump.borrow(), key))
+                })
+                .map(|(y, _)| y);
+            if let Some(y) = target_y {
                 scroll_ref.scroll_to(point(px(0.0), px((y - 16.0).max(0.0))), true);
             }
         });
@@ -2095,7 +2215,7 @@ pub(super) fn sticky_prompt_overlay(
                         }
                         ComposerPart::Block { tag, args, content } => {
                             col = col.child(
-                                semantic_text_card(tag, args, content, size(), Some(1), &links, None, user_bubble_max_w(shell))
+                                semantic_text_card(tag, args, content, size(), Some(1), &links, None, user_bubble_max_w(shell), None)
                                     .shadow_lg(),
                             );
                         }
@@ -2114,19 +2234,37 @@ pub(super) fn sticky_prompt_overlay(
         Some(
             view()
                 .absolute()
-                .top(px(STICKY_TOP))
-                .left_0()
-                .right_0()
-                .items_center()
+                .inset_0()
+                .overflow_hidden()
                 .pointer_events(PointerEvents::BoxNone)
                 .child(
                     view()
-                        .w_full()
-                        .max_w(move || px(layout_max_w(shell)))
-                        .px_4()
-                        .items_end()
+                        .absolute()
+                        .top(move || px(sticky_top.get()))
+                        .left_0()
+                        .right_0()
+                        .items_center()
                         .pointer_events(PointerEvents::BoxNone)
-                        .child(content),
+                        .child(
+                            view()
+                                .w_full()
+                                .max_w(move || px(layout_max_w(shell)))
+                                .px_4()
+                                .items_end()
+                                .pointer_events(PointerEvents::BoxNone)
+                                .on_layout(move |b: &Bounds<Points>| {
+                                    let h = b.size.height.0;
+                                    if h > 1.0 {
+                                        let same = sticky_overlay_h.with_untracked(|cur| {
+                                            cur.is_some_and(|(k, prev)| k == key && (prev - h).abs() < 0.5)
+                                        });
+                                        if !same {
+                                            sticky_overlay_h.set(Some((key, h)));
+                                        }
+                                    }
+                                })
+                                .child(content),
+                        ),
                 ),
         )
     })

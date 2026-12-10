@@ -286,7 +286,6 @@ pub(super) fn entry_row(
     id: u64,
     live: LiveAgent,
     entry: ThreadEntry,
-    user_bounds: Signal<HashMap<u64, (f32, f32)>>,
     sticky_prompt: Memo<Option<(u64, Signal<String>, Signal<Vec<Attachment>>)>>,
 ) -> AnyElement {
     let cwd = live.cwd.clone();
@@ -479,18 +478,6 @@ pub(super) fn entry_row(
                         0.0_f32
                     } else {
                         1.0_f32
-                    }
-                })
-                .on_layout(move |b: &Bounds<Points>| {
-                    let next = (b.origin.y.0, b.size.height.0);
-                    let same = user_bounds.with_untracked(|m| {
-                        m.get(&entry_key)
-                            .is_some_and(|&(py, ph)| (py - next.0).abs() < 0.5 && (ph - next.1).abs() < 0.5)
-                    });
-                    if !same {
-                        user_bounds.update(|m| {
-                            m.insert(entry_key, next);
-                        });
                     }
                 })
                 .child(bubble)
