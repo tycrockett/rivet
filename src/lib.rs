@@ -31,6 +31,7 @@ mod paths;
 mod prs;
 mod pty;
 pub mod ptyd;
+mod semantic_blocks;
 mod settings;
 pub use import::import_legacy_data;
 mod settings_tab;
@@ -73,6 +74,7 @@ pub fn App() -> impl IntoElement {
     outage::provide(shell);
     group_memory::provide(shell);
     mcp::config::provide();
+    semantic_blocks::provide();
     mcp::start(shell);
     let hints = hints::provide();
     let pr = pr_bar::provide(shell);

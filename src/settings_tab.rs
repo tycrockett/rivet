@@ -13,6 +13,7 @@ use crate::{
     },
     keybindings,
     mcp,
+    semantic_blocks,
     state::Shell,
     theme::{self, lighten},
 };
@@ -79,6 +80,7 @@ pub fn settings_view(shell: Shell) -> AnyElement {
                 .child(acp_args_editor(shell))
                 .child(acp_modes_editor(shell))
                 .child(acp_mcp_editor(shell))
+                .child(acp_semantic_blocks_editor(shell))
                 .child(view().h(px(24.0)))
                 .child(category("Keybindings"))
                 .child(row(
@@ -453,6 +455,300 @@ fn acp_mcp_editor(shell: Shell) -> impl IntoElement {
                         .bg(move || color(theme::current().vars.bg_widget)),
                 )
                 .child(button("Add", move || add_on_press())),
+        )
+        .child(dynamic(move || {
+            let msg = err_msg.get()?;
+            Some(text(msg).text_xs().text_color(move || color(theme::current().vars.error)))
+        }))
+}
+
+/// ACP semantic blocks editor (`semantic_blocks.json`): quick-add inline prompts
+/// or skill `.md` file pointers, manage auto-discovery scan directories, toggle
+/// discovered or custom blocks, or open `semantic_blocks.json` directly.
+fn acp_semantic_blocks_editor(shell: Shell) -> impl IntoElement {
+    let rev = signal(0_u64);
+    let new_tag = signal(String::new());
+    let new_target = signal(String::new());
+    let new_dir = signal(String::new());
+    let err_msg = signal(None::<String>);
+
+    let add_entry = std::rc::Rc::new(move || {
+        let tag = new_tag.get_untracked();
+        let target = new_target.get_untracked();
+        if tag.trim().is_empty() || target.trim().is_empty() {
+            return;
+        }
+        match semantic_blocks::add_quick(&tag, &target) {
+            Ok(()) => {
+                new_tag.set(String::new());
+                new_target.set(String::new());
+                err_msg.set(None);
+                rev.update(|n| *n += 1);
+            }
+            Err(e) => err_msg.set(Some(e)),
+        }
+    });
+    let add_on_submit = add_entry.clone();
+    let add_on_press = add_entry.clone();
+
+    let add_dir = std::rc::Rc::new(move || {
+        let dir = new_dir.get_untracked();
+        if dir.trim().is_empty() {
+            return;
+        }
+        match semantic_blocks::add_scan_dir(&dir) {
+            Ok(()) => {
+                new_dir.set(String::new());
+                err_msg.set(None);
+                rev.update(|n| *n += 1);
+            }
+            Err(e) => err_msg.set(Some(e)),
+        }
+    });
+    let add_dir_submit = add_dir.clone();
+    let add_dir_press = add_dir.clone();
+
+    view()
+        .max_w(px(448.0))
+        .py_2()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text("ACP semantic blocks")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || color(theme::current().vars.fg)),
+                        )
+                        .child(
+                            text("Predefined >tag skill blocks (inline prompt, skill .md file, or auto-discovered from scan dirs). Open semantic_blocks.json for templates and placeholders")
+                                .text_xs()
+                                .mt(px(2.0))
+                                .text_color(move || color(theme::current().vars.fg_muted).opacity(0.7)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink(0.0)
+                        .child(button("↻", move || {
+                            err_msg.set(None);
+                            rev.update(|n| *n += 1);
+                        }))
+                        .child(button("Open semantic_blocks.json", move || match semantic_blocks::ensure_file() {
+                            Ok(path) => shell.open_editable(shell.directory(), path.to_string_lossy().into_owned()),
+                            Err(e) => err_msg.set(Some(format!("Could not open {}: {e}", semantic_blocks::FILE))),
+                        })),
+                ),
+        )
+        .child(dynamic(move || {
+            let _ = rev.get();
+            let _ = semantic_blocks::tracked_rev();
+            let dir = shell.directory();
+            let blocks = semantic_blocks::resolve_all(Some(&dir), true);
+            if blocks.is_empty() {
+                return None;
+            }
+            let mut list = view().gap_1();
+            for entry in blocks {
+                let tag_toggle = entry.tag.clone();
+                let tag_del = entry.tag.clone();
+                let enabled = entry.enabled;
+                let badge = entry.source.badge();
+                let summary = if !entry.description.is_empty() {
+                    entry.description.clone()
+                } else if let Some(ref f) = entry.file {
+                    f.to_string_lossy().into_owned()
+                } else {
+                    entry.prompt.clone().unwrap_or_default()
+                };
+                let mut row_el = view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .py(px(2.0))
+                    .child(toggle(
+                        move || enabled,
+                        move || match semantic_blocks::set_enabled(&tag_toggle, !enabled) {
+                            Ok(()) => {
+                                err_msg.set(None);
+                                rev.update(|n| *n += 1);
+                            }
+                            Err(e) => err_msg.set(Some(e)),
+                        },
+                    ))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        text(format!(">{}", entry.tag))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || color(theme::current().vars.fg)),
+                                    )
+                                    .child(
+                                        text(badge)
+                                            .text_size(px(10.0))
+                                            .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
+                                    ),
+                            )
+                            .child(
+                                text(summary)
+                                    .number_of_lines(1)
+                                    .text_size(px(11.0))
+                                    .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
+                            ),
+                    );
+                if entry.is_custom {
+                    row_el = row_el.child(button("×", move || match semantic_blocks::remove_block(&tag_del) {
+                        Ok(()) => {
+                            err_msg.set(None);
+                            rev.update(|n| *n += 1);
+                        }
+                        Err(e) => err_msg.set(Some(e)),
+                    }));
+                }
+                list = list.child(row_el);
+            }
+            Some(list)
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    input()
+                        .value(move || new_tag.get())
+                        .on_change(move |t: &str| new_tag.set(t.to_owned()))
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit({
+                            let add = add_entry;
+                            move |_: &str| add()
+                        })
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("tag (e.g. orient)")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .text_size(px(12.0))
+                        .w(px(120.0))
+                        .flex_shrink(0.0)
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border))
+                        .bg(move || color(theme::current().vars.bg_widget)),
+                )
+                .child(
+                    input()
+                        .value(move || new_target.get())
+                        .on_change(move |t: &str| new_target.set(t.to_owned()))
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit(move |_: &str| add_on_submit())
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("inline prompt or path to .md skill")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .text_size(px(12.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border))
+                        .bg(move || color(theme::current().vars.bg_widget)),
+                )
+                .child(button("Add", move || add_on_press())),
+        )
+        .child(
+            text("Skill scan directories")
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .mt(px(4.0))
+                .text_color(move || color(theme::current().vars.fg_muted)),
+        )
+        .child(dynamic(move || {
+            let _ = rev.get();
+            let _ = semantic_blocks::tracked_rev();
+            let dirs = semantic_blocks::load_config().effective_scan_dirs();
+            if dirs.is_empty() {
+                return None;
+            }
+            let mut list = view().gap_1();
+            for dir_path in dirs {
+                let del_dir = dir_path.clone();
+                list = list.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text(dir_path)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_size(px(11.0))
+                                .text_color(move || color(theme::current().vars.fg_muted).opacity(0.85)),
+                        )
+                        .child(button("×", move || match semantic_blocks::remove_scan_dir(&del_dir) {
+                            Ok(()) => {
+                                err_msg.set(None);
+                                rev.update(|n| *n += 1);
+                            }
+                            Err(e) => err_msg.set(Some(e)),
+                        })),
+                );
+            }
+            Some(list)
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    input()
+                        .value(move || new_dir.get())
+                        .on_change(move |t: &str| new_dir.set(t.to_owned()))
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit(move |_: &str| add_dir_submit())
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("Add scan dir (e.g. ~/.claude/commands)")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .text_size(px(12.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border))
+                        .bg(move || color(theme::current().vars.bg_widget)),
+                )
+                .child(button("Add", move || add_dir_press())),
         )
         .child(dynamic(move || {
             let msg = err_msg.get()?;
