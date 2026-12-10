@@ -207,15 +207,15 @@ fn copy_hover_shadow() -> [nsh_core::BoxShadow; 2] {
             offset_y: Points(0.0),
             blur: Points(0.0),
             spread: Points(1.0),
-            color: Hsla::from(rgba(0xffffff1a)).into(),
+            color: Hsla::from(rgba(0xffffff0b)).into(),
             inset: false,
         },
         nsh_core::BoxShadow {
             offset_x: Points(0.0),
-            offset_y: Points(2.0),
-            blur: Points(14.0),
+            offset_y: Points(1.0),
+            blur: Points(10.0),
             spread: Points(0.0),
-            color: Hsla::from(rgba(0xffffff14)).into(),
+            color: Hsla::from(rgba(0xffffff06)).into(),
             inset: false,
         },
     ]
@@ -329,6 +329,7 @@ pub(super) fn entry_row(
                 ));
 
             let framed = view()
+                .relative()
                 .items_end()
                 .rounded(px(RADIUS + 3.0))
                 .p(px(2.0))
@@ -347,7 +348,17 @@ pub(super) fn entry_row(
                         rgba(0x00000000).into()
                     }
                 })
-                .group_hover(|s| s.shadow(copy_hover_shadow()))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(-4.0))
+                        .bottom(px(-2.0))
+                        .left(px(-4.0))
+                        .right(px(-4.0))
+                        .rounded(px(RADIUS + 6.0))
+                        .pointer_events(PointerEvents::None)
+                        .group_hover(|s| s.shadow(copy_hover_shadow())),
+                )
                 .child(content);
 
             let bubble = if animate {
@@ -514,11 +525,22 @@ pub(super) fn entry_row(
                 .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                 .child(
                     view()
+                        .relative()
                         .w_full()
                         .rounded(px(RADIUS))
                         .px(px(6.0))
                         .py(px(4.0))
-                        .group_hover(|s| s.bg(rgba(0xffffff06)).shadow(copy_hover_shadow()))
+                        .child(
+                            view()
+                                .absolute()
+                                .top(px(-5.0))
+                                .bottom(px(-2.0))
+                                .left(px(-6.0))
+                                .right(px(-6.0))
+                                .rounded(px(RADIUS))
+                                .pointer_events(PointerEvents::None)
+                                .group_hover(|s| s.bg(rgba(0xffffff03)).shadow(copy_hover_shadow())),
+                        )
                         .child(dynamic(move || {
                             if !has_blocks.get() {
                                 let md_cwd = cwd.clone();
