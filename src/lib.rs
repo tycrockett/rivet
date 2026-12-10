@@ -33,6 +33,7 @@ mod pty;
 pub mod ptyd;
 mod remote;
 mod remote_sidebar;
+mod secrets;
 mod semantic_blocks;
 mod settings;
 pub use import::import_legacy_data;
@@ -77,6 +78,7 @@ pub fn App() -> impl IntoElement {
     outage::provide(shell);
     group_memory::provide(shell);
     mcp::config::provide();
+    secrets::provide();
     semantic_blocks::provide();
     mcp::start(shell);
     let hints = hints::provide();

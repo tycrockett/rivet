@@ -977,10 +977,17 @@ pub fn send_prompt(shell: Shell, id: u64, text: &str) -> Result<(), String> {
 }
 
 pub(super) fn enqueue_prompt(live: &LiveAgent, text: String, attachments: Vec<Attachment>) {
-    let trimmed = text.trim().to_owned();
-    if trimmed.is_empty() && attachments.is_empty() {
+    let raw_trimmed = text.trim();
+    if raw_trimmed.is_empty() && attachments.is_empty() {
         return;
     }
+    let trimmed = match redact_secrets_in_prompt(raw_trimmed) {
+        Ok(scrubbed) => scrubbed,
+        Err(e) => {
+            live.error.set(Some(e));
+            return;
+        }
+    };
     let blocks = build_prompt_blocks_for_cwd(&trimmed, &attachments, Some(&live.cwd));
     let attachments_json = serialize_attachments(&attachments);
     let queued_id = next_key();

@@ -533,6 +533,58 @@
     }
   },
   {
+    "name": "listSecrets",
+    "description": "List secrets and SSH keys stored locally in Rivet via >secret blocks. Returns names, ids, and types only — never secret values.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "useSecret",
+    "description": "Apply a secret or SSH key stored in Rivet without reading its value. Supports adding/updating a KEY=VALUE entry in a .env file (env_file), installing an SSH key with mode 0600 (ssh_file), loading an SSH private key into ssh-agent via stdin (ssh_add), writing a secret to a file with mode 0600 (write_file), or pasting it into a terminal (paste_terminal). Never returns the secret value.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "secret": {
+          "type": "string",
+          "description": "The secret name (e.g. \"STRIPE_SECRET_KEY\" or \"ssh_key\") or id (e.g. \"sec_...\")."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "env_file",
+            "ssh_file",
+            "ssh_add",
+            "write_file",
+            "paste_terminal"
+          ],
+          "description": "How Rivet should apply the secret locally."
+        },
+        "path": {
+          "type": "string",
+          "description": "Target file path (relative to workspace cwd, absolute, or ~/...). Defaults to .env for env_file and ~/.ssh/<name> for ssh_file; required for write_file."
+        },
+        "envKey": {
+          "type": "string",
+          "description": "Environment variable key name for env_file (defaults to the secret's name)."
+        },
+        "terminal": {
+          "type": "string",
+          "description": "Optional terminal sessionId for paste_terminal (defaults to the active terminal in the workspace)."
+        },
+        "appendNewline": {
+          "type": "boolean",
+          "description": "When true with paste_terminal, appends a newline after pasting."
+        }
+      },
+      "required": [
+        "secret",
+        "action"
+      ]
+    }
+  },
+  {
     "name": "listRemotes",
     "description": "List Rivet's configured remote SSH machines, local workspace tabs that currently have Accept Remote enabled, and discovered hosts from ~/.ssh/config and Tailscale (when installed).",
     "inputSchema": {

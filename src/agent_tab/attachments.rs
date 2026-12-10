@@ -1353,9 +1353,66 @@ pub(super) fn expand_link_tags(text: &str, attachments: &[Attachment]) -> String
     out
 }
 
+/// Intercepts any `<secret ...>VALUE</secret>` semantic blocks in `raw` before
+/// the prompt is stored in the UI thread, queued in `acpd`, or sent to the AI.
+///
+/// Saves each secret into Rivet's local `0600` vault and returns a scrubbed
+/// `display_text` whose `<secret>` bodies contain only `rivet-secret:<id>:<kind>`
+/// references — never the raw secret value.
+pub(super) fn redact_secrets_in_prompt(raw: &str) -> Result<String, String> {
+    redact_secrets_in_prompt_at(raw, &crate::secrets::vault_path(), true)
+}
+
+pub(super) fn redact_secrets_in_prompt_at(
+    raw: &str,
+    vault_path: &std::path::Path,
+    use_default_vault: bool,
+) -> Result<String, String> {
+    if !raw.contains("</") {
+        return Ok(raw.to_owned());
+    }
+    let parts = parse_semantic_parts(raw, false);
+    let has_secret = parts
+        .iter()
+        .any(|p| matches!(p, ComposerPart::Block { tag, .. } if crate::secrets::is_secret_tag(tag)));
+    if !has_secret {
+        return Ok(raw.to_owned());
+    }
+    let mut scrubbed: Vec<ComposerPart> = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ComposerPart::Block { tag, args, content } if crate::secrets::is_secret_tag(&tag) => {
+                if crate::secrets::parse_redacted_body(&content).is_some() {
+                    scrubbed.push(ComposerPart::Block { tag, args, content });
+                    continue;
+                }
+                let trimmed_val = content.trim_matches(|c| c == '\r' || c == '\n');
+                if trimmed_val.is_empty() {
+                    return Err("Secret block value cannot be empty".into());
+                }
+                let name_hint = (!args.trim().is_empty()).then_some(args.trim());
+                let stored = if use_default_vault {
+                    crate::secrets::save_secret(name_hint, trimmed_val)
+                } else {
+                    crate::secrets::save_secret_at(vault_path, name_hint, trimmed_val)
+                }
+                .map_err(|e| format!("Could not save secret: {e}"))?;
+                scrubbed.push(ComposerPart::Block {
+                    tag: crate::secrets::SECRET_TAG.to_owned(),
+                    args: stored.name.clone(),
+                    content: crate::secrets::format_redacted_body(&stored.id, stored.kind),
+                });
+            }
+            other => scrubbed.push(other),
+        }
+    }
+    Ok(serialize_composer_parts(&scrubbed))
+}
+
 /// Expands any configured/discovered skill-backed semantic blocks (`<tag>` or
-/// `<tag args="...">`) into their wire instructions while leaving plain ad-hoc
-/// XML semantic tags untouched.
+/// `<tag args="...">`) into their wire instructions and replaces `<secret>`
+/// blocks with AI-safe notices (never exposing secret values), while leaving
+/// plain ad-hoc XML semantic tags untouched.
 pub(super) fn expand_semantic_blocks_in_text(text: &str, cwd: Option<&str>) -> String {
     if !text.contains("</") {
         return text.to_owned();
@@ -1365,15 +1422,31 @@ pub(super) fn expand_semantic_blocks_in_text(text: &str, cwd: Option<&str>) -> S
         return text.to_owned();
     }
     let resolved = crate::semantic_blocks::resolve_all(cwd, false);
-    if resolved.is_empty() {
-        return text.to_owned();
-    }
     let mut any_expanded = false;
     let mut rendered_parts: Vec<(bool, String)> = Vec::with_capacity(parts.len());
     for part in parts {
         match part {
             ComposerPart::Text(t) => rendered_parts.push((false, t)),
             ComposerPart::Block { tag, args, content } => {
+                if crate::secrets::is_secret_tag(&tag) {
+                    any_expanded = true;
+                    let (id, kind, name) = if let Some((id, kind)) = crate::secrets::parse_redacted_body(&content) {
+                        let name = if args.trim().is_empty() { id.clone() } else { args.trim().to_owned() };
+                        (id, kind, name)
+                    } else {
+                        // Defense-in-depth: never let raw secret text reach the AI even if a
+                        // caller bypassed `redact_secrets_in_prompt`.
+                        let kind = crate::secrets::detect_kind(&content);
+                        let name = if args.trim().is_empty() {
+                            kind.badge().to_owned()
+                        } else {
+                            args.trim().to_owned()
+                        };
+                        ("redacted".to_owned(), kind, name)
+                    };
+                    rendered_parts.push((true, crate::secrets::format_ai_notice(&name, &id, kind)));
+                    continue;
+                }
                 let matched = resolved
                     .iter()
                     .find(|b| b.tag.eq_ignore_ascii_case(&tag) && b.has_skill_instructions());
@@ -1476,6 +1549,51 @@ pub(super) fn build_prompt_blocks_for_cwd(
         }
     }
     blocks
+}
+
+#[cfg(test)]
+mod secret_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_secret_blocks_for_display_and_hides_value_from_ai_wire() {
+        let dir = std::env::temp_dir().join(format!("rivet-redact-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vp = dir.join(crate::secrets::FILE);
+
+        let raw = "Add this to .env\n<secret args=\"STRIPE_KEY\">sk_live_top_secret_999</secret>";
+        let scrubbed = redact_secrets_in_prompt_at(raw, &vp, false).unwrap();
+
+        // Scrubbed display text must NEVER contain the raw secret value.
+        assert!(!scrubbed.contains("sk_live_top_secret_999"));
+        assert!(scrubbed.contains("STRIPE_KEY"));
+        assert!(scrubbed.contains("rivet-secret:"));
+
+        // Vault must hold the raw value locally.
+        let stored = crate::secrets::get_by_id_or_name_at(&vp, "STRIPE_KEY").unwrap();
+        assert_eq!(stored.value, "sk_live_top_secret_999");
+
+        // Wire text sent to the AI mentions the secret name & useSecret, NEVER its value.
+        let wire = expand_semantic_blocks_in_text(&scrubbed, None);
+        assert!(wire.contains("Add this to .env"));
+        assert!(wire.contains("STRIPE_KEY"));
+        assert!(wire.contains("useSecret"));
+        assert!(!wire.contains("sk_live_top_secret_999"));
+
+        // Defense-in-depth: even unredacted raw `<secret>` never leaks through wire expansion.
+        let raw_wire = expand_semantic_blocks_in_text(raw, None);
+        assert!(!raw_wire.contains("sk_live_top_secret_999"));
+        assert!(raw_wire.contains("STRIPE_KEY"));
+
+        // Sidebar prompt preview also hides the secret token.
+        let preview = prompt_preview(&scrubbed).unwrap();
+        assert!(!preview.contains("sk_live_top_secret_999"));
+        assert!(!preview.contains("rivet-secret:"));
+        assert!(preview.contains("STRIPE_KEY"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 

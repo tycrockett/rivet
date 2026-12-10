@@ -13,6 +13,7 @@ use crate::{
     },
     keybindings,
     mcp,
+    secrets,
     semantic_blocks,
     state::Shell,
     theme::{self, lighten},
@@ -81,6 +82,9 @@ pub fn settings_view(shell: Shell) -> AnyElement {
                 .child(acp_modes_editor(shell))
                 .child(acp_mcp_editor(shell))
                 .child(acp_semantic_blocks_editor(shell))
+                .child(view().h(px(24.0)))
+                .child(category("Secrets"))
+                .child(secrets_editor(shell))
                 .child(view().h(px(24.0)))
                 .child(category("Keybindings"))
                 .child(row(
@@ -572,12 +576,22 @@ fn acp_semantic_blocks_editor(shell: Shell) -> impl IntoElement {
                 } else {
                     entry.prompt.clone().unwrap_or_default()
                 };
+                let is_builtin = entry.source == semantic_blocks::SemanticBlockSource::BuiltIn;
                 let mut row_el = view()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .py(px(2.0))
-                    .child(toggle(
+                    .py(px(2.0));
+                if is_builtin {
+                    row_el = row_el.child(
+                        view()
+                            .w(px(32.0))
+                            .items_center()
+                            .justify_center()
+                            .child(text("🔒").text_xs()),
+                    );
+                } else {
+                    row_el = row_el.child(toggle(
                         move || enabled,
                         move || match semantic_blocks::set_enabled(&tag_toggle, !enabled) {
                             Ok(()) => {
@@ -586,8 +600,9 @@ fn acp_semantic_blocks_editor(shell: Shell) -> impl IntoElement {
                             }
                             Err(e) => err_msg.set(Some(e)),
                         },
-                    ))
-                    .child(
+                    ));
+                }
+                row_el = row_el.child(
                         view()
                             .flex_1()
                             .min_w(px(0.0))
@@ -884,6 +899,190 @@ fn harness_map_editor(
 
 /// Theme selector: swatch chips for every built-in theme, saved to `theme.json`
 /// and applied live across the entire window.
+fn secrets_editor(shell: Shell) -> impl IntoElement {
+    let name_draft = signal(String::new());
+    let val_draft = signal(String::new());
+    let status_msg = signal(None::<(String, bool)>);
+
+    let add_secret = move || {
+        let name = name_draft.get_untracked();
+        let val = val_draft.get_untracked();
+        let hint = (!name.trim().is_empty()).then_some(name.trim());
+        match secrets::save_secret(hint, &val) {
+            Ok(stored) => {
+                name_draft.set(String::new());
+                val_draft.set(String::new());
+                status_msg.set(Some((format!("Saved `{}` (hidden from AI)", stored.name), false)));
+            }
+            Err(e) => status_msg.set(Some((e.to_string(), true))),
+        }
+    };
+
+    view()
+        .max_w(px(560.0))
+        .py_2()
+        .gap_2()
+        .child(
+            view()
+                .child(text("Stored secrets & SSH keys").text_sm().text_color(move || color(theme::current().vars.fg)))
+                .child(
+                    text("Stored locally (mode 0600) via >secret blocks or here. The AI can apply them via useSecret (e.g. .env or ~/.ssh/) without seeing their values.")
+                        .text_xs()
+                        .text_color(move || color(theme::current().vars.fg_muted).opacity(0.75)),
+                ),
+        )
+        .child(dynamic(move || {
+            let _ = secrets::tracked_rev();
+            let list = secrets::list_metadata();
+            if list.is_empty() {
+                return Some(
+                    text("No secrets stored yet. Type >secret in an ACP tab or add one below.")
+                        .text_xs()
+                        .text_color(move || color(theme::current().vars.fg_muted).opacity(0.7))
+                        .into_element(),
+                );
+            }
+            let mut rows = view().gap_1();
+            for meta in list {
+                let id_copy = meta.id.clone();
+                let id_paste = meta.id.clone();
+                let id_del = meta.id.clone();
+                let name_lbl = meta.name.clone();
+                let name_del = meta.name.clone();
+                let kind_badge = meta.kind.badge();
+                rows = rows.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .py(px(2.0))
+                        .child(text("🔒").text_xs())
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(name_lbl)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .text_color(move || color(theme::current().vars.fg)),
+                                )
+                                .child(
+                                    text(kind_badge)
+                                        .text_size(px(10.0))
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(move || color(theme::current().vars.fg).opacity(0.08))
+                                        .text_color(move || color(theme::current().vars.fg_muted)),
+                                )
+                                .child(
+                                    text("••••••••")
+                                        .text_xs()
+                                        .text_color(move || color(theme::current().vars.fg_muted).opacity(0.6)),
+                                ),
+                        )
+                        .child(button("Copy", move || {
+                            if let Some(s) = secrets::get_by_id_or_name(&id_copy) {
+                                set_clipboard(s.value);
+                                status_msg.set(Some((format!("Copied `{}`", s.name), false)));
+                            }
+                        }))
+                        .child(button("Paste", move || {
+                            if let Some(s) = secrets::get_by_id_or_name(&id_paste) {
+                                let cwd = shell.directory_untracked();
+                                let tid = shell.key_terminal.get_untracked().or_else(|| {
+                                    shell.terms.with_untracked(|ts| {
+                                        ts.iter()
+                                            .find(|t| t.cwd == cwd)
+                                            .or_else(|| ts.first())
+                                            .map(|t| t.id)
+                                    })
+                                });
+                                if let Some(tid) = tid {
+                                    crate::state::pty_write(tid, &s.value);
+                                    status_msg.set(Some((format!("Pasted `{}` into terminal", s.name), false)));
+                                } else {
+                                    status_msg.set(Some(("No open terminal to paste into".into(), true)));
+                                }
+                            }
+                        }))
+                        .child(button("×", move || match secrets::delete(&id_del) {
+                            Ok(true) => status_msg.set(Some((format!("Removed `{name_del}`"), false))),
+                            Ok(false) => {}
+                            Err(e) => status_msg.set(Some((e.to_string(), true))),
+                        })),
+                );
+            }
+            Some(rows.into_element())
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    input()
+                        .value(move || name_draft.get())
+                        .on_change(move |t: &str| name_draft.set(t.to_owned()))
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("name (optional)")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .caret_color(move || color(theme::current().vars.accent))
+                        .text_xs()
+                        .font_family("Menlo")
+                        .w(px(140.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .bg(move || color(theme::current().vars.bg_widget))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border)),
+                )
+                .child(
+                    input()
+                        .value(move || val_draft.get())
+                        .on_change(move |t: &str| val_draft.set(t.to_owned()))
+                        .submit_behavior(SubmitBehavior::Submit)
+                        .on_submit({
+                            let add = add_secret;
+                            move |_: &str| add()
+                        })
+                        .auto_correct(false)
+                        .auto_capitalize(AutoCapitalize::None)
+                        .placeholder("secret value or SSH key")
+                        .placeholder_color(move || color(theme::current().vars.fg_muted))
+                        .text_color(move || color(theme::current().vars.fg))
+                        .caret_color(move || color(theme::current().vars.accent))
+                        .text_xs()
+                        .font_family("Menlo")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .bg(move || color(theme::current().vars.bg_widget))
+                        .border_1()
+                        .border_color(move || color(theme::current().vars.border)),
+                )
+                .child(button("Save", add_secret)),
+        )
+        .child(dynamic(move || {
+            let (msg, is_err) = status_msg.get()?;
+            Some(
+                text(msg)
+                    .text_xs()
+                    .text_color(if is_err { rgb(0xf87171) } else { rgb(0x98c379) }),
+            )
+        }))
+}
+
 fn theme_picker() -> impl IntoElement {
     let mut grid = view().flex_row().flex_wrap().gap(px(6.0)).mt_2().max_w(px(448.0));
     for item in theme::available() {

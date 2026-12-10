@@ -57,6 +57,254 @@ pub(super) fn thought_header_label(streaming: bool, expanded: bool, duration_ms:
     }
 }
 
+fn secret_action_btn(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
+    view()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(rgba(0xffffff0f))
+        .hover(|s| s.bg(rgba(0xffffff20)))
+        .cursor_pointer()
+        .on_press(on_press)
+        .child(
+            text(label.into())
+                .font_family(terminals::font_family())
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(muted()),
+        )
+}
+
+fn secret_thread_card(
+    args: String,
+    content: String,
+    max_w: f32,
+    secret_ctx: Option<(Shell, String)>,
+) -> View {
+    let parsed = crate::secrets::parse_redacted_body(&content);
+    let (lookup_key, kind) = match parsed {
+        Some((id, kind)) => (id, kind),
+        None => {
+            let k = if args.trim().is_empty() {
+                crate::secrets::SecretKind::Secret
+            } else {
+                crate::secrets::get_by_id_or_name(args.trim())
+                    .map_or(crate::secrets::SecretKind::Secret, |s| s.kind)
+            };
+            (args.trim().to_owned(), k)
+        }
+    };
+    let display_name = if !args.trim().is_empty() {
+        args.trim().to_owned()
+    } else {
+        kind.badge().to_owned()
+    };
+
+    let revealed = signal(false);
+    let feedback = signal(None::<(String, bool)>);
+
+    let header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .min_w(px(0.0))
+                .flex_1()
+                .child(text("🔒").text_size(px(11.0)).flex_shrink_0())
+                .child(
+                    text(display_name.clone())
+                        .font_family(terminals::font_family())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .number_of_lines(1)
+                        .text_color(warning()),
+                )
+                .child(
+                    text(kind.badge())
+                        .font_family(terminals::font_family())
+                        .text_size(px(9.5))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(0xffffff12))
+                        .text_color(muted()),
+                ),
+        )
+        .child(
+            text("Hidden from AI")
+                .font_family(terminals::font_family())
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(Hsla::from(warning()).opacity(0.18))
+                .text_color(warning())
+                .flex_shrink_0(),
+        );
+
+    let value_row = {
+        let key_for_peek = lookup_key.clone();
+        let name_for_peek = display_name.clone();
+        view().w_full().child(
+            text(move || {
+                if !revealed.get() {
+                    return "••••••••••••••••".to_owned();
+                }
+                crate::secrets::get_by_id_or_name(&key_for_peek)
+                    .or_else(|| crate::secrets::get_by_id_or_name(&name_for_peek))
+                    .map(|s| s.value)
+                    .unwrap_or_else(|| "(secret removed from vault)".to_owned())
+            })
+            .font_family(terminals::font_family())
+            .text_size(px(11.5))
+            .text_color(move || if revealed.get() { rgb(FG) } else { faint() }),
+        )
+    };
+
+    let mut card = view()
+        .max_w(px(max_w))
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(rgb(SEMANTIC_CARD_BG))
+        .border_1()
+        .border_color(Hsla::from(warning()).opacity(0.40))
+        .px(px(12.0))
+        .py(px(8.0))
+        .gap(px(6.0))
+        .child(header)
+        .child(value_row);
+
+    if let Some((shell, cwd)) = secret_ctx {
+        let lookup = move |key: &str, name: &str| {
+            crate::secrets::get_by_id_or_name(key)
+                .or_else(|| crate::secrets::get_by_id_or_name(name))
+                .ok_or_else(|| "Secret not found in vault".to_owned())
+        };
+
+        let mut actions = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+
+        // Copy
+        {
+            let k = lookup_key.clone();
+            let n = display_name.clone();
+            actions = actions.child(secret_action_btn("Copy", move || match lookup(&k, &n) {
+                Ok(s) => {
+                    set_clipboard(s.value);
+                    feedback.set(Some(("Copied to clipboard".into(), false)));
+                }
+                Err(e) => feedback.set(Some((e, true))),
+            }));
+        }
+
+        // Paste to active terminal in this workspace (or any open terminal)
+        {
+            let k = lookup_key.clone();
+            let n = display_name.clone();
+            let paste_cwd = cwd.clone();
+            actions = actions.child(secret_action_btn("Paste to Terminal", move || match lookup(&k, &n) {
+                Ok(s) => {
+                    let target_term = shell
+                        .key_terminal
+                        .get_untracked()
+                        .or_else(|| {
+                            shell
+                                .shown(&paste_cwd)
+                                .filter(|id| shell.terms.with_untracked(|ts| ts.iter().any(|t| t.id == *id)))
+                        })
+                        .or_else(|| {
+                            shell
+                                .terms
+                                .with_untracked(|ts| ts.iter().find(|t| t.cwd == paste_cwd).map(|t| t.id))
+                        });
+                    if let Some(tid) = target_term {
+                        crate::state::pty_write(tid, &s.value);
+                        feedback.set(Some(("Pasted into terminal".into(), false)));
+                    } else {
+                        feedback.set(Some(("No open terminal in this workspace".into(), true)));
+                    }
+                }
+                Err(e) => feedback.set(Some((e, true))),
+            }));
+        }
+
+        // Context-specific action: SSH install / ssh-add vs .env write
+        if kind == crate::secrets::SecretKind::SshPrivateKey {
+            let k1 = lookup_key.clone();
+            let n1 = display_name.clone();
+            actions = actions.child(secret_action_btn("Save to ~/.ssh/", move || match lookup(&k1, &n1) {
+                Ok(s) => match crate::secrets::install_ssh_key(&s, None) {
+                    Ok(msg) => feedback.set(Some((msg, false))),
+                    Err(e) => feedback.set(Some((e, true))),
+                },
+                Err(e) => feedback.set(Some((e, true))),
+            }));
+            let k2 = lookup_key.clone();
+            let n2 = display_name.clone();
+            actions = actions.child(secret_action_btn("ssh-add", move || match lookup(&k2, &n2) {
+                Ok(s) => match crate::secrets::load_into_ssh_agent(&s) {
+                    Ok(msg) => feedback.set(Some((msg, false))),
+                    Err(e) => feedback.set(Some((e, true))),
+                },
+                Err(e) => feedback.set(Some((e, true))),
+            }));
+        } else if !crate::acpd::is_remote_workspace_key(&cwd) {
+            let k = lookup_key.clone();
+            let n = display_name.clone();
+            let env_cwd = cwd.clone();
+            actions = actions.child(secret_action_btn("Add to .env", move || match lookup(&k, &n) {
+                Ok(s) => {
+                    let env_path = Path::new(&env_cwd).join(".env");
+                    match crate::secrets::write_to_env_file(&s, &env_path, None) {
+                        Ok(msg) => {
+                            shell.notify_file_modified(&env_cwd, &env_path.to_string_lossy());
+                            feedback.set(Some((msg, false)));
+                        }
+                        Err(e) => feedback.set(Some((e, true))),
+                    }
+                }
+                Err(e) => feedback.set(Some((e, true))),
+            }));
+        }
+
+        // Reveal / Hide toggle
+        actions = actions.child(
+            view()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgba(0xffffff0f))
+                .hover(|s| s.bg(rgba(0xffffff20)))
+                .cursor_pointer()
+                .on_press(move || revealed.update(|r| *r = !*r))
+                .child(
+                    text(move || if revealed.get() { "Hide" } else { "Reveal" })
+                        .font_family(terminals::font_family())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted()),
+                ),
+        );
+
+        card = card.child(actions).child(dynamic(move || {
+            let (msg, is_err) = feedback.get()?;
+            Some(
+                text(msg)
+                    .text_size(px(10.5))
+                    .text_color(if is_err { error_tone() } else { success() }),
+            )
+        }));
+    }
+
+    card
+}
+
 pub(super) fn semantic_text_card(
     tag: String,
     args: String,
@@ -66,7 +314,11 @@ pub(super) fn semantic_text_card(
     links: &[(String, String)],
     on_open_link: Option<&Rc<dyn Fn(String)>>,
     max_w: f32,
+    secret_ctx: Option<(Shell, String)>,
 ) -> View {
+    if crate::secrets::is_secret_tag(&tag) {
+        return secret_thread_card(args, content, max_w, secret_ctx);
+    }
     let mut header = view()
         .w_full()
         .flex_row()
@@ -122,6 +374,7 @@ pub(super) fn render_user_prompt_body(
     links: &[(String, String)],
     on_open_link: Option<&Rc<dyn Fn(String)>>,
     max_w: f32,
+    secret_ctx: Option<(Shell, String)>,
 ) -> AnyElement {
     let parts = parse_semantic_parts(body, false);
     let has_blocks = parts.iter().any(|p| matches!(p, ComposerPart::Block { .. }));
@@ -164,7 +417,17 @@ pub(super) fn render_user_prompt_body(
                 }
             }
             ComposerPart::Block { tag, args, content } => {
-                col = col.child(semantic_text_card(tag, args, content, font_size, None, links, on_open_link, max_w));
+                col = col.child(semantic_text_card(
+                    tag,
+                    args,
+                    content,
+                    font_size,
+                    None,
+                    links,
+                    on_open_link,
+                    max_w,
+                    secret_ctx.clone(),
+                ));
             }
         }
     }
@@ -332,6 +595,7 @@ pub(super) fn entry_row(
                     move || !body.with(String::is_empty),
                     move || {
                         let open_link = open_link.clone();
+                        let secret_cwd = cwd.clone();
                         dynamic(move || {
                             let t = body.get();
                             if t.is_empty() {
@@ -339,7 +603,14 @@ pub(super) fn entry_row(
                             }
                             let links = attachments.with(|list| link_tags_from_attachments(list));
                             let mw = user_bubble_max_w(shell);
-                            Some(render_user_prompt_body(&t, size(), &links, Some(&open_link), mw))
+                            Some(render_user_prompt_body(
+                                &t,
+                                size(),
+                                &links,
+                                Some(&open_link),
+                                mw,
+                                Some((shell, secret_cwd.clone())),
+                            ))
                         })
                     },
                 ))

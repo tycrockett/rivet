@@ -189,6 +189,7 @@ impl SemanticBlocksFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticBlockSource {
+    BuiltIn,
     Inline,
     File,
     Discovered { dir: PathBuf },
@@ -198,6 +199,7 @@ pub enum SemanticBlockSource {
 impl SemanticBlockSource {
     pub fn badge(&self) -> &'static str {
         match self {
+            Self::BuiltIn => "hidden from AI",
             Self::Inline => "prompt",
             Self::File => "file",
             Self::Discovered { .. } => "skill",
@@ -467,10 +469,30 @@ fn load_discovered_file(dir: &Path, file: &Path, fallback_tag: &str) -> Option<R
     })
 }
 
-/// Resolves all configured and auto-discovered semantic blocks (including disabled
-/// ones when `include_disabled` is true, e.g. for the Settings tab).
+/// Rivet's built-in semantic blocks (always available in the `>` picker).
+pub fn builtin_blocks() -> Vec<ResolvedSemanticBlock> {
+    vec![ResolvedSemanticBlock {
+        tag: crate::secrets::SECRET_TAG.to_owned(),
+        description: "Store a secret or SSH key locally in Rivet. The AI knows it exists and can apply it via useSecret, but never sees its value.".to_owned(),
+        placeholder: Some("Paste secret or SSH key (hidden from AI)…".to_owned()),
+        args_placeholder: Some("name (optional — e.g. STRIPE_KEY, or blank for SSH)".to_owned()),
+        prompt: None,
+        file: None,
+        source: SemanticBlockSource::BuiltIn,
+        enabled: true,
+        is_custom: false,
+    }]
+}
+
+/// Resolves all built-in, configured, and auto-discovered semantic blocks (including
+/// disabled ones when `include_disabled` is true, e.g. for the Settings tab).
 pub fn resolve_all(cwd: Option<&str>, include_disabled: bool) -> Vec<ResolvedSemanticBlock> {
-    resolve_from_config(&load_config(), cwd, include_disabled)
+    let mut blocks = resolve_from_config(&load_config(), cwd, include_disabled);
+    for builtin in builtin_blocks() {
+        blocks.retain(|b| !b.tag.eq_ignore_ascii_case(&builtin.tag));
+        blocks.insert(0, builtin);
+    }
+    blocks
 }
 
 pub fn resolve_from_config(

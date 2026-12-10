@@ -769,7 +769,40 @@ pub(super) fn agent_chip(agent_name: Signal<String>) -> View {
 
 /// Condenses a user prompt into a single-line snippet for the workspace strip chip.
 pub(super) fn prompt_preview(raw: &str) -> Option<String> {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let display = if raw.contains("</") && raw.contains("<secret") {
+        let parts = parse_semantic_parts(raw, false);
+        parts
+            .into_iter()
+            .filter_map(|p| match p {
+                ComposerPart::Text(t) => {
+                    let s = t.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                }
+                ComposerPart::Block { tag, args, .. } if crate::secrets::is_secret_tag(&tag) => {
+                    let label = args.trim();
+                    Some(if label.is_empty() {
+                        "🔒 secret".to_owned()
+                    } else {
+                        format!("🔒 {label}")
+                    })
+                }
+                ComposerPart::Block { tag, args, content } => {
+                    let body = content.trim();
+                    if !body.is_empty() {
+                        Some(body.to_owned())
+                    } else if !args.trim().is_empty() {
+                        Some(format!(">{tag} {}", args.trim()))
+                    } else {
+                        Some(format!(">{tag}"))
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        raw.to_owned()
+    };
+    let collapsed = display.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
     }
@@ -2124,6 +2157,7 @@ pub(super) fn composer_semantic_card(
                 .cloned()
         })
     });
+    let is_secret = computed(move || crate::secrets::is_secret_tag(&tag_sig.get()));
 
     // Tag input state
     let tag_sel = signal((0_usize, 0_usize));
@@ -2300,6 +2334,14 @@ pub(super) fn composer_semantic_card(
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(SEMANTIC_CARD_BG))
+        .border_1()
+        .border_color(move || {
+            if is_secret.get() {
+                Hsla::from(warning()).opacity(0.45)
+            } else {
+                rgba(0x00000000).into()
+            }
+        })
         .child(
             view()
                 .w_full()
@@ -2317,6 +2359,14 @@ pub(super) fn composer_semantic_card(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
+                        .child(when(
+                            move || is_secret.get(),
+                            || {
+                                text("🔒")
+                                    .text_size(px(11.0))
+                                    .flex_shrink_0()
+                            },
+                        ))
                         .child(
                             input()
                                 .element_ref(&tag_ref)
@@ -2423,7 +2473,13 @@ pub(super) fn composer_semantic_card(
                                 .auto_capitalize(AutoCapitalize::None)
                                 .placeholder("tag")
                                 .placeholder_color(rgba(0xffffff44))
-                                .text_color(move || Hsla::from(rgb(theme::current().vars.accent)))
+                                .text_color(move || {
+                                    if is_secret.get() {
+                                        Hsla::from(warning())
+                                    } else {
+                                        Hsla::from(rgb(theme::current().vars.accent))
+                                    }
+                                })
                                 .caret_color(move || if prompt_nav.get().is_some() { rgba(0xffffff00) } else { rgb(FG) })
                                 .selection_color(rgba(0xffffff40))
                                 .font_family(terminals::font_family())
@@ -2435,20 +2491,34 @@ pub(super) fn composer_semantic_card(
                         )
                         .child(dynamic(move || {
                             let skill = matched_skill.get()?;
+                            let secret_badge = skill.source == crate::semantic_blocks::SemanticBlockSource::BuiltIn
+                                && crate::secrets::is_secret_tag(&skill.tag);
                             let badge = skill.source.badge();
                             let desc = skill.description.clone();
                             let mut pill = view()
                                 .flex_shrink_0()
                                 .rounded_full()
-                                .px(px(5.0))
+                                .px(px(6.0))
                                 .py(px(1.0))
-                                .bg(move || Hsla::from(rgb(theme::current().vars.accent)).opacity(0.18))
+                                .bg(move || {
+                                    if secret_badge {
+                                        Hsla::from(warning()).opacity(0.20)
+                                    } else {
+                                        Hsla::from(rgb(theme::current().vars.accent)).opacity(0.18)
+                                    }
+                                })
                                 .child(
                                     text(badge)
                                         .font_family(terminals::font_family())
                                         .text_size(px(9.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                        .text_color(move || {
+                                            if secret_badge {
+                                                Hsla::from(warning())
+                                            } else {
+                                                Hsla::from(rgb(theme::current().vars.accent))
+                                            }
+                                        }),
                                 );
                             if !desc.is_empty() {
                                 pill = pill.tooltip(
@@ -2785,6 +2855,44 @@ pub(super) fn composer_semantic_card(
                         .h(move || px(height.get())),
                 ),
         )
+        .child(when(
+            move || is_secret.get(),
+            move || {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .bg(Hsla::from(warning()).opacity(0.08))
+                    .border_t_1()
+                    .border_color(Hsla::from(warning()).opacity(0.20))
+                    .child(
+                        text("AI will know this secret exists, but will never see its value.")
+                            .text_size(px(10.5))
+                            .text_color(warning()),
+                    )
+                    .child(dynamic(move || {
+                        let raw = content.get();
+                        if raw.trim().is_empty() {
+                            return None;
+                        }
+                        let kind = crate::secrets::detect_kind(&raw);
+                        Some(
+                            text(kind.badge())
+                                .font_family(terminals::font_family())
+                                .text_size(px(9.5))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(Hsla::from(warning()).opacity(0.16))
+                                .text_color(warning()),
+                        )
+                    }))
+            },
+        ))
         .into_element()
 }
 

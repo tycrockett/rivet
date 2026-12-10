@@ -485,10 +485,11 @@ pub(super) fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, at
         AgentStatus::Permission => return Err("Agent session is waiting on a permission prompt".into()),
         AgentStatus::Exited => return Err("Agent session has exited".into()),
     }
-    let display_text = text.trim().to_owned();
-    if display_text.is_empty() && attachments.is_empty() {
+    let raw_text = text.trim();
+    if raw_text.is_empty() && attachments.is_empty() {
         return Err("Prompt text is empty".into());
     }
+    let display_text = redact_secrets_in_prompt(raw_text)?;
     let client = live.client().ok_or_else(|| "Agent connection unavailable".to_owned())?;
     let blocks = build_prompt_blocks_for_cwd(&display_text, &attachments, Some(&live.cwd));
     let attachments_json = serialize_attachments(&attachments);

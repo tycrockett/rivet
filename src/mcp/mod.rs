@@ -23,6 +23,7 @@ pub mod config;
 mod editor;
 mod notes;
 mod remote;
+mod secrets;
 mod terminals;
 mod web;
 mod workspace;
@@ -109,7 +110,10 @@ async fn dispatch(shell: Shell, caller: Caller, name: &str, args: &Value) -> Too
     if let Some(r) = editor::call(shell, name, args).await {
         return r;
     }
-    if let Some(r) = notes::call(shell, caller, name, args).await {
+    if let Some(r) = notes::call(shell, caller.clone(), name, args).await {
+        return r;
+    }
+    if let Some(r) = secrets::call(shell, caller, name, args).await {
         return r;
     }
     if let Some(r) = remote::call(shell, name, args).await {
