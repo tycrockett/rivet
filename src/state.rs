@@ -1380,18 +1380,21 @@ impl Shell {
         let Some(cwd) = self.cwd_of(id) else {
             return;
         };
+        let here = cwd == self.directory_untracked();
         self.columns.update(|c| {
             if let Some(cols) = c.get_mut(&cwd) {
                 cols.show(id);
             }
         });
-        self.focus_pending.set(true);
+        if here {
+            self.focus_pending.set(true);
+        }
     }
 
-    /// Makes column `group` of the current workspace active, its terminal
-    /// taking the keys.
-    pub fn focus_column(&self, group: u64) {
-        self.focus_pending.set(true);
+    /// Makes column `group` of the current workspace active without requesting
+    /// a keyboard focus transfer (used when a view inside the column already
+    /// received native focus).
+    pub fn set_active_column(&self, group: u64) {
         let dir = self.directory_untracked();
         if self.columns.with_untracked(|c| c.get(&dir).map(|c| c.active_group)) == Some(group) {
             return;
@@ -1401,6 +1404,13 @@ impl Shell {
                 cols.active_group = group;
             }
         });
+    }
+
+    /// Makes column `group` of the current workspace active, its terminal
+    /// taking the keys.
+    pub fn focus_column(&self, group: u64) {
+        self.focus_pending.set(true);
+        self.set_active_column(group);
     }
 
     /// A pane action on the current workspace's columns (`paneActionAtom`).

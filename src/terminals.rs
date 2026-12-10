@@ -255,11 +255,7 @@ fn column(
     cleanup(move || COLUMN_VIEWS.with(|c| c.borrow_mut().retain(|(k, ..)| *k != key)));
     let column = view()
         .flex_1()
-        .on_press_down(move |_: &PressEvent| shell.focus_column(group))
-        // A terminal takes the press itself (to focus its input), so the
-        // press never reaches the column; a mouse release over anything
-        // inside it does.
-        .on_mouse_up(move |_: &MouseEvent| shell.focus_column(group));
+        .on_press_down(move |_: &PressEvent| shell.focus_column(group));
     hints::hint(column, "editor-column", Opts { center: true, ..Opts::default() }, None, move || shell.focus_column(group))
         .child(
             view()
@@ -542,7 +538,10 @@ pub fn TermView(props: TermViewProps) -> impl IntoElement {
         }
     };
     let focus_ref = element_ref();
-    focus_ref.on_focus_in(move || shell.key_terminal.set(Some(id)));
+    focus_ref.on_focus_in(move || {
+        shell.key_terminal.set(Some(id));
+        shell.set_active_column(group);
+    });
     focus_ref.on_focus_out(release);
     cleanup(release);
     // The active column's terminal takes the keys when it shows, when its
