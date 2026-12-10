@@ -39,6 +39,13 @@ impl AcpClient {
         matches!(self.inner, ClientInner::Daemon(_))
     }
 
+    pub fn host(&self) -> crate::acpd::HostTarget {
+        match &self.inner {
+            ClientInner::Local(_) => crate::acpd::HostTarget::Local,
+            ClientInner::Daemon(d) => d.host().clone(),
+        }
+    }
+
     /// Whether the underlying harness supports non-destructive mid-turn steering
     /// (`_session/steering` in ACP or `steer` in `rho --mode rpc`).
     pub fn supports_steering(&self) -> bool {
@@ -108,8 +115,35 @@ impl AcpClient {
         mcp_servers: Vec<McpServerConfig>,
         start_mode: SessionStartMode,
     ) -> Result<(Arc<Self>, EventReceiver), String> {
-        let (handle, rx) =
-            crate::acpd::DaemonHandle::spawn_with_mode(cwd, program, args, command, mcp_servers, start_mode)?;
+        Self::spawn_daemon_on_target(
+            &crate::acpd::HostTarget::Local,
+            cwd,
+            program,
+            args,
+            command,
+            mcp_servers,
+            start_mode,
+        )
+    }
+
+    pub fn spawn_daemon_on_target(
+        target: &crate::acpd::HostTarget,
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        mcp_servers: Vec<McpServerConfig>,
+        start_mode: SessionStartMode,
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
+        let (handle, rx) = crate::acpd::DaemonHandle::spawn_on_target(
+            target,
+            cwd,
+            program,
+            args,
+            command,
+            mcp_servers,
+            start_mode,
+        )?;
         Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), rx))
     }
 
@@ -117,7 +151,15 @@ impl AcpClient {
     pub fn attach_daemon(
         daemon_id: &str,
     ) -> Result<(Arc<Self>, crate::acpd::AttachedSession, EventReceiver), String> {
-        let (handle, snapshot, rx) = crate::acpd::DaemonHandle::attach(daemon_id)?;
+        Self::attach_daemon_on_target(&crate::acpd::HostTarget::Local, daemon_id)
+    }
+
+    /// Reattaches to a live session hosted inside `acpd` on `target`.
+    pub fn attach_daemon_on_target(
+        target: &crate::acpd::HostTarget,
+        daemon_id: &str,
+    ) -> Result<(Arc<Self>, crate::acpd::AttachedSession, EventReceiver), String> {
+        let (handle, snapshot, rx) = crate::acpd::DaemonHandle::attach_on_target(target, daemon_id)?;
         Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), snapshot, rx))
     }
 
@@ -244,7 +286,15 @@ impl AcpClient {
         }
     }
 
-    /// Explicitly terminates the ACP subprocess (called when closing a tab).
+    /// Detaches from a daemon-backed session without terminating the agent.
+    pub fn detach(&self) {
+        if let ClientInner::Daemon(d) = &self.inner {
+            d.detach();
+        }
+    }
+
+    /// Explicitly terminates the ACP subprocess (called when closing a local tab
+    /// or explicitly killing a remote session).
     pub fn close(&self) {
         match &self.inner {
             ClientInner::Local(c) => c.close(),

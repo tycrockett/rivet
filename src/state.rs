@@ -161,6 +161,18 @@ pub struct AgentTab {
     pub prompt: Option<String>,
 }
 
+impl AgentTab {
+    /// Returns true if this agent tab is attached to a remote host (`remote://...`).
+    pub fn is_remote(&self) -> bool {
+        crate::acpd::is_remote_workspace_key(&self.cwd)
+    }
+
+    /// Returns the SSH host name if this tab is remote.
+    pub fn remote_host(&self) -> Option<&str> {
+        crate::acpd::parse_remote_workspace_key(&self.cwd).map(|(host, _)| host)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Shell {
     pub settings: Signal<Settings>,
@@ -611,6 +623,7 @@ mod saved {
         let agents: HashMap<u64, super::AgentTab> = shell.agents.with(|a| a.iter().map(|a| (a.id, a.clone())).collect());
         let mut workspaces: Vec<Workspace> = shell.columns.with(|all| {
             all.iter()
+                .filter(|(cwd, _)| !crate::acpd::is_remote_workspace_key(cwd))
                 .filter_map(|(cwd, cols)| {
                     let mut columns = Vec::new();
                     let mut active_column = 0;
@@ -763,16 +776,37 @@ pub fn shell() -> Shell {
 
 impl Shell {
     pub fn directory(&self) -> String {
+        if let Some(remote_key) = crate::remote::try_remote_state().and_then(|r| r.active_remote.get()) {
+            return remote_key;
+        }
         self.settings.with(|s| s.directory.clone())
+    }
+
+    pub fn select_remote_workspace(&self, workspace_key: String) {
+        if let Some(remote) = crate::remote::try_remote_state() {
+            remote.active_remote.set(Some(workspace_key));
+        }
+    }
+
+    pub fn clear_remote_workspace(&self) {
+        if let Some(remote) = crate::remote::try_remote_state() {
+            if remote.active_remote.with_untracked(Option::is_some) {
+                remote.active_remote.set(None);
+            }
+        }
     }
 
     /// Replaces the settings and writes them to disk.
     pub fn set_settings(&self, mut next: Settings) {
+        let dir_changed = self.settings.with_untracked(|s| s.directory != next.directory);
         next.assign_group_ids();
         if let Err(e) = settings::save(&next) {
             eprintln!("rivet: could not save settings: {e}");
         }
         self.settings.set(next);
+        if dir_changed {
+            self.clear_remote_workspace();
+        }
     }
 
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
@@ -782,6 +816,7 @@ impl Shell {
     }
 
     pub fn set_directory(&self, path: String) {
+        self.clear_remote_workspace();
         self.update_settings(|s| s.directory = path.clone());
         self.refresh_status(path);
     }
@@ -789,6 +824,9 @@ impl Shell {
     /// Reads `path`'s git state off the engine thread (it refreshes on
     /// a directory change and after each command, without polling).
     pub fn refresh_status(&self, path: String) {
+        if crate::acpd::is_remote_workspace_key(&path) {
+            return;
+        }
         let statuses = self.statuses;
         spawn(async move {
             let key = path.clone();
@@ -807,6 +845,9 @@ impl Shell {
     /// fetch `path`'s pull request right away (even if the branch name did not
     /// change or no local upstream is configured yet).
     pub fn refresh_pr(&self, path: String) {
+        if crate::acpd::is_remote_workspace_key(&path) {
+            return;
+        }
         let statuses = self.statuses;
         let pr_refresh = self.pr_refresh;
         spawn_root(async move {
@@ -1272,9 +1313,118 @@ impl Shell {
         })
     }
 
-    /// Closes a tab (`closeTabAtom`): a terminal's shell is killed, a
-    /// file's, web page's, the Changes or the Settings tab dropped.
+    /// Spawns a new ACP agent session on a remote host's `acceptRemote: true` workspace tab
+    /// asynchronously and opens it in the remote workspace's columns.
+    pub fn open_remote_agent(
+        &self,
+        target: crate::acpd::HostTarget,
+        remote_cwd: String,
+        label: String,
+    ) -> u64 {
+        let workspace_key = target.workspace_key(&remote_cwd);
+        let id = next_id();
+        self.agents.update(|a| {
+            a.push(AgentTab {
+                id,
+                cwd: workspace_key.clone(),
+                program: String::new(),
+                args: Vec::new(),
+                label,
+                command: String::new(),
+                status: AgentStatus::Starting,
+                session_id: None,
+                daemon_session_id: None,
+                model: None,
+                prompt: None,
+            })
+        });
+        let new_column = self.opens_new_column();
+        self.columns
+            .update(|c| c.entry(workspace_key.clone()).or_default().add(id, new_column));
+        self.select_remote_workspace(workspace_key.clone());
+        self.focus_pending.set(true);
+        crate::agent_tab::start_remote(*self, id, workspace_key, target, remote_cwd);
+        id
+    }
+
+    /// Finds an already-open local tab attached to remote `(workspace_key, daemon_id)`.
+    pub fn find_attached_remote_agent(&self, workspace_key: &str, daemon_id: &str) -> Option<u64> {
+        self.agents.with_untracked(|a| {
+            a.iter()
+                .find(|t| t.cwd == workspace_key && t.daemon_session_id.as_deref() == Some(daemon_id))
+                .map(|t| t.id)
+        })
+    }
+
+    /// Adopts a remote `acpd` session whose attach handshake already completed off-thread.
+    pub fn adopt_attached_remote_agent(
+        &self,
+        workspace_key: String,
+        client: std::sync::Arc<crate::acp::AcpClient>,
+        snapshot: crate::acpd::AttachedSession,
+        rx: crate::acp::EventReceiver,
+        fallback_label: String,
+    ) -> u64 {
+        if let Some(existing) = self.find_attached_remote_agent(&workspace_key, &snapshot.daemon_id) {
+            client.detach();
+            self.select_remote_workspace(workspace_key);
+            self.show(existing);
+            return existing;
+        }
+        let id = next_id();
+        let label = snapshot
+            .title
+            .clone()
+            .or_else(|| snapshot.agent_name.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or(fallback_label);
+        self.agents.update(|a| {
+            a.push(AgentTab {
+                id,
+                cwd: workspace_key.clone(),
+                program: snapshot.program.clone(),
+                args: snapshot.args.clone(),
+                label,
+                command: snapshot.command.clone(),
+                status: AgentStatus::Starting,
+                session_id: snapshot.acp_session_id.clone(),
+                daemon_session_id: Some(snapshot.daemon_id.clone()),
+                model: snapshot.model.clone(),
+                prompt: None,
+            })
+        });
+        let new_column = self.opens_new_column();
+        self.columns
+            .update(|c| c.entry(workspace_key.clone()).or_default().add(id, new_column));
+        self.select_remote_workspace(workspace_key.clone());
+        self.focus_pending.set(true);
+        crate::agent_tab::attach_with_workspace_key(*self, id, workspace_key, client, snapshot, rx);
+        id
+    }
+
+    /// Closes a tab (`closeTabAtom`): a terminal's shell is killed, a local ACP
+    /// session is killed, a **remote** ACP session is **detached** (left running
+    /// on the remote host), and files/web/Changes/Settings tabs are dropped.
     pub fn close_tab(&self, id: u64) {
+        let is_remote_agent = self.agent(id).is_some_and(|a| a.is_remote());
+        self.remove_tab_entry(id);
+        if let Some(live) = PTYS.with(|p| p.borrow_mut().remove(&id)) {
+            live.pty.kill();
+        }
+        if is_remote_agent {
+            crate::agent_tab::detach(id);
+        } else {
+            crate::agent_tab::close(id);
+        }
+    }
+
+    /// Explicitly kills an ACP agent tab (including remote sessions) and closes its tab.
+    pub fn kill_agent_tab(&self, id: u64) {
+        self.remove_tab_entry(id);
+        crate::agent_tab::close(id);
+    }
+
+    fn remove_tab_entry(&self, id: u64) {
         if let Some(cwd) = self.cwd_of(id) {
             self.terms.update(|t| t.retain(|t| t.id != id));
             self.docs.update(|d| d.retain(|d| d.id != id));
@@ -1290,10 +1440,6 @@ impl Shell {
                 }
             });
         }
-        if let Some(live) = PTYS.with(|p| p.borrow_mut().remove(&id)) {
-            live.pty.kill();
-        }
-        crate::agent_tab::close(id);
     }
 
     /// The workspace holding tab `id`.
@@ -1448,6 +1594,9 @@ impl Shell {
     }
 
     pub fn directory_untracked(&self) -> String {
+        if let Some(remote_key) = crate::remote::try_remote_state().and_then(|r| r.active_remote.get_untracked()) {
+            return remote_key;
+        }
         self.settings.with_untracked(|s| s.directory.clone())
     }
 

@@ -119,10 +119,12 @@ pub fn terminals() -> impl IntoElement {
         current(shell);
         layer.measure();
     });
-    // A workspace with no tabs keeps the palette open, to go somewhere or
-    // start something: closing it opens it again.
+    // A local workspace with no tabs keeps the palette open, to go somewhere or
+    // start something: closing it opens it again. Remote workspaces show their
+    // own empty-state launcher instead.
     effect(move || {
-        if layout.with(Vec::is_empty) && hub.palette.with(Option::is_none) {
+        let is_remote = crate::acpd::is_remote_workspace_key(&shell.directory());
+        if !is_remote && layout.with(Vec::is_empty) && hub.palette.with(Option::is_none) {
             untracked(|| hub.toggle_palette());
         }
     });
@@ -165,9 +167,95 @@ pub fn terminals() -> impl IntoElement {
                         .child(column(shell, hub, id, joins, bar, layer))
                 })),
         )
-        // A workspace with no tabs shows nothing here but the palette beside
-        // it; with the tab rows gone, the blank space moves the window.
-        .child(when(move || layout.with(Vec::is_empty), || view().absolute().inset_0().window_drag(true)))
+        // A workspace with no tabs shows nothing here (for local, the palette stays
+        // open beside it; for remote, show a clean empty-state ACP launcher).
+        .child(when(move || layout.with(Vec::is_empty), move || {
+            dynamic(move || {
+                let dir = shell.directory();
+                if let Some((host, remote_path)) = crate::acpd::parse_remote_workspace_key(&dir) {
+                    let host = host.to_owned();
+                    let remote_path = remote_path.to_owned();
+                    let host_for_btn = host.clone();
+                    let path_for_btn = remote_path.clone();
+                    let tab_name = crate::settings::tab_name_for(&remote_path);
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .window_drag(true)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .p_6()
+                                .rounded(px(12.0))
+                                .bg(move || color(theme::current().vars.bg_surface))
+                                .border_1()
+                                .border_color(move || color(theme::current().vars.fg).opacity(0.09))
+                                .gap_3()
+                                .items_center()
+                                .max_w(px(420.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            text(host.clone())
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .bg(move || color(theme::current().vars.accent).opacity(0.18))
+                                                .text_color(move || color(theme::current().vars.accent)),
+                                        )
+                                        .child(
+                                            text(tab_name.clone())
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || color(theme::current().vars.fg)),
+                                        ),
+                                )
+                                .child(
+                                    text(remote_path.clone())
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(move || color(theme::current().vars.fg_muted)),
+                                )
+                                .child(
+                                    text("No attached ACP sessions yet. Pick a live session in the Remote sidebar or start a new one.")
+                                        .text_xs()
+                                        .text_center()
+                                        .text_color(move || color(theme::current().vars.fg_muted)),
+                                )
+                                .child(
+                                    view()
+                                        .px_3()
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(move || color(theme::current().vars.accent))
+                                        .hover(move |s| s.opacity(0.9))
+                                        .on_press(move || {
+                                            let remote_bin = crate::remote::RemoteState::find_machine(shell, &host_for_btn)
+                                                .and_then(|m| m.remote_bin);
+                                            let target = crate::acpd::HostTarget::ssh(host_for_btn.clone(), remote_bin);
+                                            let label = crate::settings::tab_name_for(&path_for_btn);
+                                            shell.open_remote_agent(target, path_for_btn.clone(), label);
+                                        })
+                                        .child(
+                                            text("+ New ACP Session")
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || color(theme::current().xterm.background)),
+                                        ),
+                                ),
+                        )
+                        .into_element()
+                } else {
+                    view().absolute().inset_0().window_drag(true).into_element()
+                }
+            })
+        }))
         .child(layer.view(shell))
         .child(bar.view())
         .child(panes_overlay(shell))
@@ -354,6 +442,9 @@ fn column(
                         return Some(notes::strip(shell, id, Some(t.session_id), t.cwd));
                     }
                     let a = shell.agents.with_untracked(|ag| ag.iter().find(|a| a.id == id).cloned())?;
+                    if a.is_remote() {
+                        return None;
+                    }
                     Some(notes::strip(shell, id, None, a.cwd))
                 })),
         )
@@ -447,10 +538,18 @@ pub(crate) fn font_family() -> &'static str {
 }
 
 
-/// A new terminal in the current workspace's active column; a shell that
-/// cannot start says why in the palette.
+/// A new terminal in the current local workspace's active column, or a new ACP
+/// session when the active workspace is a remote tab.
 pub fn open_here(hub: Hub) {
-    if let Err(e) = hub.shell.open_terminal(hub.shell.directory()) {
+    let dir = hub.shell.directory_untracked();
+    if let Some((host, remote_path)) = crate::acpd::parse_remote_workspace_key(&dir) {
+        let remote_bin = crate::remote::RemoteState::find_machine(hub.shell, host).and_then(|m| m.remote_bin);
+        let target = crate::acpd::HostTarget::ssh(host.to_owned(), remote_bin);
+        let label = crate::settings::tab_name_for(remote_path);
+        hub.shell.open_remote_agent(target, remote_path.to_owned(), label);
+        return;
+    }
+    if let Err(e) = hub.shell.open_terminal(dir) {
         hub.post(HubEntry::Say { id: next_id(), from: "rivet".into(), text: e, error: true, to: None });
         if hub.palette.with_untracked(Option::is_none) {
             hub.toggle_palette();
@@ -459,12 +558,19 @@ pub fn open_here(hub: Hub) {
 }
 
 fn item_tab(shell: Shell, item: ReadSignal<TabItem>, shown: Memo<Option<u64>>) -> impl IntoElement {
-    let id = item.get_untracked().id();
+    use nsh_core::element::desktop::{MenuItem, popup_menu};
+
+    let initial = item.get_untracked();
+    let id = initial.id();
+    let remote_host = match &initial {
+        TabItem::Agent(a) => a.remote_host().map(str::to_owned),
+        _ => None,
+    };
     let selected = move || shown.get() == Some(id);
     // The cap is the tab's, the label shrinking inside it: a cap on the
     // label alone clips its text, but the tab is still laid out as wide as
     // the whole label, and the underline spans that empty width.
-    let tab = tab()
+    let mut tab = tab()
         .selected(selected)
         .on_press(move |_: &()| shell.show(id))
         .flex_row()
@@ -472,7 +578,31 @@ fn item_tab(shell: Shell, item: ReadSignal<TabItem>, shown: Memo<Option<u64>>) -
         .gap_2()
         .px_3()
         .py_1()
-        .max_w(px(260.0))
+        .max_w(px(280.0));
+    if let Some(host) = remote_host.clone() {
+        let host_for_menu = host.clone();
+        tab = tab
+            .on_context_menu(move |_: &ContextMenuEvent| {
+                let _ = popup_menu(vec![
+                    MenuItem::new(format!("Detach from {host_for_menu}")).on_select(move || shell.close_tab(id)),
+                    MenuItem::separator(),
+                    MenuItem::new("Kill Remote Session")
+                        .destructive(true)
+                        .on_select(move || shell.kill_agent_tab(id)),
+                ]);
+            })
+            .child(
+                text(host)
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(move || color(theme::current().vars.accent).opacity(0.18))
+                    .text_color(move || color(theme::current().vars.accent)),
+            );
+    }
+    let tab = tab
         .child(
             text(move || item.get().label())
                 .text_sm()

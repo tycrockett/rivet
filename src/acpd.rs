@@ -13,9 +13,9 @@
 //! socket.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{File, TryLockError},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -49,7 +49,7 @@ use crate::{
 /// Bumped when the wire changes. Clients accept daemons within
 /// `[MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION]` and never `SIGTERM` a
 /// daemon that still has live sessions.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u32 = 6;
 
 /// Per-client outbox queue bound in `acpd`: if a UI client stalls and fills this
@@ -433,6 +433,103 @@ pub struct SessionSummary {
     pub alive: bool,
 }
 
+/// Identifies which machine hosts an `acpd` daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostTarget {
+    #[default]
+    Local,
+    Ssh {
+        /// SSH host alias (from `~/.ssh/config`) or `user@host`.
+        host: String,
+        /// Optional explicit remote `rivet` binary path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_bin: Option<String>,
+    },
+}
+
+/// Synthetic workspace-key prefix used in `Shell::columns` and `AgentTab::cwd`
+/// so remote workspaces never collide with local filesystem paths.
+pub const REMOTE_WORKSPACE_PREFIX: &str = "remote://";
+
+impl HostTarget {
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    pub fn ssh(host: impl Into<String>, remote_bin: Option<String>) -> Self {
+        Self::Ssh {
+            host: host.into(),
+            remote_bin: remote_bin.filter(|b| !b.trim().is_empty()),
+        }
+    }
+
+    pub fn ssh_host(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Ssh { host, .. } => Some(host.as_str()),
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Local => "local",
+            Self::Ssh { host, .. } => host.as_str(),
+        }
+    }
+
+    /// Builds a stable workspace key for `Shell::columns` (`remote://<host><remote_path>`).
+    pub fn workspace_key(&self, remote_path: &str) -> String {
+        match self {
+            Self::Local => remote_path.to_owned(),
+            Self::Ssh { host, .. } => {
+                let norm = crate::settings::normalize_tab_path(remote_path);
+                let path_part = if norm.starts_with('/') { norm.to_owned() } else { format!("/{norm}") };
+                format!("{REMOTE_WORKSPACE_PREFIX}{host}{path_part}")
+            }
+        }
+    }
+}
+
+/// Returns true if `key` is a synthetic remote workspace key (`remote://...`).
+pub fn is_remote_workspace_key(key: &str) -> bool {
+    key.starts_with(REMOTE_WORKSPACE_PREFIX)
+}
+
+/// Parses `remote://<host>/<path>` back into `(host, "/<path>")`.
+pub fn parse_remote_workspace_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix(REMOTE_WORKSPACE_PREFIX)?;
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    let path = &rest[slash..];
+    (!host.is_empty() && !path.is_empty()).then_some((host, path))
+}
+
+/// One workspace tab on a remote machine that has opted in with `acceptRemote: true`,
+/// along with any ACP sessions currently tracked for that tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteTabSummary {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// Response to `list_remote_tabs`: the remote host's identity, opt-in tabs,
+/// and default ACP command so remote spawns can use the host's configured harness.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteHostSnapshot {
+    pub hostname: String,
+    #[serde(default)]
+    pub tabs: Vec<RemoteTabSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_acp_command: Option<String>,
+}
+
 /// Full atomic snapshot returned by `attach`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttachedSession {
@@ -685,11 +782,16 @@ impl SessionSlot {
 struct DaemonState {
     sessions: RwLock<HashMap<String, Arc<SessionSlot>>>,
     clients: RwLock<HashMap<u64, Outbox>>,
+    /// Client IDs that identified themselves as remote (`hello { remote: true }`),
+    /// subject to per-tab `acceptRemote` enforcement.
+    remote_clients: RwLock<HashSet<u64>>,
     next_session: AtomicU64,
     next_client: AtomicU64,
     /// Set by `"drain"` during a safe upgrade: daemon stops accepting new
     /// connections on the main socket and exits as soon as all live sessions finish.
     draining: AtomicBool,
+    #[cfg(test)]
+    test_settings: RwLock<Option<crate::settings::Settings>>,
 }
 
 type Shared = Arc<DaemonState>;
@@ -742,6 +844,26 @@ impl DaemonState {
         read_lock(&self.clients).get(&client).cloned()
     }
 
+    fn mark_remote_client(&self, client: u64) {
+        write_lock(&self.remote_clients).insert(client);
+    }
+
+    fn unmark_remote_client(&self, client: u64) {
+        write_lock(&self.remote_clients).remove(&client);
+    }
+
+    fn is_remote_client(&self, client: u64) -> bool {
+        read_lock(&self.remote_clients).contains(&client)
+    }
+
+    fn load_settings(&self) -> crate::settings::Settings {
+        #[cfg(test)]
+        if let Some(s) = read_lock(&self.test_settings).clone() {
+            return s;
+        }
+        crate::settings::load()
+    }
+
     fn send(&self, client: u64, frame: &Arc<Vec<u8>>) {
         if let Some(outbox) = self.client_outbox(client) {
             let _ = outbox.try_send(frame.clone());
@@ -789,19 +911,70 @@ impl DaemonState {
 pub static ENTRY: extern "C" fn(libc::c_int, *const *const libc::c_char) = enter;
 
 extern "C" fn enter(argc: libc::c_int, argv: *const *const libc::c_char) {
-    // SAFETY: `argv` holds `argc` NUL-terminated strings.
-    if argc < 2 || unsafe { std::ffi::CStr::from_ptr(*argv.add(1)) } != c"--acpd" {
+    if argc < 2 {
         return;
     }
-    // SAFETY: setting a signal's disposition touches no memory.
-    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-    std::process::exit(match run() {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("rivet: acp daemon: {e}");
-            1
+    // SAFETY: `argv` holds `argc` NUL-terminated strings.
+    let arg1 = unsafe { std::ffi::CStr::from_ptr(*argv.add(1)) };
+    if arg1 == c"--acpd" {
+        // SAFETY: setting a signal's disposition touches no memory.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        std::process::exit(match run() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("rivet: acp daemon: {e}");
+                1
+            }
+        });
+    }
+    if arg1 == c"--acpd-bridge" {
+        // SAFETY: setting a signal's disposition touches no memory.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        let no_start = argc >= 3 && unsafe { std::ffi::CStr::from_ptr(*argv.add(2)) } == c"--no-start";
+        std::process::exit(match run_bridge(no_start) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("rivet: acpd bridge: {e}");
+                1
+            }
+        });
+    }
+}
+
+/// Bridges raw framed bytes between `stdin`/`stdout` and the local `acpd.sock`
+/// so a remote Rivet instance can tunnel `acpd` directly over `ssh -T`.
+pub fn run_bridge(no_start: bool) -> io::Result<()> {
+    let stream = if no_start { UnixStream::connect(socket_path())? } else { dial()? };
+    let mut sock_read = stream.try_clone()?;
+    let mut sock_write = stream;
+    let stdin_thread = thread::Builder::new().name("acpd-bridge-in".into()).spawn(move || {
+        let stdin = io::stdin();
+        let mut locked_in = stdin.lock();
+        let _ = io::copy(&mut locked_in, &mut sock_write);
+        let _ = sock_write.shutdown(std::net::Shutdown::Write);
+    })?;
+    let stdout = io::stdout();
+    let mut locked_out = stdout.lock();
+    let _ = io::copy(&mut sock_read, &mut locked_out);
+    let _ = locked_out.flush();
+    let _ = sock_read.shutdown(std::net::Shutdown::Both);
+    drop(stdin_thread);
+    Ok(())
+}
+
+fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `gethostname` writes a NUL-terminated string into `buf`.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
         }
-    });
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "remote".to_owned())
 }
 
 /// Runs the ACP daemon until it idles out. Returns at once when another daemon
@@ -881,6 +1054,7 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
         handle(client, &msg, shared);
     }
     write_lock(&shared.clients).remove(&client);
+    shared.unmark_remote_client(client);
     for slot in shared.all_sessions() {
         let mut s = slot.lock();
         if s.subscribers.remove(&client).is_some() {
@@ -912,6 +1086,9 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
     let text = |k: &str| msg.get(k).and_then(Value::as_str);
     match text("type").unwrap_or_default() {
         "hello" => {
+            if msg.get("remote").and_then(Value::as_bool) == Some(true) {
+                shared.mark_remote_client(client);
+            }
             shared.reply(
                 client,
                 id,
@@ -921,10 +1098,15 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                     "pid": std::process::id(),
                     "alive": shared.alive(),
                     "draining": shared.draining.load(Ordering::Relaxed),
+                    "hostname": local_hostname(),
                 })),
             );
         }
         "drain" => {
+            if shared.is_remote_client(client) {
+                shared.reply(client, id, Err("remote clients cannot drain acpd".to_owned()));
+                return;
+            }
             let alive = shared.alive();
             let already = shared.draining.swap(true, Ordering::SeqCst);
             if !already {
@@ -936,20 +1118,85 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             }
             shared.reply(client, id, Ok(json!({ "draining": true, "alive": alive })));
         }
-        "list" => {
-            let mut sessions: Vec<SessionSummary> =
+        "list_remote_tabs" => {
+            let settings = shared.load_settings();
+            let mut all_sessions: Vec<SessionSummary> =
                 shared.all_sessions().into_iter().map(|slot| slot.lock().summary()).collect();
+            all_sessions.sort_by(|a, b| a.daemon_id.cmp(&b.daemon_id));
+            let tabs: Vec<RemoteTabSummary> = settings
+                .remote_eligible_tabs()
+                .into_iter()
+                .map(|(tab, pinned)| {
+                    let norm_tab = crate::settings::normalize_tab_path(&tab.path);
+                    let sessions = all_sessions
+                        .iter()
+                        .filter(|s| crate::settings::normalize_tab_path(&s.cwd) == norm_tab)
+                        .cloned()
+                        .collect();
+                    RemoteTabSummary {
+                        name: tab.name.clone(),
+                        path: tab.path.clone(),
+                        group: tab.group.clone(),
+                        pinned,
+                        sessions,
+                    }
+                })
+                .collect();
+            let default_acp_command = settings
+                .extra
+                .get(crate::acp::ACP_COMMAND_KEY)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let snapshot = RemoteHostSnapshot {
+                hostname: local_hostname(),
+                tabs,
+                default_acp_command,
+            };
+            shared.reply(client, id, Ok(json!({ "remote": snapshot })));
+        }
+        "list" => {
+            let is_remote = shared.is_remote_client(client);
+            let remote_settings = is_remote.then(|| shared.load_settings());
+            let mut sessions: Vec<SessionSummary> = shared
+                .all_sessions()
+                .into_iter()
+                .map(|slot| slot.lock().summary())
+                .filter(|s| remote_settings.as_ref().is_none_or(|cfg| cfg.accepts_remote(&s.cwd)))
+                .collect();
             sessions.sort_by(|a, b| a.daemon_id.cmp(&b.daemon_id));
             shared.reply(client, id, Ok(json!({ "sessions": sessions })));
         }
         "spawn" => {
             let cwd = text("cwd").unwrap_or_default().to_owned();
-            let program = text("program").unwrap_or_default().to_owned();
-            let args: Vec<String> = msg
+            let mut program = text("program").unwrap_or_default().to_owned();
+            let mut args: Vec<String> = msg
                 .get("args")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
-            let command = text("command").unwrap_or_default().to_owned();
+            let mut command = text("command").unwrap_or_default().to_owned();
+            if shared.is_remote_client(client) {
+                let remote_settings = shared.load_settings();
+                if !remote_settings.accepts_remote(&cwd) {
+                    shared.reply(
+                        client,
+                        id,
+                        Err(format!(
+                            "Workspace `{cwd}` does not exist on this machine or does not have Accept Remote enabled"
+                        )),
+                    );
+                    return;
+                }
+                if program.trim().is_empty() {
+                    let spec = crate::acp::parse_command_with_settings(&[], &remote_settings);
+                    program = spec.program;
+                    args = spec.args;
+                    if command.trim().is_empty() {
+                        command = spec.display;
+                    }
+                }
+            }
             let mut mcp_servers: Vec<McpServerConfig> = msg
                 .get("mcp_servers")
                 .filter(|v| !v.is_null())
@@ -982,6 +1229,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                     if let Some(tx) = shared.client_outbox(client) {
                         subscribers.insert(client, tx);
                     }
+                    let command_for_reply = command.clone();
                     let session = DaemonSession {
                         daemon_id: daemon_id.clone(),
                         cwd: cwd.clone(),
@@ -1026,6 +1274,8 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                             "daemon_id": daemon_id,
                             "resolved_harness": resolved_harness,
                             "supports_steering": supports_steering,
+                            "program": program,
+                            "command": command_for_reply,
                         })),
                     );
                     spawn_event_pump(shared.clone(), daemon_id, slot, rx);
@@ -1041,6 +1291,19 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                 shared.reply(client, id, Err(format!("no session {daemon_id}")));
                 return;
             };
+            if shared.is_remote_client(client) {
+                let session_cwd = slot.lock().cwd.clone();
+                if !shared.load_settings().accepts_remote(&session_cwd) {
+                    shared.reply(
+                        client,
+                        id,
+                        Err(format!(
+                            "Workspace `{session_cwd}` does not have Accept Remote enabled on this machine"
+                        )),
+                    );
+                    return;
+                }
+            }
             let outbox = shared.client_outbox(client);
             let status_for_log;
             let attach_err: Option<String>;
@@ -1099,6 +1362,21 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
         }
         "kill" => {
             let daemon_id = text("daemon_id").unwrap_or_default().to_owned();
+            if shared.is_remote_client(client) {
+                if let Some(slot) = shared.get_session(&daemon_id) {
+                    let session_cwd = slot.lock().cwd.clone();
+                    if !shared.load_settings().accepts_remote(&session_cwd) {
+                        shared.reply(
+                            client,
+                            id,
+                            Err(format!(
+                                "Workspace `{session_cwd}` does not have Accept Remote enabled on this machine"
+                            )),
+                        );
+                        return;
+                    }
+                }
+            }
             let removed_slot = write_lock(&shared.sessions).remove(&daemon_id);
             if let Some(slot) = removed_slot {
                 let (acp_client, status, other_subs) = {
@@ -1845,11 +2123,20 @@ struct Waiting {
 }
 
 struct Conn {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<Box<dyn Write + Send>>,
     next_id: AtomicU64,
     waiting: Mutex<HashMap<u64, Waiting>>,
     sessions: Mutex<HashMap<String, Vec<EventSender>>>,
     dead: AtomicBool,
+    cleanup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if let Some(cb) = self.cleanup.get_mut().ok().and_then(Option::take) {
+            cb();
+        }
+    }
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1858,13 +2145,33 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Conn {
     fn open(stream: UnixStream) -> io::Result<Arc<Conn>> {
-        let mut reader = stream.try_clone()?;
+        let reader = stream.try_clone()?;
+        let shutdown_stream = stream.try_clone()?;
+        let cleanup: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
+        });
+        Self::open_io(Box::new(reader), Box::new(stream), Some(cleanup))
+    }
+
+    fn shutdown(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        if let Some(cb) = locked(&self.cleanup).take() {
+            cb();
+        }
+    }
+
+    fn open_io(
+        mut reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        cleanup: Option<Box<dyn FnOnce() + Send>>,
+    ) -> io::Result<Arc<Conn>> {
         let conn = Arc::new(Conn {
-            writer: Mutex::new(stream),
+            writer: Mutex::new(writer),
             next_id: AtomicU64::new(0),
             waiting: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             dead: AtomicBool::new(false),
+            cleanup: Mutex::new(cleanup),
         });
         let c = conn.clone();
         thread::Builder::new().name("acp-client".into()).spawn(move || {
@@ -1879,6 +2186,9 @@ impl Conn {
                 for tx in views {
                     let _ = tx.try_send(AcpEvent::DaemonDisconnected);
                 }
+            }
+            if let Some(cb) = locked(&c.cleanup).take() {
+                cb();
             }
         })?;
         Ok(conn)
@@ -1924,7 +2234,9 @@ impl Conn {
         if self.dead.load(Ordering::SeqCst) {
             return;
         }
-        let _ = locked(&self.writer).write_all(&encode(msg));
+        let mut w = locked(&self.writer);
+        let _ = w.write_all(&encode(msg));
+        let _ = w.flush();
     }
 
     fn request(&self, mut msg: Value, output: Option<EventSender>) -> Result<Value, String> {
@@ -1935,7 +2247,11 @@ impl Conn {
         msg["id"] = id.into();
         let (reply, answer) = mpsc::channel();
         locked(&self.waiting).insert(id, Waiting { reply, output });
-        if let Err(e) = locked(&self.writer).write_all(&encode(&msg)) {
+        let write_res = {
+            let mut w = locked(&self.writer);
+            w.write_all(&encode(&msg)).and_then(|()| w.flush())
+        };
+        if let Err(e) = write_res {
             locked(&self.waiting).remove(&id);
             return Err(e.to_string());
         }
@@ -1948,16 +2264,64 @@ impl Conn {
     }
 }
 
-static CONN: Mutex<Option<Arc<Conn>>> = Mutex::new(None);
+static CONNS: LazyLock<Mutex<HashMap<HostTarget, Arc<Conn>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn conn() -> io::Result<Arc<Conn>> {
-    let mut slot = locked(&CONN);
-    if let Some(c) = slot.as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)) {
-        return Ok(c.clone());
+    conn_for(&HostTarget::Local)
+}
+
+fn conn_for(target: &HostTarget) -> io::Result<Arc<Conn>> {
+    if let Some(c) = locked(&CONNS)
+        .get(target)
+        .filter(|c| !c.dead.load(Ordering::SeqCst))
+        .cloned()
+    {
+        return Ok(c);
     }
-    let c = connect()?;
-    *slot = Some(c.clone());
-    Ok(c)
+    let fresh = match target {
+        HostTarget::Local => connect()?,
+        HostTarget::Ssh { host, remote_bin } => connect_ssh(host, remote_bin.as_deref())?,
+    };
+    let mut map = locked(&CONNS);
+    if let Some(existing) = map.get(target).filter(|c| !c.dead.load(Ordering::SeqCst)).cloned() {
+        return Ok(existing);
+    }
+    map.insert(target.clone(), fresh.clone());
+    Ok(fresh)
+}
+
+/// Drops any cached connection to `target` (e.g. when a user removes a remote
+/// machine or explicitly forces a fresh reconnect).
+pub fn disconnect_target(target: &HostTarget) {
+    if let Some(conn) = locked(&CONNS).remove(target) {
+        conn.shutdown();
+    }
+}
+
+fn connect_ssh(host: &str, remote_bin: Option<&str>) -> io::Result<Arc<Conn>> {
+    let crate::remote::SshBridge { reader, writer, cleanup, stderr } =
+        crate::remote::open_ssh_bridge(host, remote_bin)?;
+    let conn = Conn::open_io(reader, writer, Some(cleanup))?;
+    let hello = conn
+        .request(
+            json!({ "type": "hello", "version": PROTOCOL_VERSION, "remote": true }),
+            None,
+        )
+        .map_err(|e| {
+            let detail = crate::remote::read_stderr_tail(&stderr);
+            if detail.is_empty() {
+                io::Error::other(format!("SSH handshake with `{host}` failed: {e}"))
+            } else {
+                io::Error::other(format!("SSH handshake with `{host}` failed: {e} ({detail})"))
+            }
+        })?;
+    if decide_hello(&hello) != HelloDecision::Compatible {
+        let server_ver = hello["version"].as_u64().unwrap_or(0);
+        return Err(io::Error::other(format!(
+            "Remote rivet on `{host}` uses acpd protocol v{server_ver}, incompatible with local v{PROTOCOL_VERSION}"
+        )));
+    }
+    Ok(conn)
 }
 
 /// Evaluates a daemon `"hello"` response against this client's supported protocol
@@ -2091,6 +2455,7 @@ fn stop_daemon(pid: i32) {
 /// Dropping this handle leaves the agent running in `acpd`; only [`kill`] ends it.
 pub struct DaemonHandle {
     conn: Arc<Conn>,
+    host: HostTarget,
     daemon_id: String,
     resolved_harness: String,
     supports_steering: AtomicBool,
@@ -2106,8 +2471,20 @@ impl DaemonHandle {
         mcp_servers: Vec<McpServerConfig>,
         start_mode: SessionStartMode,
     ) -> Result<(Self, EventReceiver), String> {
-        let conn = conn().map_err(|e| format!("Could not reach acp daemon: {e}"))?;
-        Self::spawn_on_with_mode(conn, cwd, program, args, command, mcp_servers, start_mode)
+        Self::spawn_on_target(&HostTarget::Local, cwd, program, args, command, mcp_servers, start_mode)
+    }
+
+    pub fn spawn_on_target(
+        target: &HostTarget,
+        cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        mcp_servers: Vec<McpServerConfig>,
+        start_mode: SessionStartMode,
+    ) -> Result<(Self, EventReceiver), String> {
+        let conn = conn_for(target).map_err(|e| format!("Could not reach acp daemon ({}): {e}", target.display_name()))?;
+        Self::spawn_on_with_mode_for(conn, target.clone(), cwd, program, args, command, mcp_servers, start_mode)
     }
 
     #[cfg(test)]
@@ -2120,8 +2497,9 @@ impl DaemonHandle {
         mcp_servers: Vec<McpServerConfig>,
         resume_session: Option<String>,
     ) -> Result<(Self, EventReceiver), String> {
-        Self::spawn_on_with_mode(
+        Self::spawn_on_with_mode_for(
             conn,
+            HostTarget::Local,
             cwd,
             program,
             args,
@@ -2131,8 +2509,10 @@ impl DaemonHandle {
         )
     }
 
-    fn spawn_on_with_mode(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_on_with_mode_for(
         conn: Arc<Conn>,
+        host: HostTarget,
         cwd: &str,
         program: &str,
         args: &[String],
@@ -2160,6 +2540,7 @@ impl DaemonHandle {
         Ok((
             Self {
                 conn,
+                host,
                 daemon_id,
                 resolved_harness,
                 supports_steering: AtomicBool::new(supports_steering),
@@ -2170,12 +2551,28 @@ impl DaemonHandle {
     }
 
     pub fn attach(daemon_id: &str) -> Result<(Self, AttachedSession, EventReceiver), String> {
-        let conn = conn().map_err(|e| format!("Could not reach acp daemon: {e}"))?;
-        Self::attach_on(conn, daemon_id)
+        Self::attach_on_target(&HostTarget::Local, daemon_id)
     }
 
+    pub fn attach_on_target(
+        target: &HostTarget,
+        daemon_id: &str,
+    ) -> Result<(Self, AttachedSession, EventReceiver), String> {
+        let conn = conn_for(target).map_err(|e| format!("Could not reach acp daemon ({}): {e}", target.display_name()))?;
+        Self::attach_on_for(conn, target.clone(), daemon_id)
+    }
+
+    #[cfg(test)]
     fn attach_on(
         conn: Arc<Conn>,
+        daemon_id: &str,
+    ) -> Result<(Self, AttachedSession, EventReceiver), String> {
+        Self::attach_on_for(conn, HostTarget::Local, daemon_id)
+    }
+
+    fn attach_on_for(
+        conn: Arc<Conn>,
+        host: HostTarget,
         daemon_id: &str,
     ) -> Result<(Self, AttachedSession, EventReceiver), String> {
         let (tx, rx) = event_channel();
@@ -2184,12 +2581,17 @@ impl DaemonHandle {
             serde_json::from_value(reply["snapshot"].clone()).map_err(|e| format!("Invalid attach snapshot: {e}"))?;
         let handle = Self {
             conn,
+            host,
             daemon_id: snapshot.daemon_id.clone(),
             resolved_harness: snapshot.resolved_harness.clone(),
             supports_steering: AtomicBool::new(snapshot.supports_steering),
             killed: AtomicBool::new(false),
         };
         Ok((handle, snapshot, rx))
+    }
+
+    pub fn host(&self) -> &HostTarget {
+        &self.host
     }
 
     pub fn daemon_id(&self) -> &str {
@@ -2387,6 +2789,15 @@ impl DaemonHandle {
         }));
     }
 
+    /// Unsubscribes this client from the session while leaving the agent running
+    /// inside `acpd` (used when closing a remote tab locally).
+    pub fn detach(&self) {
+        self.conn.send(&json!({
+            "type": "detach",
+            "daemon_id": self.daemon_id,
+        }));
+    }
+
     /// Explicitly kills the ACP subprocess and forgets the session.
     pub fn kill(&self) {
         if self.killed.swap(true, Ordering::SeqCst) {
@@ -2412,6 +2823,15 @@ pub fn list_if_running() -> io::Result<Vec<SessionSummary>> {
 pub fn list() -> io::Result<Vec<SessionSummary>> {
     let reply = conn()?.request(json!({ "type": "list" }), None).map_err(io::Error::other)?;
     serde_json::from_value(reply["sessions"].clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Lists every workspace tab with `acceptRemote: true` on `target`, together
+/// with any live/exited ACP sessions running in those tabs.
+pub fn list_remote_tabs(target: &HostTarget) -> io::Result<RemoteHostSnapshot> {
+    let reply = conn_for(target)?
+        .request(json!({ "type": "list_remote_tabs" }), None)
+        .map_err(io::Error::other)?;
+    serde_json::from_value(reply["remote"].clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Forgets an exited session from `acpd`.
@@ -2511,7 +2931,7 @@ mod tests {
         // Simulate Rivet quitting: drop handle1 (no kill!) and close the socket.
         drop(rx1);
         drop(handle1);
-        let _ = locked(&conn1.writer).shutdown(std::net::Shutdown::Both);
+        conn1.shutdown();
         drop(conn1);
 
         // Wait for both turn 1 and the auto-dispatched queued turn 2 to complete while no UI is connected.
@@ -2619,7 +3039,7 @@ mod tests {
         // Disconnect BEFORE the permission request arrives.
         drop(rx1);
         drop(handle1);
-        let _ = locked(&conn1.writer).shutdown(std::net::Shutdown::Both);
+        conn1.shutdown();
         drop(conn1);
 
         // Wait until the daemon captures the pending permission request.
@@ -2823,7 +3243,7 @@ mod tests {
             .expect("send prompt");
         drop(rx1);
         drop(handle1);
-        let _ = locked(&conn1.writer).shutdown(std::net::Shutdown::Both);
+        conn1.shutdown();
         drop(conn1);
 
         // Wait longer than IDLE_ENV (1000ms) while no client is connected: daemon MUST stay
@@ -2847,7 +3267,7 @@ mod tests {
         // Kill the session and disconnect: now acpd should idle-exit cleanly!
         handle2.kill();
         drop(handle2);
-        let _ = locked(&conn2.writer).shutdown(std::net::Shutdown::Both);
+        conn2.shutdown();
         drop(conn2);
 
         let exit_deadline = Instant::now() + Duration::from_secs(5);
@@ -3585,7 +4005,7 @@ mod tests {
         assert!(matches!(next_ev(&mut rx), AcpEvent::Ready { .. }));
 
         // Force socket EOF on the client side; subscriber must immediately see DaemonDisconnected.
-        let _ = locked(&conn.writer).shutdown(std::net::Shutdown::Both);
+        conn.shutdown();
         assert_eq!(next_ev(&mut rx), AcpEvent::DaemonDisconnected);
 
         // Clean up daemon session.
@@ -3593,5 +4013,158 @@ mod tests {
             slot.lock().client.close();
         }
         let _ = server.join();
+    }
+
+    #[test]
+    fn host_target_workspace_key_round_trips() {
+        let target = HostTarget::ssh("ty@mac-mini.ts.net", None);
+        let key = target.workspace_key("/Users/ty/rivet/");
+        assert_eq!(key, "remote://ty@mac-mini.ts.net/Users/ty/rivet");
+        assert!(is_remote_workspace_key(&key));
+        assert_eq!(
+            parse_remote_workspace_key(&key),
+            Some(("ty@mac-mini.ts.net", "/Users/ty/rivet"))
+        );
+        assert!(!is_remote_workspace_key("/Users/ty/rivet"));
+        assert_eq!(parse_remote_workspace_key("/Users/ty/rivet"), None);
+    }
+
+    #[test]
+    fn remote_client_policy_enforces_accept_remote_tabs() {
+        let shared = Arc::new(DaemonState::default());
+        let allowed_dir = std::env::temp_dir().join(format!("rivet-acpd-remote-ok-{}", std::process::id()));
+        let private_dir = std::env::temp_dir().join(format!("rivet-acpd-remote-priv-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&allowed_dir);
+        let _ = std::fs::create_dir_all(&private_dir);
+        let allowed_str = allowed_dir.to_string_lossy().into_owned();
+        let private_str = private_dir.to_string_lossy().into_owned();
+
+        let mut allowed_tab = crate::settings::Tab::new("allowed", allowed_str.clone());
+        allowed_tab.accept_remote = true;
+        let private_tab = crate::settings::Tab::new("private", private_str.clone());
+        *write_lock(&shared.test_settings) = Some(crate::settings::Settings {
+            directory: allowed_str.clone(),
+            home: allowed_str.clone(),
+            tabs: vec![allowed_tab, private_tab],
+            pinned: Vec::new(),
+            groups: Vec::new(),
+            group_ids: Default::default(),
+            bookmarks: Default::default(),
+            commands: Default::default(),
+            extra: Default::default(),
+        });
+
+        let mock_script = r#"
+            while IFS= read -r line; do
+                case "$line" in
+                    *'"method":"initialize"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-remote"}}}'
+                        ;;
+                    *'"method":"session/new"'*)
+                        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_remote"}}'
+                        ;;
+                esac
+            done
+        "#;
+
+        // Local client spawns one session in the private tab.
+        let local_conn = connect_in_memory(&shared);
+        let (priv_handle, mut priv_rx) = DaemonHandle::spawn_on(
+            local_conn.clone(),
+            &private_str,
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "mock",
+            Vec::new(),
+            None,
+        )
+        .expect("local spawn in private tab");
+        assert!(matches!(next_ev(&mut priv_rx), AcpEvent::Ready { .. }));
+
+        // Remote client identifies with `remote: true`.
+        let remote_conn = connect_in_memory(&shared);
+        let hello = remote_conn
+            .request(json!({ "type": "hello", "version": PROTOCOL_VERSION, "remote": true }), None)
+            .expect("remote hello");
+        assert_eq!(hello["version"], PROTOCOL_VERSION);
+
+        // Remote client cannot drain the daemon.
+        let drain_err = remote_conn.request(json!({ "type": "drain" }), None).unwrap_err();
+        assert!(drain_err.contains("remote clients cannot drain"));
+
+        // Remote client cannot spawn in the private tab or an unknown directory.
+        let priv_spawn_err = DaemonHandle::spawn_on(
+            remote_conn.clone(),
+            &private_str,
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "mock",
+            Vec::new(),
+            None,
+        )
+        .err()
+        .expect("private spawn must fail");
+        assert!(priv_spawn_err.contains("Accept Remote"));
+
+        let unknown_spawn_err = DaemonHandle::spawn_on(
+            remote_conn.clone(),
+            "/tmp",
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "mock",
+            Vec::new(),
+            None,
+        )
+        .err()
+        .expect("unknown path spawn must fail");
+        assert!(unknown_spawn_err.contains("Accept Remote"));
+
+        // Remote client cannot attach to the private tab's session.
+        let priv_attach_err = DaemonHandle::attach_on(remote_conn.clone(), priv_handle.daemon_id())
+            .err()
+            .expect("private attach must fail");
+        assert!(priv_attach_err.contains("Accept Remote"));
+
+        // Remote client CAN spawn in the opt-in tab.
+        let (remote_handle, mut remote_rx) = DaemonHandle::spawn_on(
+            remote_conn.clone(),
+            &allowed_str,
+            "/bin/sh",
+            &["-c".into(), mock_script.into()],
+            "mock",
+            Vec::new(),
+            None,
+        )
+        .expect("remote spawn in acceptRemote tab");
+        assert!(matches!(next_ev(&mut remote_rx), AcpEvent::Ready { .. }));
+
+        // `list_remote_tabs` returns ONLY the opt-in tab with its live session.
+        let reply = remote_conn
+            .request(json!({ "type": "list_remote_tabs" }), None)
+            .expect("list_remote_tabs");
+        let snapshot: RemoteHostSnapshot = serde_json::from_value(reply["remote"].clone()).unwrap();
+        assert_eq!(snapshot.tabs.len(), 1);
+        assert_eq!(snapshot.tabs[0].name, "allowed");
+        assert_eq!(snapshot.tabs[0].sessions.len(), 1);
+        assert_eq!(snapshot.tabs[0].sessions[0].daemon_id, remote_handle.daemon_id());
+
+        // Remote `list` also hides the private tab's session.
+        let list_reply = remote_conn.request(json!({ "type": "list" }), None).expect("remote list");
+        let visible: Vec<SessionSummary> = serde_json::from_value(list_reply["sessions"].clone()).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].daemon_id, remote_handle.daemon_id());
+
+        // Detach leaves the remote session alive inside `acpd`.
+        remote_handle.detach();
+        thread::sleep(Duration::from_millis(50));
+        assert!(shared.get_session(remote_handle.daemon_id()).is_some());
+
+        // Cleanup.
+        remote_handle.kill();
+        priv_handle.kill();
+        remote_conn.shutdown();
+        local_conn.shutdown();
+        let _ = std::fs::remove_dir_all(&allowed_dir);
+        let _ = std::fs::remove_dir_all(&private_dir);
     }
 }

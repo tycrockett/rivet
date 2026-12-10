@@ -84,7 +84,9 @@ use self::thread::*;
 use self::todo::*;
 use self::tools::*;
 
-pub use self::events::{attach, attach_note, close, send_prompt, start_with_mode};
+pub use self::events::{
+    attach, attach_note, attach_with_workspace_key, close, detach, send_prompt, start_remote, start_with_mode,
+};
 pub use self::scroll::agent_view;
 pub(crate) use self::autocomplete::RIVET_COMMAND_PREFIX;
 

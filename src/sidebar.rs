@@ -230,7 +230,7 @@ fn status_color(status: &str, needs_input: bool) -> Hsla {
 
 /// An ACP agent tab's badge color, matching [`status_color`] for terminals
 /// running agents like `omp`.
-fn agent_status_color(status: AgentStatus) -> Hsla {
+pub(crate) fn agent_status_color(status: AgentStatus) -> Hsla {
     let hex = match status {
         AgentStatus::Permission => WAITING_CYAN,
         AgentStatus::Running => PULSE,
@@ -243,7 +243,7 @@ fn agent_status_color(status: AgentStatus) -> Hsla {
 
 /// Pulse-dot color around an ACP agent chip's badge while active or awaiting
 /// permission.
-fn agent_pulse_color(status: AgentStatus) -> Option<u32> {
+pub(crate) fn agent_pulse_color(status: AgentStatus) -> Option<u32> {
     match status {
         AgentStatus::Permission => Some(WAITING_CYAN),
         AgentStatus::Running => Some(PULSE),
@@ -253,7 +253,7 @@ fn agent_pulse_color(status: AgentStatus) -> Option<u32> {
 
 /// The 12pt square a terminal chip or a collapsed heading leads with, in
 /// `color`, with `glyph` cut out in the background color.
-fn badge(color: impl Fn() -> Hsla + 'static, glyph: &'static str) -> View {
+pub(crate) fn badge(color: impl Fn() -> Hsla + 'static, glyph: &'static str) -> View {
     view()
         .w(px(12.0))
         .h(px(12.0))
@@ -366,11 +366,17 @@ fn pulse_dots(color: u32) -> View {
 
 /// `badge`, ringed by [`pulse_dots`] of the color `pulse` gives while it
 /// gives one (the terminal is an agent, or waits for the user).
-fn pulsing(badge: View, pulse: impl Fn() -> Option<u32> + 'static) -> View {
+pub(crate) fn pulsing(badge: View, pulse: impl Fn() -> Option<u32> + 'static) -> View {
     // A memo: the dots are made again when they start, stop or change
     // color, not each time what `pulse` reads is written.
     let pulse = computed(pulse);
     badge.relative().child(dynamic(move || pulse.get().map(pulse_dots)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Local,
+    Remote,
 }
 
 /// The strip; it is drawn again when the settings change (a `cd`, a pin).
@@ -378,15 +384,29 @@ fn pulsing(badge: View, pulse: impl Fn() -> Option<u32> + 'static) -> View {
 pub fn sidebar() -> impl IntoElement {
     let shell = shell();
     let hub = hub::hub();
+    let active_tab = signal(SidebarTab::Local);
+    let remote_refreshed_once = std::rc::Rc::new(std::cell::Cell::new(false));
+    let switch_to_remote = {
+        let refreshed = remote_refreshed_once.clone();
+        move || {
+            active_tab.set(SidebarTab::Remote);
+            if !refreshed.replace(true) {
+                if let Some(remote) = crate::remote::try_remote_state() {
+                    remote.refresh_all(shell);
+                }
+            }
+        }
+    };
+
     // The terminal's background (the editor theme's); rounded like the terminal box on the side it faces.
     view()
         .flex_1()
         .bg(move || Hsla::from(rgb(crate::theme::current().xterm.background)))
         .rounded_r(px(12.0))
         .overflow_hidden()
-        // The hidden title bar's room: the traffic lights sit in it, and it
-        // moves the window. The ⌘0 cycle's dots sit right of the
-        // traffic lights.
+        // The hidden title bar's room: the traffic lights sit on the left,
+        // the ⌘0 cycle's dots sit right of them, and the Local/Remote icon
+        // switcher sits on the right edge of the side panel.
         .child(
             view()
                 .h(move || nsh_core::element::desktop::title_bar().top)
@@ -394,7 +414,9 @@ pub fn sidebar() -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .pl(move || px(nsh_core::element::desktop::title_bar().left.0 + 8.0))
-                .child(cycle_dots(shell)),
+                .pr_2()
+                .child(view().flex_1().flex_row().items_center().child(cycle_dots(shell)))
+                .child(sidebar_tab_bar(active_tab, switch_to_remote)),
         )
         // The list.
         .child({
@@ -405,13 +427,103 @@ pub fn sidebar() -> impl IntoElement {
             let live = Live::start(shell);
             // Rows scrolled out of the list get no ⌘⏎ label.
             let list = element_ref();
-            scroll().element_ref(&list).flex_1().child(view().py_2().child(dynamic(move || {
-                let s = shell.settings.get();
-                let c = shell.collapse.get();
-                chipped.with(|chipped| strip(hub, live, &s, &c, chipped, list))
-            })))
+            scroll().element_ref(&list).flex_1().child(dynamic(move || match active_tab.get() {
+                SidebarTab::Local => view()
+                    .py_2()
+                    .child(dynamic(move || {
+                        let s = shell.settings.get();
+                        let c = shell.collapse.get();
+                        chipped.with(|chipped| strip(hub, live, &s, &c, chipped, list))
+                    }))
+                    .into_element(),
+                SidebarTab::Remote => crate::remote_sidebar::remote_strip(shell).into_element(),
+            }))
         })
         .child(footer(shell))
+}
+
+fn sidebar_tab_bar(
+    active_tab: Signal<SidebarTab>,
+    on_remote: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    use nsh_core::element::ImageSrc;
+
+    let tab_btn = move |svg_markup: &'static str, tip: &'static str, which: SidebarTab, on_click: Box<dyn Fn()>| {
+        let is_active = move || active_tab.get() == which;
+        view()
+            .w(px(26.0))
+            .h(px(22.0))
+            .rounded(px(5.0))
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .window_drag(false)
+            .bg(move || {
+                if is_active() {
+                    card_tone(CARD_ACTIVE)
+                } else {
+                    Hsla::from(rgb(0x000000)).opacity(0.0)
+                }
+            })
+            .hover(move |s| {
+                s.bg(move || {
+                    if is_active() {
+                        card_tone(CARD_ACTIVE)
+                    } else {
+                        card_tone(CARD_REST)
+                    }
+                })
+            })
+            .tooltip(
+                view()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(move || Hsla::from(rgb(crate::theme::current().vars.border)))
+                    .bg(move || Hsla::from(rgb(crate::theme::current().vars.bg_widget)))
+                    .child(
+                        text(tip)
+                            .text_xs()
+                            .text_color(move || Hsla::from(rgb(crate::theme::current().vars.fg))),
+                    )
+                    .into_element(),
+            )
+            .on_press(move || on_click())
+            .child(
+                svg(ImageSrc::svg_markup(svg_markup))
+                    .w(px(13.0))
+                    .h(px(13.0))
+                    .text_color(move || {
+                        if is_active() {
+                            theme().sidebar_accent_foreground
+                        } else {
+                            theme().muted_foreground
+                        }
+                    }),
+            )
+    };
+
+    view()
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(move || card_tone(0.04))
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .window_drag(false)
+        .child(tab_btn(
+            crate::icons::LAPTOP_SVG,
+            "Local workspaces",
+            SidebarTab::Local,
+            Box::new(move || active_tab.set(SidebarTab::Local)),
+        ))
+        .child(tab_btn(
+            crate::icons::SERVER_SVG,
+            "Remote machines",
+            SidebarTab::Remote,
+            Box::new(on_remote),
+        ))
 }
 
 /// The ⌘0 cycle's dots (`CycleDots`): one per step, the accent one sliding
@@ -752,11 +864,11 @@ fn heading_text(label: impl Into<SharedString>) -> Text {
 
 /// How far a tab card is lightened from the strip's background: every card
 /// alike at rest (pinned and grouped too), lighter hovered, lightest active.
-const CARD_REST: f32 = 0.07;
-const CARD_HOVER: f32 = 0.11;
-const CARD_ACTIVE: f32 = 0.16;
+pub(crate) const CARD_REST: f32 = 0.07;
+pub(crate) const CARD_HOVER: f32 = 0.11;
+pub(crate) const CARD_ACTIVE: f32 = 0.16;
 
-fn card_tone(amount: f32) -> Hsla {
+pub(crate) fn card_tone(amount: f32) -> Hsla {
     rgb(crate::theme::lighten(crate::theme::current().xterm.background, amount)).into()
 }
 
@@ -770,7 +882,7 @@ fn row(hub: Hub, live: Live, tab: &Tab, number: Option<usize>, item: Item, list:
     let pinned = matches!(item, Item::Pinned(_));
     let active = {
         let path = path.clone();
-        move || shell.settings.with(|s| s.directory == path)
+        move || shell.directory() == path
     };
     let hovered = signal(false);
     let show_close = {
@@ -817,6 +929,18 @@ fn row(hub: Hub, live: Live, tab: &Tab, number: Option<usize>, item: Item, list:
                             move || if active() { theme().sidebar_accent_foreground } else { theme().sidebar_foreground }
                         }),
                 )
+                .when(tab.accept_remote, |v| {
+                    v.child(
+                        text("remote")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(move || Hsla::from(rgb(crate::theme::current().vars.accent)).opacity(0.18))
+                            .text_color(move || Hsla::from(rgb(crate::theme::current().vars.accent))),
+                    )
+                })
                 .child(port_pill(live, path.clone()))
                 .child(close_or_number(hub, path.clone(), number, show_close)),
         )
@@ -1170,9 +1294,17 @@ fn tab_menu(hub: Hub, path: String, pinned: bool) {
         }
     };
     let close_path = at.directory.clone();
+    let remote_path = at.directory.clone();
+    let accepts_remote = at.accepts_remote(&remote_path);
     let items = vec![
         MenuItem::new(if pinned { "Unpin" } else { "Pin" }).on_select(act(Action::Pin)),
         MenuItem::new("Hide").on_select(act(Action::Hide)),
+        MenuItem::new(if accepts_remote { "Disable Remote Access" } else { "Accept Remote" }).on_select(move || {
+            let p = remote_path.clone();
+            shell.update_settings(|s| {
+                s.set_tab_accept_remote(&p, !accepts_remote);
+            });
+        }),
         MenuItem::separator(),
         MenuItem::new("Move Up")
             .disabled(!workspace::is_available(&at, Action::MoveUp))
@@ -1366,6 +1498,9 @@ fn footer(shell: Shell) -> impl IntoElement {
         .child(
             text(move || {
                 let dir = shell.directory();
+                if let Some((host, remote_path)) = crate::acpd::parse_remote_workspace_key(&dir) {
+                    return format!("{host} · {remote_path}");
+                }
                 match shell.statuses.with(|m| m.get(&dir).cloned()) {
                     Some(s) => format!("{} · {}", s.branch, s.repo.unwrap_or_default()),
                     None => crate::paths::tilde(&dir),

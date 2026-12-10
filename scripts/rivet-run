@@ -11,6 +11,12 @@ set -uo pipefail
 repo=${RIVET_DIR:-$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")}
 cd "$repo" 2>/dev/null || { printf 'rivet: no repo at %s\n' "$repo" >&2; exit 1; }
 
+# Daemon / SSH bridge invocations: run the built release binary directly when
+# available so stdin/stdout stay clean and startup is instant.
+if [[ "${1:-}" == "--acpd-bridge" || "${1:-}" == "--acpd" || "${1:-}" == "--ptyd" ]] && [[ -x "$repo/target/release/rivet" ]]; then
+	exec "$repo/target/release/rivet" "$@"
+fi
+
 # Not on a terminal (piped, redirected): no display, just the command.
 [[ -t 1 && -t 2 ]] || exec cargo run --release -- "$@"
 

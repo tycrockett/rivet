@@ -24,8 +24,31 @@ pub struct Tab {
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub home: bool,
+    /// Opt-in flag allowing remote Rivet instances (over SSH) to view live ACP
+    /// sessions and spawn new ACP sessions in this workspace tab.
+    #[serde(default, rename = "acceptRemote", skip_serializing_if = "is_false")]
+    pub accept_remote: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// A remote machine reachable over SSH, saved in `settings.json` under `remotes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMachine {
+    /// SSH host alias (from `~/.ssh/config`) or `user@host`.
+    pub host: String,
+    /// Optional friendly display name shown in the Remote sidebar tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional path to the `rivet` binary on the remote machine.
+    #[serde(default, rename = "remoteBin", skip_serializing_if = "Option::is_none")]
+    pub remote_bin: Option<String>,
+}
+
+impl RemoteMachine {
+    pub fn display_name(&self) -> &str {
+        self.label.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&self.host)
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -41,6 +64,7 @@ impl Tab {
             hidden: false,
             group: None,
             home: false,
+            accept_remote: false,
             extra: Map::new(),
         }
     }
@@ -139,6 +163,79 @@ impl Settings {
             }
         }
         self.group_ids.remove(name);
+    }
+
+    /// Configured remote machines saved under `settings.extra["remotes"]`.
+    pub fn remotes(&self) -> Vec<RemoteMachine> {
+        self.extra
+            .get("remotes")
+            .and_then(|v| serde_json::from_value::<Vec<RemoteMachine>>(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persists the list of configured remote machines in `settings.extra["remotes"]`.
+    pub fn set_remotes(&mut self, remotes: Vec<RemoteMachine>) {
+        if remotes.is_empty() {
+            self.extra.remove("remotes");
+        } else if let Ok(v) = serde_json::to_value(&remotes) {
+            self.extra.insert("remotes".into(), v);
+        }
+    }
+
+    /// Returns all non-hidden workspace tabs (`pinned` first, then `tabs`) that
+    /// explicitly opt in to remote access via `acceptRemote: true`, along with
+    /// whether each tab is pinned.
+    pub fn remote_eligible_tabs(&self) -> Vec<(&Tab, bool)> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (tab, pinned) in self
+            .pinned
+            .iter()
+            .map(|t| (t, true))
+            .chain(self.tabs.iter().map(|t| (t, false)))
+        {
+            if tab.hidden || !tab.accept_remote {
+                continue;
+            }
+            let norm = normalize_tab_path(&tab.path);
+            if seen.insert(norm.to_owned()) {
+                out.push((tab, pinned));
+            }
+        }
+        out
+    }
+
+    /// Returns true if `cwd` matches a workspace tab with `acceptRemote: true`.
+    pub fn accepts_remote(&self, cwd: &str) -> bool {
+        let target = normalize_tab_path(cwd);
+        self.pinned
+            .iter()
+            .chain(&self.tabs)
+            .any(|t| !t.hidden && t.accept_remote && normalize_tab_path(&t.path) == target)
+    }
+
+    /// Toggles `acceptRemote` on the tab matching `path` (in `pinned` or `tabs`).
+    /// Returns the updated value if a matching tab was found.
+    pub fn set_tab_accept_remote(&mut self, path: &str, accept: bool) -> Option<bool> {
+        let target = normalize_tab_path(path);
+        let mut found = false;
+        for t in self.pinned.iter_mut().chain(&mut self.tabs) {
+            if normalize_tab_path(&t.path) == target {
+                t.accept_remote = accept;
+                found = true;
+            }
+        }
+        found.then_some(accept)
+    }
+}
+
+/// Trims trailing `/` (except for `"/"` itself) so tab paths compare cleanly.
+pub fn normalize_tab_path(path: &str) -> &str {
+    let trimmed = path.trim();
+    if trimmed == "/" {
+        "/"
+    } else {
+        trimmed.trim_end_matches('/')
     }
 }
 
@@ -272,5 +369,52 @@ mod tests {
         assert_eq!(s.tabs[0].group.as_deref(), Some("new"));
         assert_eq!(s.pinned[0].group.as_deref(), Some("new"));
         assert_eq!(s.group_ids.get("new"), Some(&id));
+    }
+
+    #[test]
+    fn accept_remote_and_remotes_round_trip_and_filter() {
+        let json = r#"{
+            "directory": "/w/a",
+            "home": "/w",
+            "pinned": [{"name": "p", "path": "/w/p", "acceptRemote": true}],
+            "tabs": [
+                {"name": "a", "path": "/w/a/", "acceptRemote": true},
+                {"name": "b", "path": "/w/b"},
+                {"name": "h", "path": "/w/h", "hidden": true, "acceptRemote": true}
+            ],
+            "remotes": [
+                {"host": "mac-mini", "label": "Mac Mini"},
+                {"host": "ty@devbox.ts.net", "remoteBin": "/opt/bin/rivet"}
+            ]
+        }"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        assert!(s.accepts_remote("/w/p"));
+        assert!(s.accepts_remote("/w/a"));
+        assert!(s.accepts_remote("/w/a/"));
+        assert!(!s.accepts_remote("/w/b"));
+        assert!(!s.accepts_remote("/w/h"));
+        assert!(!s.accepts_remote("/tmp"));
+
+        let eligible: Vec<(&str, bool)> = s
+            .remote_eligible_tabs()
+            .into_iter()
+            .map(|(t, pinned)| (t.name.as_str(), pinned))
+            .collect();
+        assert_eq!(eligible, vec![("p", true), ("a", false)]);
+
+        assert_eq!(s.set_tab_accept_remote("/w/b", true), Some(true));
+        assert!(s.accepts_remote("/w/b"));
+        assert_eq!(s.set_tab_accept_remote("/w/b", false), Some(false));
+        assert!(!s.accepts_remote("/w/b"));
+
+        let remotes = s.remotes();
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[0].display_name(), "Mac Mini");
+        assert_eq!(remotes[1].display_name(), "ty@devbox.ts.net");
+        assert_eq!(remotes[1].remote_bin.as_deref(), Some("/opt/bin/rivet"));
+
+        let out = serde_json::to_value(&s).unwrap();
+        assert_eq!(out["pinned"][0]["acceptRemote"], Value::Bool(true));
+        assert!(out["tabs"][1].get("acceptRemote").is_none());
     }
 }

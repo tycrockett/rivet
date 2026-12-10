@@ -3152,10 +3152,12 @@ pub(super) fn composer(
             if wants_mention {
                 loaded.set(true);
                 let dir = mention_cwd.clone();
-                spawn(async move {
-                    let files = git::off_thread(move || crate::files::list(&dir)).await;
-                    mention_files.set(files);
-                });
+                if !crate::acpd::is_remote_workspace_key(&dir) {
+                    spawn(async move {
+                        let files = git::off_thread(move || crate::files::list(&dir)).await;
+                        mention_files.set(files);
+                    });
+                }
             }
         });
     }
@@ -3395,12 +3397,16 @@ pub(super) fn composer(
                 }
                 SuggestionAction::AttachChanges => {
                     let cwd = live.cwd.clone();
-                    let diff_text = git::git(&["diff", "HEAD"], &cwd)
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| git::git(&["diff"], &cwd).ok().filter(|s| !s.trim().is_empty()))
-                        .or_else(|| git::git(&["status", "--short"], &cwd).ok())
-                        .unwrap_or_else(|| "(no uncommitted changes)".to_owned());
+                    let diff_text = if crate::acpd::is_remote_workspace_key(&cwd) {
+                        "(remote workspace diff not available locally)".to_owned()
+                    } else {
+                        git::git(&["diff", "HEAD"], &cwd)
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| git::git(&["diff"], &cwd).ok().filter(|s| !s.trim().is_empty()))
+                            .or_else(|| git::git(&["status", "--short"], &cwd).ok())
+                            .unwrap_or_else(|| "(no uncommitted changes)".to_owned())
+                    };
                     let capped = crate::acp::cap_tool_output(diff_text, 64 * 1024);
                     let tag = attach_context_block(
                         &live,

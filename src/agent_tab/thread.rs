@@ -968,6 +968,9 @@ pub(super) fn handle_link_press(shell: Shell, cwd: &str, url: &str) {
 }
 
 pub(super) fn open_file_in_rivet(shell: Shell, cwd: &str, path: &Path, line: Option<u32>, col: Option<u32>) {
+    if crate::acpd::is_remote_workspace_key(cwd) {
+        return;
+    }
     let select = line.map(|l| {
         let pos = (l.saturating_sub(1), col.unwrap_or(1).saturating_sub(1));
         Select { anchor: pos, head: pos }

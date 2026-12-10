@@ -22,6 +22,7 @@
 pub mod config;
 mod editor;
 mod notes;
+mod remote;
 mod terminals;
 mod web;
 mod workspace;
@@ -109,6 +110,9 @@ async fn dispatch(shell: Shell, caller: Caller, name: &str, args: &Value) -> Too
         return r;
     }
     if let Some(r) = notes::call(shell, caller, name, args).await {
+        return r;
+    }
+    if let Some(r) = remote::call(shell, name, args).await {
         return r;
     }
     if let Some(r) = web::call(shell, name, args).await {
@@ -300,6 +304,8 @@ fn tool_call(params: &Value, caller: Caller, tx: &UnboundedSender<Call>) -> Resu
     let timeout = if matches!(name.as_str(), "runCommand" | "createWorktrees" | "tack") {
         let batch = ["command", "branches"].iter().find_map(|k| args.get(k)?.as_array().map(Vec::len)).unwrap_or(1);
         SLOW_TIMEOUT * batch.clamp(1, 10) as u32
+    } else if matches!(name.as_str(), "addRemoteMachine" | "testRemoteMachine") {
+        Duration::from_secs(25)
     } else {
         TIMEOUT
     };

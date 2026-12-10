@@ -31,6 +31,8 @@ mod paths;
 mod prs;
 mod pty;
 pub mod ptyd;
+mod remote;
+mod remote_sidebar;
 mod semantic_blocks;
 mod settings;
 pub use import::import_legacy_data;
@@ -69,6 +71,7 @@ pub fn App() -> impl IntoElement {
     // The editor theme for NSH's own tokens and Rivet's reactive colors, before anything reads them.
     theme::provide();
     let shell = state::provide();
+    let _remote = remote::provide();
     let hub = hub::provide(shell);
     notes::provide(shell);
     outage::provide(shell);

@@ -545,6 +545,87 @@ pub fn start_with_mode(
     }
 }
 
+/// Spawns a new ACP session on a remote host's `acceptRemote: true` workspace tab
+/// asynchronously (over SSH) so the UI never blocks during handshake or spawn.
+pub fn start_remote(
+    shell: Shell,
+    id: u64,
+    workspace_key: String,
+    target: crate::acpd::HostTarget,
+    remote_cwd: String,
+) {
+    let started_at_ms = nsh_core::time::unix_ms();
+    let host_label = target.display_name().to_owned();
+    let live = LiveAgent::new(
+        workspace_key,
+        String::new(),
+        format!("Connecting to {host_label}…"),
+        None,
+        false,
+        Vec::new(),
+        AgentStatus::Starting,
+        started_at_ms,
+        false,
+        false,
+    );
+    SESSIONS.with(|s| s.borrow_mut().insert(id, live.clone()));
+    let task_live = live.clone();
+    let expected_gen = live.generation.get();
+    live.owner.run(|| {
+        spawn(async move {
+            let spawn_target = target.clone();
+            let spawn_cwd = remote_cwd.clone();
+            let res = git::off_thread(move || {
+                AcpClient::spawn_daemon_on_target(
+                    &spawn_target,
+                    &spawn_cwd,
+                    "",
+                    &[],
+                    "",
+                    Vec::new(),
+                    crate::acp::SessionStartMode::New,
+                )
+            })
+            .await;
+            if task_live.generation.get() != expected_gen {
+                if let Ok((client, _)) = res {
+                    client.detach();
+                }
+                return;
+            }
+            match res {
+                Ok((client, rx)) => {
+                    if let Some(did) = client.daemon_session_id() {
+                        let did = did.to_owned();
+                        shell.update_agent(id, |a| a.daemon_session_id = Some(did));
+                    }
+                    let harness = client.resolved_harness().to_owned();
+                    let friendly = friendly_agent_name(None, &harness);
+                    task_live.supports_steering.set(client.supports_steering());
+                    task_live.agent_name.set(friendly.clone());
+                    *task_live.client.borrow_mut() = Some(client);
+                    shell.update_agent(id, |a| {
+                        if !friendly.is_empty() {
+                            a.label = friendly.clone();
+                        }
+                    });
+                    if let (Some(rs), Some(host)) = (crate::remote::try_remote_state(), target.ssh_host()) {
+                        if let Some(machine) = crate::remote::RemoteState::find_machine(shell, host) {
+                            rs.refresh_machine(machine);
+                        }
+                    }
+                    spawn_event_loop(shell, id, task_live, expected_gen, rx);
+                }
+                Err(msg) => {
+                    task_live.status.set(AgentStatus::Exited);
+                    task_live.error.set(Some(msg));
+                    shell.update_agent(id, |a| a.status = AgentStatus::Exited);
+                }
+            }
+        });
+    });
+}
+
 /// Reattaches tab `id` to a live session still running inside `acpd`, replaying
 /// its buffered transcript and live status before resuming event streaming.
 pub fn attach(
@@ -554,22 +635,39 @@ pub fn attach(
     snapshot: AttachedSession,
     rx: crate::acp::EventReceiver,
 ) {
+    let workspace_key = snapshot.cwd.clone();
+    attach_with_workspace_key(shell, id, workspace_key, client, snapshot, rx);
+}
+
+/// Reattaches tab `id` to a live (local or remote) `acpd` session while binding
+/// UI focus/workspace state to `workspace_key` (`remote://<host>/<path>` for remote tabs).
+pub fn attach_with_workspace_key(
+    shell: Shell,
+    id: u64,
+    workspace_key: String,
+    client: Arc<AcpClient>,
+    snapshot: AttachedSession,
+    rx: crate::acp::EventReceiver,
+) {
+    let is_remote = crate::acpd::is_remote_workspace_key(&workspace_key);
     let harness = snapshot.resolved_harness.clone();
     let live = LiveAgent::new(
-        snapshot.cwd.clone(),
+        workspace_key,
         harness.clone(),
         friendly_agent_name(snapshot.agent_name.as_deref(), &harness),
         Some(client),
         snapshot.supports_steering,
-        mcp_servers_for_tab(id, &snapshot.program),
+        if is_remote { Vec::new() } else { mcp_servers_for_tab(id, &snapshot.program) },
         AgentStatus::Starting,
         nsh_core::time::unix_ms(),
         true,
         snapshot.status != DaemonStatus::Starting,
     );
 
-    restore_persisted_walk(shell, id, &live, false);
-    refresh_parked_count_async(live.clone());
+    if !is_remote {
+        restore_persisted_walk(shell, id, &live, false);
+        refresh_parked_count_async(live.clone());
+    }
 
     reconcile_daemon_snapshot(shell, id, &live, snapshot, false);
 
@@ -770,12 +868,19 @@ pub(super) fn start_daemon_reconnect(shell: Shell, id: u64, live: &LiveAgent) {
     if live.status.get_untracked() == AgentStatus::Exited {
         return;
     }
-    let Some(daemon_id) = live.client().and_then(|c| c.daemon_session_id().map(str::to_owned)) else {
+    let Some((daemon_id, target)) = live
+        .client()
+        .and_then(|c| c.daemon_session_id().map(|did| (did.to_owned(), c.host())))
+    else {
         return;
     };
     let expected_gen = live.generation.get();
     live.parked_overlay
-        .set(Some(ParkedOverlay::Notice("Reconnecting to agent daemon…".into())));
+        .set(Some(ParkedOverlay::Notice(if target.is_local() {
+            "Reconnecting to agent daemon…".into()
+        } else {
+            format!("Reconnecting to {}…", target.display_name())
+        })));
     let task_live = live.clone();
     live.owner.run(|| {
         spawn(async move {
@@ -788,7 +893,8 @@ pub(super) fn start_daemon_reconnect(shell: Shell, id: u64, live: &LiveAgent) {
                     return;
                 }
                 let did = daemon_id.clone();
-                let res = git::off_thread(move || AcpClient::attach_daemon(&did)).await;
+                let tgt = target.clone();
+                let res = git::off_thread(move || AcpClient::attach_daemon_on_target(&tgt, &did)).await;
                 if task_live.generation.get() != expected_gen {
                     return;
                 }
@@ -923,6 +1029,17 @@ pub fn close(id: u64) {
         live.generation.set(live.generation.get().wrapping_add(1));
         if let Some(client) = live.client.borrow_mut().take() {
             client.close();
+        }
+        live.owner.dispose();
+    }
+}
+
+/// Detaches from a daemon-backed session without terminating the remote agent.
+pub fn detach(id: u64) {
+    if let Some(live) = SESSIONS.with(|s| s.borrow_mut().remove(&id)) {
+        live.generation.set(live.generation.get().wrapping_add(1));
+        if let Some(client) = live.client.borrow_mut().take() {
+            client.detach();
         }
         live.owner.dispose();
     }
