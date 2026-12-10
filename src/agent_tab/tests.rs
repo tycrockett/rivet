@@ -2005,11 +2005,22 @@ fn serializes_semantic_blocks_preserving_position_and_multiline_content() {
         serialize_composer_parts(&[
             ComposerPart::Block {
                 tag: "role".into(),
+                args: String::new(),
                 content: "You are a senior engineer.".into(),
             },
             ComposerPart::Text(String::new()),
         ]),
         "<role>You are a senior engineer.</role>"
+    );
+
+    // Header args serialize cleanly as an XML attribute and omit when empty.
+    assert_eq!(
+        serialize_composer_parts(&[ComposerPart::Block {
+            tag: "orient".into(),
+            args: "src/acp --deep".into(),
+            content: "focus on composer".into(),
+        }]),
+        "<orient args=\"src/acp --deep\">focus on composer</orient>"
     );
 
     // Multiline block content + ordinary text before and after.
@@ -2018,6 +2029,7 @@ fn serializes_semantic_blocks_preserving_position_and_multiline_content() {
             ComposerPart::Text("Follow these instructions:\n".into()),
             ComposerPart::Block {
                 tag: "role".into(),
+                args: String::new(),
                 content: "You are a senior engineer.\nBe concise.".into(),
             },
             ComposerPart::Text("Now review the diff.".into()),
@@ -2030,15 +2042,18 @@ fn serializes_semantic_blocks_preserving_position_and_multiline_content() {
         serialize_composer_parts(&[
             ComposerPart::Block {
                 tag: "role".into(),
+                args: String::new(),
                 content: "Reviewer".into(),
             },
             ComposerPart::Block {
                 tag: "context".into(),
+                args: String::new(),
                 content: "Rust GUI".into(),
             },
             ComposerPart::Text(" and also ".into()),
             ComposerPart::Block {
                 tag: "task".into(),
+                args: String::new(),
                 content: "Find edge cases".into(),
             },
             ComposerPart::Text(" please.".into()),
@@ -2052,6 +2067,7 @@ fn serializes_semantic_blocks_preserving_position_and_multiline_content() {
             ComposerPart::Text("Intro".into()),
             ComposerPart::Block {
                 tag: "focus".into(),
+                args: String::new(),
                 content: "performance".into(),
             },
             ComposerPart::Text("Outro".into()),
@@ -2068,13 +2084,28 @@ fn serializes_semantic_blocks_preserving_position_and_multiline_content() {
 
 #[test]
 fn parses_xml_semantic_cards_in_prompts_and_markdown_output() {
-    // Single card and arbitrary numeric/word tags.
+    // Single card, args attribute, and arbitrary numeric/word tags.
     assert_eq!(
-        parse_semantic_parts("<1>First step</1>\n<orient>Check layout</orient>", false),
+        parse_semantic_parts("<1>First step</1>\n<orient args=\"src/acp\">Check layout</orient>", false),
         vec![
-            ComposerPart::Block { tag: "1".into(), content: "First step".into() },
-            ComposerPart::Block { tag: "orient".into(), content: "Check layout".into() },
+            ComposerPart::Block { tag: "1".into(), args: String::new(), content: "First step".into() },
+            ComposerPart::Block { tag: "orient".into(), args: "src/acp".into(), content: "Check layout".into() },
         ]
+    );
+
+    // Escaped quotes inside args round-trip cleanly.
+    let serialized = serialize_composer_parts(&[ComposerPart::Block {
+        tag: "orient".into(),
+        args: "target=\"composer\" & args".into(),
+        content: "Body".into(),
+    }]);
+    assert_eq!(
+        parse_semantic_parts(&serialized, false),
+        vec![ComposerPart::Block {
+            tag: "orient".into(),
+            args: "target=\"composer\" & args".into(),
+            content: "Body".into(),
+        }]
     );
 
     // Strips single outer wrapper newlines inside tags and separator newlines around blocks.
@@ -2082,7 +2113,7 @@ fn parses_xml_semantic_cards_in_prompts_and_markdown_output() {
         parse_semantic_parts("Intro\n<orient>\nLine 1\nLine 2\n</orient>\nOutro", true),
         vec![
             ComposerPart::Text("Intro".into()),
-            ComposerPart::Block { tag: "orient".into(), content: "Line 1\nLine 2".into() },
+            ComposerPart::Block { tag: "orient".into(), args: String::new(), content: "Line 1\nLine 2".into() },
             ComposerPart::Text("Outro".into()),
         ]
     );
@@ -2093,7 +2124,7 @@ fn parses_xml_semantic_cards_in_prompts_and_markdown_output() {
         parse_semantic_parts(md, true),
         vec![
             ComposerPart::Text("Use `<role>text</role>` or:\n```xml\n<1>inside fence</1>\n```".into()),
-            ComposerPart::Block { tag: "summary".into(), content: "Real card".into() },
+            ComposerPart::Block { tag: "summary".into(), args: String::new(), content: "Real card".into() },
         ]
     );
 
@@ -2108,7 +2139,7 @@ fn parses_xml_semantic_cards_in_prompts_and_markdown_output() {
     // Nested same-name tags stay balanced.
     assert_eq!(
         parse_semantic_parts("<box>a <box>b</box> c</box>", false),
-        vec![ComposerPart::Block { tag: "box".into(), content: "a <box>b</box> c".into() }]
+        vec![ComposerPart::Block { tag: "box".into(), args: String::new(), content: "a <box>b</box> c".into() }]
     );
 }
 
@@ -2211,19 +2242,36 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 outage: OutageSignals::new(owner),
             };
 
-            // 1. Typing `>role ` at start creates [Block(role), Text("")], focusing role.
+            // 1. Typing `>role ` at start creates [Block(role), Text("")], focusing role's header args.
             let initial_id = live.composer_segments.with_untracked(|s| s[0].id);
             let trig = detect_semantic_trigger(">role", ">role ", Some(5)).unwrap();
             transform_text_to_semantic_block(&live, initial_id, trig);
             let role_id = live.composer_segments.with_untracked(|s| {
                 assert_eq!(s.len(), 2);
-                assert!(matches!(&s[0].kind, ComposerSegmentKind::Block { tag, .. } if tag.as_ref() == "role"));
+                assert!(matches!(&s[0].kind, ComposerSegmentKind::Block { tag, .. } if tag.get_untracked() == "role"));
                 assert!(matches!(&s[1].kind, ComposerSegmentKind::Text { .. }));
                 s[0].id
             });
-            assert_eq!(live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)), Some((role_id, Some(0))));
+            assert_eq!(
+                live.pending_focus.get_untracked().map(|(_, t, off)| (t, off)),
+                Some((FocusTarget { seg_id: role_id, slot: SegmentSlot::BlockArgs }, Some(0)))
+            );
             live.composer_segments.with_untracked(|s| s[0].text_signal().set("You are a senior engineer.".into()));
             assert_eq!(serialize_composer(&live), "<role>You are a senior engineer.</role>");
+
+            // Editing the tag name & adding header args works in-place without deleting the block.
+            live.composer_segments.with_untracked(|s| {
+                s[0].slot_signal(SegmentSlot::BlockTag).unwrap().set("persona".into());
+                s[0].slot_signal(SegmentSlot::BlockArgs).unwrap().set("--concise".into());
+            });
+            assert_eq!(
+                serialize_composer(&live),
+                "<persona args=\"--concise\">You are a senior engineer.</persona>"
+            );
+            live.composer_segments.with_untracked(|s| {
+                s[0].slot_signal(SegmentSlot::BlockTag).unwrap().set("role".into());
+                s[0].slot_signal(SegmentSlot::BlockArgs).unwrap().set(String::new());
+            });
 
             // 2. Typing `Hello >task world` in the trailing text splits around the new block.
             let trailing_id = live.composer_segments.with_untracked(|s| s[1].id);
@@ -2232,7 +2280,7 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
             let task_id = live.composer_segments.with_untracked(|s| {
                 assert_eq!(s.len(), 4);
                 assert!(matches!(&s[1].kind, ComposerSegmentKind::Text { .. }));
-                assert!(matches!(&s[2].kind, ComposerSegmentKind::Block { tag, .. } if tag.as_ref() == "task"));
+                assert!(matches!(&s[2].kind, ComposerSegmentKind::Block { tag, .. } if tag.get_untracked() == "task"));
                 assert!(matches!(&s[3].kind, ComposerSegmentKind::Text { .. }));
                 s[2].text_signal().set("Fix bug\nAdd test".into());
                 s[2].id
@@ -2250,8 +2298,8 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 s[1].id
             });
             assert_eq!(
-                live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)),
-                Some((merged_text_id, Some(6)))
+                live.pending_focus.get_untracked().map(|(_, t, off)| (t, off)),
+                Some((FocusTarget { seg_id: merged_text_id, slot: SegmentSlot::Text }, Some(6)))
             );
 
             // 4. Pruning an empty non-trailing text segment removes it, while trailing stays.
@@ -2266,7 +2314,10 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
             });
             // Backspace in empty trailing text moves focus to preceding block without dropping trailing text.
             focus_prev_from_empty_text(&live, end_text_id);
-            assert_eq!(live.pending_focus.get_untracked().map(|(_, id, off)| (id, off)), Some((notes_id, None)));
+            assert_eq!(
+                live.pending_focus.get_untracked().map(|(_, t, off)| (t, off)),
+                Some((FocusTarget { seg_id: notes_id, slot: SegmentSlot::BlockBody }, None))
+            );
             assert_eq!(live.composer_segments.with_untracked(Vec::len), 4);
 
             // Clearing middle text and blurring prunes the empty middle text segment.
@@ -2284,11 +2335,17 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 assert_eq!(s[0].text_signal().get_untracked(), "");
             });
 
-            // 6. Pulling back serialized semantic text restores editable cards, and clearing resets cleanly.
-            set_composer_plain_text(&live, "<1>First</1>\nHello".into(), true);
+            // 6. Pulling back serialized semantic text restores editable cards (including args), and clearing resets cleanly.
+            set_composer_plain_text(&live, "<1 args=\"a b\">First</1>\nHello".into(), true);
             live.composer_segments.with_untracked(|s| {
                 assert_eq!(s.len(), 2);
-                assert!(matches!(&s[0].kind, ComposerSegmentKind::Block { tag, content } if tag.as_ref() == "1" && content.get_untracked() == "First"));
+                assert!(matches!(
+                    &s[0].kind,
+                    ComposerSegmentKind::Block { tag, args, content }
+                        if tag.get_untracked() == "1"
+                            && args.get_untracked() == "a b"
+                            && content.get_untracked() == "First"
+                ));
                 assert_eq!(s[1].text_signal().get_untracked(), "Hello");
             });
             set_composer_plain_text(&live, "Hello world".into(), true);
@@ -3028,7 +3085,7 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
 
         let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
             create_root(|| {
-                let block = ComposerSegment::new_block(Owner::current(), "role", "reviewer".into());
+                let block = ComposerSegment::new_block(Owner::current(), "role", String::new(), "reviewer".into());
                 let text = ComposerSegment::new_text_in_current_owner("check this".into());
                 (
                     signal(Vec::new()),
@@ -3143,7 +3200,7 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
             _ => None,
         })
         .collect();
-    assert_eq!(input_ids.len(), 2, "expected semantic block input + trailing text input");
+    assert_eq!(input_ids.len(), 4, "expected semantic block tag/args/body inputs + trailing text input");
     let block_input_id = batch1
         .items
         .iter()
@@ -3151,10 +3208,14 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
             MountItem::Input { id, config } if config.placeholder == "Write role…" => Some(*id),
             _ => None,
         })
-        .expect("semantic block input should mount");
-    let text_input_id = *input_ids
+        .expect("semantic block body input should mount");
+    let text_input_id = batch1
+        .items
         .iter()
-        .find(|&&id| id != block_input_id)
+        .find_map(|item| match item {
+            MountItem::Input { id, config } if config.placeholder == "Continue typing or >tag…" => Some(*id),
+            _ => None,
+        })
         .expect("trailing text input should mount");
 
     // TestHost mounts a root view under ROOT_ID, and AgentView is its single child.
@@ -3963,7 +4024,7 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
             });
             let live = owner.run(|| {
                 let text0 = ComposerSegment::new_text(owner, "intro".into());
-                let block = ComposerSegment::new_block(owner, SharedString::from("role"), "reviewer".into());
+                let block = ComposerSegment::new_block(owner, "role", String::new(), "reviewer".into());
                 let text1 = ComposerSegment::new_text(owner, String::new());
                 LiveAgent {
                     owner,
@@ -4035,21 +4096,69 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                 .composer_segments
                 .with_untracked(|s| (s[0].id, s[1].id, s[2].id));
 
-            // 1. Down from intro text moves INTO semantic block (caret at start).
+            // 1. Down from intro text moves INTO semantic block header args (caret at start).
             assert!(navigate_composer_down(&live, id0));
-            assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, Some(0))) if tid == id1));
+            assert!(matches!(
+                live.pending_focus.get_untracked(),
+                Some((_, FocusTarget { seg_id, slot: SegmentSlot::BlockArgs }, Some(0))) if seg_id == id1
+            ));
 
-            // 2. Down from semantic block leaves block into trailing text (caret at start).
+            // 1b. Down from header args drops INTO block body; Left from args moves to editable tag.
+            assert!(navigate_composer_down_target(
+                &live,
+                FocusTarget { seg_id: id1, slot: SegmentSlot::BlockArgs }
+            ));
+            assert!(matches!(
+                live.pending_focus.get_untracked(),
+                Some((_, FocusTarget { seg_id, slot: SegmentSlot::BlockBody }, Some(0))) if seg_id == id1
+            ));
+            assert!(navigate_composer_left_target(
+                &live,
+                FocusTarget { seg_id: id1, slot: SegmentSlot::BlockArgs }
+            ));
+            assert!(matches!(
+                live.pending_focus.get_untracked(),
+                Some((_, FocusTarget { seg_id, slot: SegmentSlot::BlockTag }, None)) if seg_id == id1
+            ));
+            assert!(navigate_composer_right_target(
+                &live,
+                FocusTarget { seg_id: id1, slot: SegmentSlot::BlockTag }
+            ));
+            assert!(matches!(
+                live.pending_focus.get_untracked(),
+                Some((_, FocusTarget { seg_id, slot: SegmentSlot::BlockArgs }, Some(0))) if seg_id == id1
+            ));
+
+            // 2. Down from semantic block body leaves block into trailing text (caret at start).
             assert!(navigate_composer_down(&live, id1));
-            assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, Some(0))) if tid == id2));
+            assert!(matches!(
+                live.pending_focus.get_untracked(),
+                Some((_, FocusTarget { seg_id, slot: SegmentSlot::Text }, Some(0))) if seg_id == id2
+            ));
 
-            // 3. Up from trailing text moves back INTO semantic block (caret at end).
+            // 3. Up from trailing text moves back INTO semantic block body (caret at end).
             assert!(navigate_composer_up(&live, id2));
-            assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, None)) if tid == id1));
+            assert!(matches!(
+                live.pending_focus.get_untracked(),
+                Some((_, FocusTarget { seg_id, slot: SegmentSlot::BlockBody }, None)) if seg_id == id1
+            ));
 
-            // 4. Up from semantic block leaves block into intro text (caret at end).
+            // 3b. Up from semantic block body moves into header args; Up from header args moves into intro text.
+            assert!(navigate_composer_up_target(
+                &live,
+                FocusTarget { seg_id: id1, slot: SegmentSlot::BlockBody }
+            ));
+            assert!(matches!(
+                live.pending_focus.get_untracked(),
+                Some((_, FocusTarget { seg_id, slot: SegmentSlot::BlockArgs }, None)) if seg_id == id1
+            ));
+
+            // 4. Up from semantic block header leaves block into intro text (caret at end).
             assert!(navigate_composer_up(&live, id1));
-            assert!(matches!(live.pending_focus.get_untracked(), Some((_, tid, None)) if tid == id0));
+            assert!(matches!(
+                live.pending_focus.get_untracked(),
+                Some((_, FocusTarget { seg_id, slot: SegmentSlot::Text }, None)) if seg_id == id0
+            ));
 
             // 5. Up from segment 0 with no queued or sent prompts does nothing.
             assert!(!navigate_composer_up(&live, id0));
@@ -4414,6 +4523,7 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                 vec![
                     ComposerPart::Block {
                         tag: "q-item".into(),
+                        args: String::new(),
                         content: "1/2: `src/retry.rs:42` skips timestamp write".into(),
                     },
                     ComposerPart::Text("\nwhy does retry skip the timestamp?".into()),
@@ -5958,7 +6068,6 @@ fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
                 (live, text_sig, selection, force_sel)
             });
             let active = ActiveInput {
-                seg_id: live.composer_segments.with_untracked(|s| s[0].id),
                 text: text_sig,
                 selection,
                 force_sel,
@@ -6934,10 +7043,10 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
         };
         LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
 
-        let composer_focus = ComposerFocus::new(shell, 0, computed(|| true), live.composer_segments, live.pending_focus);
+        let composer_focus = ComposerFocus::new(shell, 0, computed(|| true), None, live.composer_segments, live.pending_focus);
         view()
             .w_full()
-            .child(composer(shell, 999_903, live, composer_focus, false))
+            .child(composer(shell, 999_903, live, composer_focus))
     }
 
     #[derive(Default)]
@@ -7458,23 +7567,41 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
     let batch_create = core.commit().expect("after >ctx trigger");
     update_keymap(Some(&batch_create), &mut keymap);
 
+    let mut tag_input_id = None;
+    let mut args_input_id = None;
+    let mut args_auto_focus = false;
     let mut block_input_id = None;
-    let mut block_auto_focus = false;
     let mut block_layout = None;
-    let mut press_nodes: Vec<u32> = Vec::new();
+    let mut remove_btn_id = None;
+    let mut body_press_id = None;
     for item in &batch_create.items {
         match item {
+            MountItem::Input { id, config } if config.placeholder == "tag" => {
+                tag_input_id = Some(*id);
+            }
+            MountItem::Input { id, config } if config.placeholder == "args…" => {
+                args_input_id = Some(*id);
+                args_auto_focus = config.auto_focus;
+            }
             MountItem::Input { id, config } if config.placeholder == "Write ctx…" => {
                 block_input_id = Some(*id);
-                block_auto_focus = config.auto_focus;
             }
-            MountItem::Events { id, events } if events.contains(EventKind::Press) => {
-                press_nodes.push(*id);
+            MountItem::Events { id, events }
+                if events.contains(EventKind::Press) && events.contains(EventKind::PressDown) =>
+            {
+                body_press_id = Some(*id);
+            }
+            MountItem::Events { id, events }
+                if events.contains(EventKind::Press) && !events.contains(EventKind::PressDown) =>
+            {
+                remove_btn_id = Some(*id);
             }
             _ => {}
         }
     }
-    let block_input_id = block_input_id.expect("semantic block input should mount");
+    let tag_input_id = tag_input_id.expect("semantic block tag input should mount");
+    let args_input_id = args_input_id.expect("semantic block header args input should mount");
+    let block_input_id = block_input_id.expect("semantic block body input should mount");
     for item in &batch_create.items {
         if let MountItem::Frame { id, frame } = item
             && *id == block_input_id
@@ -7482,7 +7609,10 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
             block_layout = Some(*frame);
         }
     }
-    assert!(block_auto_focus, "newly created semantic block should set auto_focus=true");
+    assert!(
+        args_auto_focus,
+        "newly created semantic block should auto-focus its header args input right next to the tag"
+    );
     let block_bounds = block_layout.expect("semantic block input should have layout bounds");
     assert!(
         block_bounds.size.width.0 > 0.0 && block_bounds.size.height.0 > 0.0,
@@ -7493,12 +7623,49 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
         !create_focus.contains(&text_input_id),
         "creating >ctx semantic block must not refocus the trailing text input, got {create_focus:?}"
     );
-    let card_root_id = press_nodes[0];
-    let header_press_id = press_nodes[1];
-    let remove_btn_id = press_nodes[2];
+    let remove_btn_id = remove_btn_id.expect("remove button should mount");
+    let body_press_id = body_press_id.expect("semantic card body pressable should mount");
 
-    // 2. Typing into the semantic block updates its content and serializes as <ctx>…</ctx>.
+    // 2a. Header args receives focus on creation; typing args and pressing Enter moves into body.
     core.component_event(text_input_id, EventKind::Blur, &EventPayload::None);
+    core.component_event(args_input_id, EventKind::Focus, &EventPayload::None);
+    let b = core.commit();
+    update_keymap(b.as_ref(), &mut keymap);
+    core.input_changed(args_input_id, "--deep", 1);
+    core.component_event(
+        args_input_id,
+        EventKind::ChangeText,
+        &EventPayload::Text { text: "--deep".into(), count: 1 },
+    );
+    core.component_event(
+        args_input_id,
+        EventKind::SubmitEditing,
+        &EventPayload::Text { text: "--deep".into(), count: 1 },
+    );
+    let b_enter_body = core.commit();
+    update_keymap(b_enter_body.as_ref(), &mut keymap);
+    assert_eq!(
+        focus_cmds(b_enter_body.as_ref()),
+        vec![block_input_id],
+        "Enter from header args should move focus into the semantic block body"
+    );
+
+    // 2b. Editing the tag name updates the serialized tag in-place without deleting the block.
+    core.component_event(args_input_id, EventKind::Blur, &EventPayload::None);
+    core.component_event(tag_input_id, EventKind::Focus, &EventPayload::None);
+    let b = core.commit();
+    update_keymap(b.as_ref(), &mut keymap);
+    core.input_changed(tag_input_id, "orient", 1);
+    core.component_event(
+        tag_input_id,
+        EventKind::ChangeText,
+        &EventPayload::Text { text: "orient".into(), count: 1 },
+    );
+    let b = core.commit();
+    update_keymap(b.as_ref(), &mut keymap);
+
+    // 2c. Typing into the semantic block updates its content and serializes as <orient args="--deep">…</orient>.
+    core.component_event(tag_input_id, EventKind::Blur, &EventPayload::None);
     core.component_event(block_input_id, EventKind::Focus, &EventPayload::None);
     let b = core.commit();
     update_keymap(b.as_ref(), &mut keymap);
@@ -7523,7 +7690,7 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
         run: RustCall::Op(Box::new(|_| {
             LIVE.with(|slot| {
                 let live = slot.borrow().as_ref().expect("live").clone();
-                assert_eq!(serialize_composer(&live), "<ctx>hello block</ctx>");
+                assert_eq!(serialize_composer(&live), "<orient args=\"--deep\">hello block</orient>");
             });
             Ok(Box::new(()) as Box<dyn ToJs>)
         })),
@@ -7567,7 +7734,7 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
     assert_eq!(
         focus_cmds(b_up.as_ref()),
         vec![block_input_id],
-        "Up from trailing text input should focus semantic block"
+        "Up from trailing text input should focus semantic block body"
     );
     assert!(dispatch_key(&mut core, &keymap, Key::Left), "Left should be bound at offset 0");
     let b_left = core.commit();
@@ -7575,10 +7742,10 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
     assert_eq!(
         focus_cmds(b_left.as_ref()),
         vec![block_input_id],
-        "Left at offset 0 of trailing text input should focus semantic block"
+        "Left at offset 0 of trailing text input should focus semantic block body"
     );
 
-    // 5. Clicking the semantic card header or card container inside a column must focus the block
+    // 5. Clicking the semantic card body inside a column must focus the block
     //    without `column`'s focus_column or `AgentView`'s on_press stealing focus back to `text_input_id`.
     let mouse = nsh_core::MouseEvent::released(
         point(px(20.0), px(20.0)),
@@ -7586,22 +7753,21 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
         Modifiers::default(),
         nsh_core::MouseButton::Left,
     );
-    core.component_event(card_root_id, EventKind::PressDown, &EventPayload::None);
+    core.component_event(body_press_id, EventKind::PressDown, &EventPayload::None);
     core.component_event(column_id, EventKind::PressDown, &EventPayload::None);
     core.component_event(column_id, EventKind::MouseUp, &EventPayload::Mouse(mouse));
-    core.component_event(header_press_id, EventKind::Press, &EventPayload::None);
+    core.component_event(body_press_id, EventKind::Press, &EventPayload::None);
     core.component_event(agent_root_id, EventKind::Press, &EventPayload::None);
     let b_click = core.commit();
     let click_focus = focus_cmds(b_click.as_ref());
     assert_eq!(
         click_focus,
         vec![block_input_id],
-        "clicking semantic card inside column should focus only the semantic block, got {click_focus:?}"
+        "clicking semantic card body inside column should focus only the semantic block, got {click_focus:?}"
     );
 
     // 6. Clicking the card's remove `×` button removes the block and focuses the remaining text input.
     core.component_event(remove_btn_id, EventKind::Press, &EventPayload::None);
-    core.component_event(card_root_id, EventKind::Press, &EventPayload::None);
     core.component_event(agent_root_id, EventKind::Press, &EventPayload::None);
     let b_remove = core.commit();
     assert_eq!(
@@ -7803,6 +7969,187 @@ fn spinner_activity_prioritizes_harness_status_then_running_tools_then_plan_then
         resolve_spinner_activity(AgentStatus::Running, None, &[], None, None, Some("Thinking…")),
         Some("Thinking…".into())
     );
+}
+
+#[test]
+fn text_shimmer_shader_compiles_with_content_input_and_uniforms() {
+    use nsh_core::shader::{ShaderInput, ShaderLayer, UniformValue};
+
+    let compiled = Shader::compile(TEXT_SHIMMER_WGSL).expect("text-shimmer WGSL should compile and validate");
+    assert!(compiled.animated(), "text shimmer should read nsh.time for continuous sweep");
+    assert!(
+        compiled.inputs().contains(ShaderInput::Content),
+        "text shimmer should sample its child text via sample_content(uv)"
+    );
+
+    let names: Vec<&str> = compiled.uniforms().iter().map(|u| u.name.as_ref()).collect();
+    assert_eq!(names, vec!["highlight", "base_alpha"]);
+
+    let mut warnings = Vec::new();
+    let values = vec![
+        (Arc::from("highlight"), UniformValue::from(Hsla::from(rgb(0x5b61ee)).opacity(0.22))),
+        (Arc::from("base_alpha"), UniformValue::from(0.52_f32)),
+    ];
+    let _layer = ShaderLayer::new(compiled, &values, &mut warnings);
+    assert!(warnings.is_empty(), "unexpected uniform warnings: {warnings:?}");
+}
+
+#[test]
+fn chat_spinner_mounts_text_shimmer_effect_and_tracks_label_bounds() {
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, Op,
+        element::{Root, RustCall, RustOp, ToJs},
+        shader::ShaderRole,
+    };
+
+    thread_local! {
+        static ACTIVITY: RefCell<Option<Signal<Option<String>>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn TestSpinnerHost() -> impl IntoElement {
+        theme::provide();
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                (
+                    signal(Vec::new()),
+                    signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        let activity_status = owner.run(|| signal(None));
+        ACTIVITY.with(|slot| *slot.borrow_mut() = Some(activity_status));
+        let live = LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            permission_queue: owner.run(|| signal(Vec::new())),
+            permission_cursor: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Starting)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            config_options: owner.run(|| signal(Vec::new())),
+            plan: owner.run(|| signal(Vec::new())),
+            activity_status,
+            last_turn_usage: Rc::new(RefCell::new(None)),
+            turn_started_at_ms: Rc::new(Cell::new(None)),
+            turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+            path_cache_rev: owner.run(|| signal(0)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: nsh_core::time::unix_ms(),
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(false)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+            mcp_drift_dismissed_rev: owner.run(|| signal(0)),
+            outage: OutageSignals::new(owner),
+        };
+        view().w(px(400.0)).child(chat_spinner(live))
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(400.0), px(100.0)));
+    core.mount_root(&Root::new::<TestSpinnerHost>(|| ()));
+    let batch = core.commit().expect("initial spinner mount commits");
+
+    let shimmer_id = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Shader { id, layer: Some(layer) } if layer.role == ShaderRole::Effect => Some(*id),
+            _ => None,
+        })
+        .expect("chat_spinner must mount a ShaderRole::Effect layer for the text shimmer");
+
+    let initial_frame = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Frame { id, frame } if *id == shimmer_id => Some(*frame),
+            _ => None,
+        })
+        .expect("shimmer ShaderEffect must receive a layout frame");
+    assert!(
+        initial_frame.size.width.0 > 20.0 && initial_frame.size.width.0 < 250.0,
+        "shimmer box should tightly wrap short label width instead of filling 400pt row, got {:?}",
+        initial_frame.size
+    );
+
+    // Updating the activity label to a long string must refresh the captured
+    // content texture in place and clamp to the row width without overflowing.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            ACTIVITY.with(|slot| {
+                if let Some(sig) = *slot.borrow() {
+                    sig.set(Some(
+                        "Inspecting a very long workspace tool activity title that exceeds the four hundred point row width by a wide margin…".into(),
+                    ));
+                }
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    let update = core.commit().expect("label update commits");
+    assert!(
+        update.items.iter().any(|item| matches!(item, MountItem::ShaderInput { id } if *id == shimmer_id)),
+        "updating spinner label should invalidate ShaderEffect content input"
+    );
+    let long_frame = update
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Frame { id, frame } if *id == shimmer_id => Some(*frame),
+            _ => None,
+        })
+        .expect("shimmer ShaderEffect must resize on long label");
+    assert!(
+        long_frame.size.width.0 > initial_frame.size.width.0 && long_frame.size.width.0 <= 380.0,
+        "long shimmer label should expand and clamp inside the 400pt row, got {:?}",
+        long_frame.size
+    );
+
+    ACTIVITY.with(|slot| slot.borrow_mut().take());
 }
 
 #[test]
@@ -8207,4 +8554,515 @@ fn mcp_servers_differ_detects_added_removed_and_changed_servers_ignoring_builtin
     let before = crate::mcp::config::revision();
     crate::mcp::config::bump_revision();
     assert!(crate::mcp::config::revision() > before);
+}
+
+#[test]
+fn semantic_block_autocomplete_matches_anywhere_and_skips_non_triggers() {
+    let blocks = vec![
+        crate::semantic_blocks::ResolvedSemanticBlock {
+            tag: "orient".into(),
+            description: "Inspect repo layout and git status".into(),
+            placeholder: None,
+            args_placeholder: None,
+            prompt: Some("Run git status".into()),
+            file: None,
+            source: crate::semantic_blocks::SemanticBlockSource::Inline,
+            enabled: true,
+            is_custom: true,
+        },
+        crate::semantic_blocks::ResolvedSemanticBlock {
+            tag: "review".into(),
+            description: "Code review checklist".into(),
+            placeholder: None,
+            args_placeholder: None,
+            prompt: None,
+            file: None,
+            source: crate::semantic_blocks::SemanticBlockSource::TagOnly,
+            enabled: true,
+            is_custom: true,
+        },
+    ];
+
+    let menu = semantic_suggestions(">or", 3, &blocks).expect("matches >or");
+    assert_eq!(menu.from, 0);
+    assert_eq!(menu.items.len(), 1);
+    assert_eq!(menu.items[0].name, "orient");
+    assert_eq!(menu.items[0].action, SuggestionAction::InsertSemanticBlock("orient".into()));
+
+    // Works mid-prompt after whitespace so multiple blocks can be stacked.
+    let mid = semantic_suggestions("Intro >re", 9, &blocks).expect("matches mid-prompt >re");
+    assert_eq!(mid.from, 6);
+    assert_eq!(mid.items[0].name, "review");
+
+    // Ignores comparison operators and double arrows.
+    assert!(semantic_suggestions(">=", 2, &blocks).is_none());
+    assert!(semantic_suggestions(">>", 2, &blocks).is_none());
+    assert!(semantic_suggestions("foo>or", 6, &blocks).is_none());
+}
+
+#[test]
+fn build_prompt_blocks_expands_workspace_discovered_skill_blocks_and_preserves_freeform() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rivet-ws-skills-{nanos}"));
+    std::fs::create_dir_all(dir.join(".claude/skills/orient")).unwrap();
+    std::fs::write(
+        dir.join(".claude/skills/orient/SKILL.md"),
+        "---\nname: orient\ndescription: Orient quickly\n---\nInspect git status and summarize {{args}}.",
+    )
+    .unwrap();
+
+    let draft = "<orient args=\"src/agent_tab\">focus on composer</orient>\n<notes>keep brief</notes>";
+    let blocks = build_prompt_blocks_for_cwd(draft, &[], Some(dir.to_str().unwrap()));
+    assert_eq!(blocks.len(), 1);
+    let PromptBlock::Text(wire) = &blocks[0] else {
+        panic!("expected text prompt block");
+    };
+    assert!(wire.contains("<orient args=\"src/agent_tab\">"));
+    assert!(wire.contains("Inspect git status and summarize src/agent_tab."));
+    assert!(wire.contains("focus on composer"));
+    assert!(wire.contains("<notes>keep brief</notes>"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn composer_overlay_and_edge_detection_avoid_caret_drift_and_single_line_arrow_lockout() {
+    // Plain typing renders natively (no duplicate overlay).
+    assert!(!needs_tagged_overlay("hello world", &[], false));
+    assert!(!needs_tagged_overlay("Vec<String> [not a chip]", &[], false));
+    // Commands and registered chips enable the monospace overlay.
+    assert!(needs_tagged_overlay("/compact", &[], false));
+    assert!(needs_tagged_overlay("see [File: src/lib.rs]", &[], false));
+    assert!(needs_tagged_overlay(
+        "check [↗ github.com]",
+        &[("[↗ github.com]".into(), "https://github.com".into())],
+        false
+    ));
+
+    // Single-line input where nsh-core content_h slightly exceeds AppKit caret_h (20 vs 12)
+    // must still report (true, true) so Up/Down arrow keys can enter adjacent semantic blocks.
+    assert_eq!(
+        caret_at_segment_edges("single line", (11, 11), Some((8.0, 12.0, 20.0, 8.0))),
+        (true, true)
+    );
+}
+
+#[test]
+fn multi_column_acp_tabs_never_steal_focus_from_each_other_or_palette() {
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, Op,
+        desktop::{WindowMode, WindowPlacement, WindowState},
+        element::{Environment, Root, RustCall, RustOp, ToJs},
+        keymap::{Key, Keymap, Keystroke, Modifiers},
+        platform::Os,
+    };
+    use crate::{
+        collapse::Collapse,
+        hub::{Hub, PaletteOpen},
+        panes::Columns,
+        settings::Settings,
+        state::AgentTab,
+    };
+
+    const TAB_A: u64 = 999_881;
+    const TAB_B: u64 = 999_882;
+    const OTHER_WS_TAB: u64 = 999_883;
+
+    thread_local! {
+        static TEST_SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+        static TEST_HUB: RefCell<Option<Hub>> = const { RefCell::new(None) };
+        static TEST_GROUPS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        static LIVE_A: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+        static LIVE_B: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+    }
+
+    fn make_live(cwd: &str, initial: &str) -> LiveAgent {
+        let init = initial.to_owned();
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                let text = ComposerSegment::new_text_in_current_owner(init);
+                (
+                    signal(Vec::new()),
+                    signal(vec![text]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: cwd.into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            permission_queue: owner.run(|| signal(Vec::new())),
+            permission_cursor: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Idle)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            config_options: owner.run(|| signal(Vec::new())),
+            plan: owner.run(|| signal(Vec::new())),
+            activity_status: owner.run(|| signal(None)),
+            last_turn_usage: Rc::new(RefCell::new(None)),
+            turn_started_at_ms: Rc::new(Cell::new(None)),
+            turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+            path_cache_rev: owner.run(|| signal(0)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(false)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+            mcp_drift_dismissed_rev: owner.run(|| signal(0)),
+            outage: OutageSignals::new(owner),
+        }
+    }
+
+    #[component]
+    fn MultiAcpHost() -> impl IntoElement {
+        theme::provide();
+        let mut cols = Columns::default();
+        cols.add(TAB_A, true);
+        let group_a = cols.active_group;
+        cols.add(TAB_B, true);
+        let group_b = cols.active_group;
+        cols.active_group = group_a;
+        TEST_GROUPS.with(|g| g.set((group_a, group_b)));
+
+        let mut other_cols = Columns::default();
+        other_cols.add(OTHER_WS_TAB, true);
+
+        let mut columns = HashMap::new();
+        columns.insert("/tmp/ws-main".to_owned(), cols);
+        columns.insert("/tmp/ws-other".to_owned(), other_cols);
+        let make_tab = |id: u64, cwd: &str| AgentTab {
+            id,
+            cwd: cwd.into(),
+            program: "omp".into(),
+            args: vec!["acp".into()],
+            label: format!("omp-{id}"),
+            command: "omp acp".into(),
+            status: AgentStatus::Idle,
+            session_id: None,
+            daemon_session_id: None,
+            model: None,
+            prompt: None,
+        };
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp/ws-main".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![
+                make_tab(TAB_A, "/tmp/ws-main"),
+                make_tab(TAB_B, "/tmp/ws-main"),
+                make_tab(OTHER_WS_TAB, "/tmp/ws-other"),
+            ]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(columns),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            file_refresh: signal(HashMap::new()),
+            changes_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+        TEST_SHELL.with(|s| *s.borrow_mut() = Some(shell));
+
+        let hub = Hub {
+            shell,
+            thread: signal(Vec::new()),
+            palette: signal(None),
+            palette_input: element_ref(),
+            palette_focused: signal(false),
+            commands: signal(Vec::new()),
+            navigating: signal(false),
+        };
+        provide_context(hub);
+        TEST_HUB.with(|h| *h.borrow_mut() = Some(hub));
+
+        let live_a = make_live("/tmp/ws-main", "init-a");
+        let live_b = make_live("/tmp/ws-main", "init-b");
+        LIVE_A.with(|s| *s.borrow_mut() = Some(live_a.clone()));
+        LIVE_B.with(|s| *s.borrow_mut() = Some(live_b.clone()));
+        SESSIONS.with(|s| {
+            let mut m = s.borrow_mut();
+            m.insert(TAB_A, live_a);
+            m.insert(TAB_B, live_b);
+        });
+
+        view()
+            .flex_1()
+            .flex_row()
+            .child(agent_view().tab(TAB_A as u32).group(group_a as u32).flex_1())
+            .child(agent_view().tab(TAB_B as u32).group(group_b as u32).flex_1())
+    }
+
+    let set_window_focused = |core: &mut Core<ApproxTextEngine>, focused: bool| {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1200.0), px(700.0)));
+        let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        state.focused = focused;
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            window_state: Some(state),
+            ..Default::default()
+        });
+    };
+    let focus_cmds = |batch: Option<&nsh_core::MountBatch>| -> Vec<u32> {
+        batch
+            .into_iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|item| match item {
+                MountItem::Command { id, command: Command::Focus } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+    let update_keymap = |batch: Option<&nsh_core::MountBatch>, km: &mut Option<std::sync::Arc<Keymap>>| {
+        if let Some(b) = batch {
+            for item in &b.items {
+                if let MountItem::Keymap(next) = item {
+                    *km = Some(next.clone());
+                }
+            }
+        }
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(1200.0), px(700.0)));
+    set_window_focused(&mut core, true);
+    core.mount_root(&Root::new::<MultiAcpHost>(|| ()));
+    let batch1 = core.commit().expect("initial mount");
+    let mut keymap = None;
+    update_keymap(Some(&batch1), &mut keymap);
+
+    let (_group_a, group_b) = TEST_GROUPS.with(Cell::get);
+    let input_configs: Vec<(u32, bool, nsh_core::PasteBehavior)> = batch1
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Input { id, config } => Some((*id, config.auto_focus, config.paste_behavior)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(input_configs.len(), 2, "expected one composer input per ACP column");
+    let input_a = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::InputValue { id, text, .. } if text == "init-a" => Some(*id),
+            _ => None,
+        })
+        .expect("input_a");
+    let input_b = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::InputValue { id, text, .. } if text == "init-b" => Some(*id),
+            _ => None,
+        })
+        .expect("input_b");
+    assert!(
+        input_configs.iter().all(|(_, af, _)| !*af),
+        "composer inputs must not arm uncancellable delayed auto_focus on mount"
+    );
+    assert!(
+        input_configs.iter().all(|(_, _, pb)| *pb == nsh_core::PasteBehavior::Report),
+        "composer inputs must use PasteBehavior::Report for direct per-input paste"
+    );
+    core.run_component_tasks();
+    let batch_mount_focus = core.commit();
+    assert_eq!(
+        focus_cmds(batch_mount_focus.as_ref()),
+        vec![input_a],
+        "only the active column's ACP composer should receive Focus after mount"
+    );
+
+    // Focusing Tab B's input activates column B without bouncing focus back to Tab A.
+    core.component_event(input_a, EventKind::Focus, &EventPayload::None);
+    let b_focus_a = core.commit();
+    update_keymap(b_focus_a.as_ref(), &mut keymap);
+    assert!(
+        keymap
+            .as_ref()
+            .and_then(|km| km.find(Keystroke { modifiers: Modifiers { cmd: true, ..Default::default() }, key: Key::Char('v') }, true, false).fired())
+            .is_none(),
+        "focused ACP composer must not bind a global cmd+v shortcut"
+    );
+
+    core.component_event(input_a, EventKind::Blur, &EventPayload::None);
+    core.component_event(input_b, EventKind::Focus, &EventPayload::None);
+    let b_switch = core.commit();
+    update_keymap(b_switch.as_ref(), &mut keymap);
+    assert!(
+        focus_cmds(b_switch.as_ref()).is_empty(),
+        "switching focus natively to Tab B must not bounce Focus back to Tab A or re-emit Focus, got {:?}",
+        focus_cmds(b_switch.as_ref())
+    );
+
+    // Programmatic pending_focus on inactive Tab A (e.g. clear_composer) must NOT steal focus from Tab B.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+            assert_eq!(
+                shell.columns.with_untracked(|c| c.get("/tmp/ws-main").map(|cols| cols.active_group)),
+                Some(group_b),
+                "focusing Tab B should make column B active"
+            );
+            assert!(!shell.focus_pending.get_untracked(), "focus_pending must stay cleared");
+            let live_a = LIVE_A.with(|s| s.borrow().clone().expect("live_a"));
+            clear_composer(&live_a, true);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    let b_bg_clear = core.commit();
+    assert!(
+        focus_cmds(b_bg_clear.as_ref()).is_empty(),
+        "pending_focus on inactive Tab A must not steal focus from active Tab B, got {:?}",
+        focus_cmds(b_bg_clear.as_ref())
+    );
+
+    // Opening Command Palette + OS window refocus + showing a tab in another workspace must NEVER steal focus.
+    core.component_event(input_b, EventKind::Blur, &EventPayload::None);
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(|_| {
+            let hub = TEST_HUB.with(|h| h.borrow().expect("hub"));
+            let shell = TEST_SHELL.with(|s| s.borrow().expect("shell"));
+            hub.palette.set(Some(PaletteOpen { n: 1, self_: None }));
+            hub.palette_focused.set(true);
+            // Showing a tab in another workspace must not set focus_pending in the current workspace.
+            shell.show(OTHER_WS_TAB);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    let b_palette = core.commit();
+    assert!(
+        focus_cmds(b_palette.as_ref()).is_empty(),
+        "opening Command Palette or showing another workspace's tab must not steal focus, got {:?}",
+        focus_cmds(b_palette.as_ref())
+    );
+
+    // Even if palette_focused momentarily drops while palette stays open, OS refocus must not steal focus.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 3,
+        run: RustCall::Op(Box::new(|_| {
+            let hub = TEST_HUB.with(|h| h.borrow().expect("hub"));
+            hub.palette_focused.set(false);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+    let _ = core.commit();
+    set_window_focused(&mut core, false);
+    let _ = core.commit();
+    set_window_focused(&mut core, true);
+    let b_win_palette = core.commit();
+    assert!(
+        focus_cmds(b_win_palette.as_ref()).is_empty(),
+        "OS window refocus while Command Palette is open must not steal focus to ACP, got {:?}",
+        focus_cmds(b_win_palette.as_ref())
+    );
+
+    // Direct per-input EventKind::Paste works independently in both ACP tabs for text, URLs, and images.
+    let paste_a = nsh_core::PasteEvent::new("hello in tab A");
+    assert!(core.component_event(input_a, EventKind::Paste, &EventPayload::Paste(Box::new(paste_a))));
+    let _ = core.commit();
+
+    let paste_b_url = nsh_core::PasteEvent::new("https://github.com/acme/rivet/pull/77");
+    assert!(core.component_event(input_b, EventKind::Paste, &EventPayload::Paste(Box::new(paste_b_url))));
+    let _ = core.commit();
+
+    // 1x1 valid PNG bytes for image paste test.
+    let tiny_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+    ];
+    let mut paste_b_img = nsh_core::PasteEvent::new("");
+    paste_b_img.files.push(nsh_core::PastedFile::image(tiny_png));
+    assert!(core.component_event(input_b, EventKind::Paste, &EventPayload::Paste(Box::new(paste_b_img))));
+    let _ = core.commit();
+
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 4,
+        run: RustCall::Op(Box::new(|_| {
+            let live_a = LIVE_A.with(|s| s.borrow().clone().expect("live_a"));
+            let live_b = LIVE_B.with(|s| s.borrow().clone().expect("live_b"));
+            assert!(serialize_composer(&live_a).contains("hello in tab A"));
+            assert!(live_a.attachments.with_untracked(Vec::is_empty));
+            let text_b = serialize_composer(&live_b);
+            assert!(text_b.contains("[↗ "), "expected link chip in tab B, got {text_b:?}");
+            assert!(text_b.contains("[Image #1]"), "expected image chip in tab B, got {text_b:?}");
+            assert!(
+                live_b.attachments.with_untracked(|list| list.iter().any(|a| matches!(a.kind, AttachmentKind::Image { .. }))),
+                "tab B should have an image attachment"
+            );
+            close(TAB_A);
+            close(TAB_B);
+            TEST_SHELL.with(|s| s.borrow_mut().take());
+            TEST_HUB.with(|h| h.borrow_mut().take());
+            LIVE_A.with(|s| s.borrow_mut().take());
+            LIVE_B.with(|s| s.borrow_mut().take());
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
 }

@@ -34,6 +34,7 @@ pub(super) enum SuggestionAction {
     AttachFile(String),
     AttachChanges,
     AttachTerminal { term_id: u64, title: String },
+    InsertSemanticBlock(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +273,73 @@ pub(super) fn mention_suggestions(
         });
     }
 
+    items.truncate(12);
+    (!items.is_empty()).then_some(SlashMenu { from, items })
+}
+
+/// Finds a `><query>` semantic block token ending at `caret_byte` anywhere
+/// inside `text` (at index 0 or immediately after whitespace).
+pub(super) fn active_semantic_token(text: &str, caret_byte: usize) -> Option<(usize, &str)> {
+    let at = caret_byte.min(text.len());
+    let before = &text[..at];
+    let word_start = before
+        .rfind(char::is_whitespace)
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &before[word_start..];
+    let query = token.strip_prefix('>')?;
+    if query.starts_with(['>', '=', '/', '!', '?']) || query.contains('<') || query.contains('>') {
+        return None;
+    }
+    Some((word_start, query))
+}
+
+/// Builds `>` semantic block autocomplete suggestions from configured and
+/// auto-discovered skill/command blocks.
+pub(super) fn semantic_suggestions(
+    text: &str,
+    caret_byte: usize,
+    blocks: &[crate::semantic_blocks::ResolvedSemanticBlock],
+) -> Option<SlashMenu> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let (from, raw_query) = active_semantic_token(text, caret_byte)?;
+    let q_lower = raw_query.to_ascii_lowercase();
+    let mut exact = Vec::new();
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+
+    for block in blocks {
+        if !block.enabled {
+            continue;
+        }
+        let tag_lower = block.tag.to_ascii_lowercase();
+        let desc_lower = block.description.to_ascii_lowercase();
+        let item = SlashSuggestion {
+            name: block.tag.clone(),
+            description: block.description.clone(),
+            hint: Some(block.source.badge().to_owned()),
+            insert: format!(">{} ", block.tag),
+            action: SuggestionAction::InsertSemanticBlock(block.tag.clone()),
+        };
+        if q_lower.is_empty() {
+            prefix.push(item);
+        } else if tag_lower == q_lower {
+            exact.push(item);
+        } else if tag_lower.starts_with(&q_lower) {
+            prefix.push(item);
+        } else if tag_lower.contains(&q_lower) || desc_lower.contains(&q_lower) {
+            contains.push(item);
+        }
+    }
+
+    prefix.sort_by(|a, b| a.name.cmp(&b.name));
+    contains.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut items = Vec::new();
+    items.extend(exact);
+    items.extend(prefix);
+    items.extend(contains);
     items.truncate(12);
     (!items.is_empty()).then_some(SlashMenu { from, items })
 }

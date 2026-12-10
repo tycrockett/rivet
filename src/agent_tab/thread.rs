@@ -59,6 +59,7 @@ pub(super) fn thought_header_label(streaming: bool, expanded: bool, duration_ms:
 
 pub(super) fn semantic_text_card(
     tag: String,
+    args: String,
     content: String,
     font_size: f32,
     max_lines: Option<u32>,
@@ -66,6 +67,33 @@ pub(super) fn semantic_text_card(
     on_open_link: Option<&Rc<dyn Fn(String)>>,
     max_w: f32,
 ) -> View {
+    let mut header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .min_w(px(0.0))
+        .child(
+            text(tag)
+                .font_family(terminals::font_family())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .flex_shrink_0()
+                .number_of_lines(1)
+                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+        );
+    let trimmed_args = args.trim();
+    if !trimmed_args.is_empty() {
+        header = header.child(
+            text(trimmed_args.to_owned())
+                .font_family(terminals::font_family())
+                .text_size(px(11.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_color(muted()),
+        );
+    }
     let mut card = view()
         .max_w(px(max_w))
         .rounded(px(8.0))
@@ -74,14 +102,7 @@ pub(super) fn semantic_text_card(
         .px(px(12.0))
         .py(px(8.0))
         .gap(px(4.0))
-        .child(
-            text(tag)
-                .font_family(terminals::font_family())
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .number_of_lines(1)
-                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
-        );
+        .child(header);
     if !content.is_empty() {
         card = card.child(paint_tagged_text(
             &content,
@@ -142,8 +163,8 @@ pub(super) fn render_user_prompt_body(
                     );
                 }
             }
-            ComposerPart::Block { tag, content } => {
-                col = col.child(semantic_text_card(tag, content, font_size, None, links, on_open_link, max_w));
+            ComposerPart::Block { tag, args, content } => {
+                col = col.child(semantic_text_card(tag, args, content, font_size, None, links, on_open_link, max_w));
             }
         }
     }
@@ -511,7 +532,7 @@ pub(super) fn entry_row(
                         .enumerate()
                         .map(|(idx, p)| match p {
                             ComposerPart::Text(_) => (idx, None),
-                            ComposerPart::Block { tag, .. } => (idx, Some(tag.clone())),
+                            ComposerPart::Block { tag, args, .. } => (idx, Some((tag.clone(), args.clone()))),
                         })
                         .collect::<Vec<_>>()
                 })
@@ -579,9 +600,36 @@ pub(super) fn entry_row(
                                                     })
                                                 },
                                             ),
-                                            Some(tag_name) => {
+                                            Some((tag_name, tag_args)) => {
                                                 let md_cwd_body = md_cwd.clone();
                                                 let click_cwd_body = click_cwd.clone();
+                                                let mut hdr = view()
+                                                    .w_full()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .min_w(px(0.0))
+                                                    .child(
+                                                        text(tag_name)
+                                                            .font_family(terminals::font_family())
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .flex_shrink_0()
+                                                            .number_of_lines(1)
+                                                            .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                                    );
+                                                let trimmed_args = tag_args.trim();
+                                                if !trimmed_args.is_empty() {
+                                                    hdr = hdr.child(
+                                                        text(trimmed_args.to_owned())
+                                                            .font_family(terminals::font_family())
+                                                            .text_size(px(11.0))
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .number_of_lines(1)
+                                                            .text_color(muted()),
+                                                    );
+                                                }
                                                 view()
                                                     .w_full()
                                                     .rounded(px(8.0))
@@ -590,14 +638,7 @@ pub(super) fn entry_row(
                                                     .px(px(12.0))
                                                     .py(px(8.0))
                                                     .gap(px(4.0))
-                                                    .child(
-                                                        text(tag_name)
-                                                            .font_family(terminals::font_family())
-                                                            .text_size(px(11.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .number_of_lines(1)
-                                                            .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
-                                                    )
+                                                    .child(hdr)
                                                     .child(when(
                                                         move || {
                                                             parsed_parts.with(|opt| {

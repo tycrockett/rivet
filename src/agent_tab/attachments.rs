@@ -226,6 +226,37 @@ pub(super) fn leading_command_span_in(body: &str, in_walk: bool) -> Option<(usiz
     (cmd_len > 0).then_some((lead, lead + prefix_len + cmd_len, tone))
 }
 
+/// Returns whether `body` contains any leading command highlight or styled
+/// inline attachment/link chip that requires the tagged text backdrop over
+/// `input()`. Plain text returns `false` so the native `NSTextView` can paint
+/// its own text directly with zero cursor/wrap/scroll drift.
+pub(super) fn needs_tagged_overlay(body: &str, links: &[(String, String)], in_walk: bool) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    if leading_command_span_in(body, in_walk).is_some() {
+        return true;
+    }
+    let mut pos = 0;
+    while let Some(rel) = body[pos..].find('[') {
+        let start = pos + rel;
+        if let Some(close) = body[start + 1..].find(']') {
+            let end = start + 1 + close + 1;
+            let tok = &body[start..end];
+            if tok.starts_with("[Image #")
+                || tok.starts_with("[Note: ")
+                || tok.starts_with("[File: ")
+                || tok.starts_with("[Context: ")
+                || links.iter().any(|(tag, _)| tag == tok)
+            {
+                return true;
+            }
+        }
+        pos = start + 1;
+    }
+    false
+}
+
 /// Paints a user message with `[Image #N]`, `[Note: ...]`, and inline link chip
 /// (`[↗ ...]`) tags styled as subtle themed pills. Pass `line_height: None` in
 /// the composer backdrop so it matches multiline `input()`'s natural line
@@ -241,6 +272,18 @@ pub(super) fn paint_tagged_text(
     paint_tagged_text_in(body, font_size, line_height, max_lines, links, on_open_link, false)
 }
 
+/// Composer-backdrop variant of [`paint_tagged_text_in`] that keeps `FontWeight::NORMAL`
+/// on pills and command highlights so every monospace glyph has the exact same
+/// advance width as the underlying native `NSTextView` (preventing caret drift).
+pub(super) fn paint_tagged_text_composer(
+    body: &str,
+    font_size: f32,
+    links: &[(String, String)],
+    in_walk: bool,
+) -> AnyElement {
+    paint_tagged_text_impl(body, font_size, None, None, links, None, in_walk, false)
+}
+
 pub(super) fn paint_tagged_text_in(
     body: &str,
     font_size: f32,
@@ -249,6 +292,20 @@ pub(super) fn paint_tagged_text_in(
     links: &[(String, String)],
     on_open_link: Option<&Rc<dyn Fn(String)>>,
     in_walk: bool,
+) -> AnyElement {
+    paint_tagged_text_impl(body, font_size, line_height, max_lines, links, on_open_link, in_walk, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tagged_text_impl(
+    body: &str,
+    font_size: f32,
+    line_height: Option<f32>,
+    max_lines: Option<u32>,
+    links: &[(String, String)],
+    on_open_link: Option<&Rc<dyn Fn(String)>>,
+    in_walk: bool,
+    bold_pills: bool,
 ) -> AnyElement {
     let v = theme::current().vars;
     let mut out = text("")
@@ -276,13 +333,14 @@ pub(super) fn paint_tagged_text_in(
             CommandSpanTone::WalkPlan => success(),
             CommandSpanTone::WalkEnd => muted(),
         };
-        out = out.child(
-            text(body[lead..end].to_owned())
-                .text_color(c)
-                .font_weight(FontWeight::MEDIUM)
-                .bg(Rgba { a: 0.20, ..c })
-                .rounded(px(5.0)),
-        );
+        let mut span = text(body[lead..end].to_owned())
+            .text_color(c)
+            .bg(Rgba { a: 0.20, ..c })
+            .rounded(px(5.0));
+        if bold_pills {
+            span = span.font_weight(FontWeight::MEDIUM);
+        }
+        out = out.child(span);
         pos = end;
     }
     while let Some(rel) = body[pos..].find('[') {
@@ -312,9 +370,11 @@ pub(super) fn paint_tagged_text_in(
                 let c = rgb(hex);
                 let mut pill = text(tok.to_owned())
                     .text_color(c)
-                    .font_weight(FontWeight::MEDIUM)
                     .bg(Rgba { a: alpha, ..c })
                     .rounded(px(5.0));
+                if bold_pills {
+                    pill = pill.font_weight(FontWeight::MEDIUM);
+                }
                 if let (Some(url), Some(open)) = (link_url, on_open_link) {
                     let open = open.clone();
                     let target = url.to_owned();
@@ -353,26 +413,38 @@ pub(super) fn paint_tagged_text_in(
     out.into_element()
 }
 
-pub(super) async fn handle_paste(live: &LiveAgent, active: Option<ActiveInput>) {
-    if let Some(img) = clipboard_image().await {
-        if let Some((mime, data)) = parse_data_uri(&img.url) {
-            attach_image(live, active.as_ref(), img.url, mime, data);
-            return;
-        }
-    }
-    let files = clipboard_files().await;
+pub(super) fn handle_paste_event(live: &LiveAgent, active: Option<&ActiveInput>, ev: &PasteEvent) {
     let mut attached_any = false;
-    for uri in files {
-        if attach_image_file_uri(live, active.as_ref(), &uri) {
+    for file in &ev.files {
+        if file.data.is_empty() {
+            continue;
+        }
+        let mime = if file.mime.starts_with("image/") {
+            file.mime.as_str()
+        } else if let Some(sniffed) = nsh_clip::image_mime(&file.data) {
+            sniffed
+        } else {
+            continue;
+        };
+        let preview_url = nsh_clip::data_uri(mime, &file.data);
+        if let Some((mime_owned, data)) = parse_data_uri(&preview_url) {
+            attach_image(live, active, preview_url, mime_owned, data);
             attached_any = true;
         }
     }
     if attached_any {
         return;
     }
-    let pasted = clipboard_string().await;
-    if !pasted.is_empty() {
-        paste_text_into_composer(live, active.as_ref(), &pasted);
+    for uri in &ev.uris {
+        if attach_image_file_uri(live, active, uri) {
+            attached_any = true;
+        }
+    }
+    if attached_any {
+        return;
+    }
+    if !ev.text.is_empty() {
+        paste_text_into_composer(live, active, &ev.text);
     }
 }
 
@@ -1281,9 +1353,80 @@ pub(super) fn expand_link_tags(text: &str, attachments: &[Attachment]) -> String
     out
 }
 
-/// Expands link chips and note attachments into the text prompt and appends image content blocks.
+/// Expands any configured/discovered skill-backed semantic blocks (`<tag>` or
+/// `<tag args="...">`) into their wire instructions while leaving plain ad-hoc
+/// XML semantic tags untouched.
+pub(super) fn expand_semantic_blocks_in_text(text: &str, cwd: Option<&str>) -> String {
+    if !text.contains("</") {
+        return text.to_owned();
+    }
+    let parts = parse_semantic_parts(text, false);
+    if !parts.iter().any(|p| matches!(p, ComposerPart::Block { .. })) {
+        return text.to_owned();
+    }
+    let resolved = crate::semantic_blocks::resolve_all(cwd, false);
+    if resolved.is_empty() {
+        return text.to_owned();
+    }
+    let mut any_expanded = false;
+    let mut rendered_parts: Vec<(bool, String)> = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ComposerPart::Text(t) => rendered_parts.push((false, t)),
+            ComposerPart::Block { tag, args, content } => {
+                let matched = resolved
+                    .iter()
+                    .find(|b| b.tag.eq_ignore_ascii_case(&tag) && b.has_skill_instructions());
+                if let Some(block) = matched.and_then(|b| crate::semantic_blocks::expand_block_wire(b, &args, &content)) {
+                    any_expanded = true;
+                    rendered_parts.push((true, block));
+                } else {
+                    let open = crate::semantic_blocks::format_open_tag(&tag, &args);
+                    rendered_parts.push((true, format!("{open}{content}</{tag}>")));
+                }
+            }
+        }
+    }
+    if !any_expanded {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut prev_was_block = false;
+    for (is_block, chunk) in rendered_parts {
+        if chunk.is_empty() {
+            continue;
+        }
+        if is_block {
+            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push('\n');
+            }
+            out.push_str(&chunk);
+            prev_was_block = true;
+        } else {
+            if prev_was_block && !out.is_empty() && !chunk.starts_with(char::is_whitespace) {
+                out.push('\n');
+            }
+            out.push_str(&chunk);
+            prev_was_block = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Expands link chips, skill-backed semantic blocks, and note attachments into
+/// the text prompt and appends image/resource content blocks.
+#[cfg(test)]
 pub(super) fn build_prompt_blocks(draft: &str, attachments: &[Attachment]) -> Vec<PromptBlock> {
+    build_prompt_blocks_for_cwd(draft, attachments, None)
+}
+
+pub(super) fn build_prompt_blocks_for_cwd(
+    draft: &str,
+    attachments: &[Attachment],
+    cwd: Option<&str>,
+) -> Vec<PromptBlock> {
     let mut text = expand_link_tags(draft.trim(), attachments);
+    text = expand_semantic_blocks_in_text(&text, cwd);
     let mut extra_notes = Vec::new();
     for att in attachments {
         if let AttachmentKind::Note { name, content } = &att.kind {

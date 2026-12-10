@@ -3,7 +3,21 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ComposerPart {
     Text(String),
-    Block { tag: String, content: String },
+    Block { tag: String, args: String, content: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum SegmentSlot {
+    Text,
+    BlockTag,
+    BlockArgs,
+    BlockBody,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct FocusTarget {
+    pub(super) seg_id: u64,
+    pub(super) slot: SegmentSlot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,12 +36,15 @@ pub(super) struct ComposerSegment {
 #[derive(Clone, PartialEq)]
 pub(super) enum ComposerSegmentKind {
     Text { text: Signal<String> },
-    Block { tag: SharedString, content: Signal<String> },
+    Block {
+        tag: Signal<String>,
+        args: Signal<String>,
+        content: Signal<String>,
+    },
 }
 
 #[derive(Clone)]
 pub(super) struct ActiveInput {
-    pub(super) seg_id: u64,
     pub(super) text: Signal<String>,
     pub(super) selection: Signal<(usize, usize)>,
     pub(super) force_sel: Signal<(u32, u32)>,
@@ -45,11 +62,19 @@ impl ComposerSegment {
         owner.run(|| Self::new_text_in_current_owner(initial))
     }
 
-    pub(super) fn new_block(owner: Owner, tag: impl Into<SharedString>, initial: String) -> Self {
+    pub(super) fn new_block(
+        owner: Owner,
+        tag: impl Into<String>,
+        args: impl Into<String>,
+        initial: String,
+    ) -> Self {
+        let tag = tag.into();
+        let args = args.into();
         owner.run(|| Self {
             id: next_key(),
             kind: ComposerSegmentKind::Block {
-                tag: tag.into(),
+                tag: signal(tag),
+                args: signal(args),
                 content: signal(initial),
             },
         })
@@ -59,6 +84,30 @@ impl ComposerSegment {
         match &self.kind {
             ComposerSegmentKind::Text { text } => *text,
             ComposerSegmentKind::Block { content, .. } => *content,
+        }
+    }
+
+    pub(super) fn slot_signal(&self, slot: SegmentSlot) -> Option<Signal<String>> {
+        match (&self.kind, slot) {
+            (ComposerSegmentKind::Text { text }, SegmentSlot::Text) => Some(*text),
+            (ComposerSegmentKind::Block { tag, .. }, SegmentSlot::BlockTag) => Some(*tag),
+            (ComposerSegmentKind::Block { args, .. }, SegmentSlot::BlockArgs) => Some(*args),
+            (ComposerSegmentKind::Block { content, .. }, SegmentSlot::BlockBody) => Some(*content),
+            _ => None,
+        }
+    }
+
+    pub(super) fn entry_slot_from_top(&self) -> SegmentSlot {
+        match &self.kind {
+            ComposerSegmentKind::Text { .. } => SegmentSlot::Text,
+            ComposerSegmentKind::Block { .. } => SegmentSlot::BlockArgs,
+        }
+    }
+
+    pub(super) fn entry_slot_from_bottom(&self) -> SegmentSlot {
+        match &self.kind {
+            ComposerSegmentKind::Text { .. } => SegmentSlot::Text,
+            ComposerSegmentKind::Block { .. } => SegmentSlot::BlockBody,
         }
     }
 }
@@ -116,7 +165,8 @@ pub(super) fn detect_semantic_trigger(prev: &str, next: &str, caret_before: Opti
 }
 
 /// Serializes interleaved ordinary text and semantic blocks into a standard
-/// text prompt, rendering each block as `<tag>content</tag>` in position.
+/// text prompt, rendering each block as `<tag>content</tag>` (or
+/// `<tag args="...">content</tag>` when header args are present) in position.
 pub(super) fn serialize_composer_parts(parts: &[ComposerPart]) -> String {
     let mut out = String::new();
     let mut prev_was_block = false;
@@ -132,16 +182,25 @@ pub(super) fn serialize_composer_parts(parts: &[ComposerPart]) -> String {
                 out.push_str(t);
                 prev_was_block = false;
             }
-            ComposerPart::Block { tag, content } => {
+            ComposerPart::Block { tag, args, content } => {
+                let clean_tag = tag.trim();
+                if clean_tag.is_empty() {
+                    if !content.is_empty() {
+                        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                            out.push('\n');
+                        }
+                        out.push_str(content);
+                    }
+                    prev_was_block = false;
+                    continue;
+                }
                 if !out.is_empty() && !out.ends_with(char::is_whitespace) {
                     out.push('\n');
                 }
-                out.push('<');
-                out.push_str(tag);
-                out.push('>');
+                out.push_str(&crate::semantic_blocks::format_open_tag(clean_tag, args));
                 out.push_str(content);
                 out.push_str("</");
-                out.push_str(tag);
+                out.push_str(clean_tag);
                 out.push('>');
                 prev_was_block = true;
             }
@@ -156,21 +215,58 @@ pub(super) fn is_valid_xml_semantic_tag(tag: &str) -> bool {
         && !tag.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>'))
 }
 
+/// Parses the interior of an opening semantic tag (`<tag>` or `<tag args="...">`).
+/// Rejects arbitrary HTML attributes (e.g. `<div class="x">`) so ordinary HTML
+/// snippets remain plain text.
+pub(super) fn parse_open_semantic_tag(inner: &str) -> Option<(&str, String)> {
+    if is_valid_xml_semantic_tag(inner) {
+        return Some((inner, String::new()));
+    }
+    let split = inner.find(char::is_whitespace)?;
+    let tag = &inner[..split];
+    if !is_valid_xml_semantic_tag(tag) {
+        return None;
+    }
+    let rest = inner[split..].trim();
+    let after_eq = rest.strip_prefix("args=")?;
+    let quoted = after_eq.strip_prefix('"')?.strip_suffix('"')?;
+    if quoted.contains('"') {
+        return None;
+    }
+    Some((tag, crate::semantic_blocks::unescape_xml_attr(quoted)))
+}
+
 pub(super) fn strip_outer_newlines(s: &str) -> &str {
     let s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
     s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
 }
 
+fn find_nested_open_tag(haystack: &str, tag: &str) -> Option<usize> {
+    let mut offset = 0;
+    let prefix = format!("<{tag}");
+    while let Some(rel) = haystack[offset..].find(&prefix) {
+        let start = offset + rel;
+        let after = start + prefix.len();
+        if let Some(rel_close) = haystack[after..].find('>') {
+            let inner = &haystack[start + 1..after + rel_close];
+            if parse_open_semantic_tag(inner).is_some_and(|(t, _)| t == tag) {
+                return Some(after + rel_close + 1);
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
 pub(super) fn find_closing_tag(s: &str, after_open: usize, tag: &str) -> Option<(usize, usize)> {
-    let open_pat = format!("<{tag}>");
     let close_pat = format!("</{tag}>");
     let mut pos = after_open;
     let mut depth = 1usize;
     while pos < s.len() {
         let next_close = s[pos..].find(&close_pat).map(|o| pos + o)?;
-        if let Some(next_open_rel) = s[pos..next_close].find(&open_pat) {
+        if let Some(after_nested) = find_nested_open_tag(&s[pos..next_close], tag) {
             depth += 1;
-            pos = pos + next_open_rel + open_pat.len();
+            pos += after_nested;
         } else {
             depth -= 1;
             if depth == 0 {
@@ -299,8 +395,8 @@ pub(super) fn parse_semantic_parts(input: &str, skip_code: bool) -> Vec<Composer
         if bytes[i] == b'<' {
             if let Some(rel_close) = input[i + 1..].find('>') {
                 let close_angle = i + 1 + rel_close;
-                let tag = &input[i + 1..close_angle];
-                if is_valid_xml_semantic_tag(tag) {
+                let inner = &input[i + 1..close_angle];
+                if let Some((tag, args)) = parse_open_semantic_tag(inner) {
                     if let Some((content_end, after_close)) = find_closing_tag(input, close_angle + 1, tag) {
                         if i > text_start {
                             raw.push(ComposerPart::Text(input[text_start..i].to_owned()));
@@ -308,6 +404,7 @@ pub(super) fn parse_semantic_parts(input: &str, skip_code: bool) -> Vec<Composer
                         let body = strip_outer_newlines(&input[close_angle + 1..content_end]);
                         raw.push(ComposerPart::Block {
                             tag: tag.to_owned(),
+                            args,
                             content: body.to_owned(),
                         });
                         found_block = true;
@@ -908,8 +1005,9 @@ pub(super) fn composer_snapshot(live: &LiveAgent) -> Vec<ComposerPart> {
         segs.iter()
             .map(|seg| match &seg.kind {
                 ComposerSegmentKind::Text { text } => ComposerPart::Text(text.get_untracked()),
-                ComposerSegmentKind::Block { tag, content } => ComposerPart::Block {
-                    tag: tag.to_string(),
+                ComposerSegmentKind::Block { tag, args, content } => ComposerPart::Block {
+                    tag: tag.get_untracked(),
+                    args: args.get_untracked(),
                     content: content.get_untracked(),
                 },
             })
@@ -981,8 +1079,28 @@ pub(super) fn composer_trailing_text_signal(live: &LiveAgent) -> Option<(u64, Si
     })
 }
 
+pub(super) fn request_slot_focus(live: &LiveAgent, seg_id: u64, slot: SegmentSlot, offset: Option<u32>) {
+    live.pending_focus
+        .set(Some((next_key(), FocusTarget { seg_id, slot }, offset)));
+}
+
 pub(super) fn request_segment_focus(live: &LiveAgent, seg_id: u64, offset: Option<u32>) {
-    live.pending_focus.set(Some((next_key(), seg_id, offset)));
+    let slot = live
+        .composer_segments
+        .with_untracked(|segs| {
+            segs.iter().find(|s| s.id == seg_id).map(|s| match s.kind {
+                ComposerSegmentKind::Text { .. } => SegmentSlot::Text,
+                ComposerSegmentKind::Block { .. } => {
+                    if offset == Some(0) {
+                        SegmentSlot::BlockArgs
+                    } else {
+                        SegmentSlot::BlockBody
+                    }
+                }
+            })
+        })
+        .unwrap_or(SegmentSlot::Text);
+    request_slot_focus(live, seg_id, slot, offset);
 }
 
 pub(super) fn clear_composer(live: &LiveAgent, focus: bool) {
@@ -1025,8 +1143,8 @@ pub(super) fn set_composer_plain_text(live: &LiveAgent, text_val: String, focus_
         for part in parts {
             match part {
                 ComposerPart::Text(t) => next_segs.push(ComposerSegment::new_text(owner, t)),
-                ComposerPart::Block { tag, content } => {
-                    next_segs.push(ComposerSegment::new_block(owner, tag, content));
+                ComposerPart::Block { tag, args, content } => {
+                    next_segs.push(ComposerSegment::new_block(owner, tag, args, content));
                 }
             }
         }
@@ -1074,12 +1192,13 @@ pub(super) fn set_composer_plain_text(live: &LiveAgent, text_val: String, focus_
 }
 
 pub(super) fn transform_text_to_semantic_block(live: &LiveAgent, seg_id: u64, trigger: SemanticTrigger) {
-    let block = ComposerSegment::new_block(live.owner, trigger.tag, String::new());
+    let block = ComposerSegment::new_block(live.owner, trigger.tag, String::new(), String::new());
     let block_id = block.id;
     let owner = live.owner;
-    // Set pending_focus before mutating segments so mount-time auto_focus sees it
-    // regardless of whether `each` mounts synchronously or on flush.
-    request_segment_focus(live, block_id, Some(0));
+    // Land the cursor right next to the header title so the user can add args
+    // immediately (or press Enter/Down to drop into the block body, or Backspace/Left
+    // to edit the tag name).
+    request_slot_focus(live, block_id, SegmentSlot::BlockArgs, Some(0));
     let mut transformed = false;
     batch(|| {
         let mut update_text: Option<(Signal<String>, String)> = None;
@@ -1123,7 +1242,7 @@ pub(super) fn transform_text_to_semantic_block(live: &LiveAgent, seg_id: u64, tr
 }
 
 pub(super) fn remove_semantic_block(live: &LiveAgent, block_id: u64) {
-    let mut focus_target: Option<(u64, Option<u32>)> = None;
+    let mut focus_target: Option<(u64, SegmentSlot, Option<u32>)> = None;
     batch(|| {
         let mut merge_text: Option<(Signal<String>, String)> = None;
         live.composer_segments.update(|segs| {
@@ -1148,14 +1267,14 @@ pub(super) fn remove_semantic_block(live: &LiveAgent, block_id: u64) {
                     let join_u16 = utf16_of(&left, left.len());
                     merge_text = Some((prev_sig, format!("{left}{right}")));
                     segs.drain(idx..=idx + 1);
-                    focus_target = Some((prev_id, Some(join_u16)));
+                    focus_target = Some((prev_id, SegmentSlot::Text, Some(join_u16)));
                 }
                 _ => {
                     segs.remove(idx);
                     if let Some(prev) = idx.checked_sub(1).and_then(|p| segs.get(p)) {
-                        focus_target = Some((prev.id, None));
+                        focus_target = Some((prev.id, prev.entry_slot_from_bottom(), None));
                     } else if let Some(next) = segs.get(idx) {
-                        focus_target = Some((next.id, Some(0)));
+                        focus_target = Some((next.id, next.entry_slot_from_top(), Some(0)));
                     }
                 }
             }
@@ -1164,8 +1283,8 @@ pub(super) fn remove_semantic_block(live: &LiveAgent, block_id: u64) {
             prev_sig.set(merged);
         }
     });
-    if let Some((target_id, offset)) = focus_target {
-        request_segment_focus(live, target_id, offset);
+    if let Some((target_id, slot, offset)) = focus_target {
+        request_slot_focus(live, target_id, slot, offset);
     }
     prune_removed_tags(live);
 }
@@ -1188,7 +1307,7 @@ pub(super) fn prune_empty_text_segment(live: &LiveAgent, seg_id: u64) {
 }
 
 pub(super) fn focus_prev_from_empty_text(live: &LiveAgent, seg_id: u64) {
-    let mut target_id = None;
+    let mut target: Option<(u64, SegmentSlot)> = None;
     live.composer_segments.update(|segs| {
         let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
             return;
@@ -1196,13 +1315,13 @@ pub(super) fn focus_prev_from_empty_text(live: &LiveAgent, seg_id: u64) {
         let Some(prev_idx) = idx.checked_sub(1) else {
             return;
         };
-        target_id = Some(segs[prev_idx].id);
+        target = Some((segs[prev_idx].id, segs[prev_idx].entry_slot_from_bottom()));
         if idx + 1 < segs.len() {
             segs.remove(idx);
         }
     });
-    if let Some(prev_id) = target_id {
-        request_segment_focus(live, prev_id, None);
+    if let Some((prev_id, slot)) = target {
+        request_slot_focus(live, prev_id, slot, None);
     }
 }
 
@@ -1223,11 +1342,14 @@ pub(super) fn caret_at_segment_edges(
     let mut at_top = !text[..caret_byte].contains('\n');
     let mut at_bottom = !text[caret_byte..].contains('\n');
     if let Some((caret_y, caret_h, content_h, top_pad)) = visual {
-        if caret_h > 0.0 && content_h > caret_h * 1.5 {
-            if caret_y > top_pad + caret_h * 0.5 {
+        // Require `content_h >= caret_h * 1.85` (genuinely 2+ visual lines) so minor
+        // line-metric differences between `nsh-core` and AppKit on a single-line input
+        // never falsely clear `at_top` or `at_bottom` and block arrow-key navigation.
+        if caret_h > 0.0 && content_h >= caret_h * 1.85 {
+            if caret_y > top_pad + caret_h * 0.55 {
                 at_top = false;
             }
-            if (caret_y - top_pad) + caret_h < content_h - caret_h * 0.5 {
+            if (caret_y - top_pad) + caret_h < content_h - caret_h * 0.55 {
                 at_bottom = false;
             }
         }
@@ -1235,24 +1357,29 @@ pub(super) fn caret_at_segment_edges(
     (at_top, at_bottom)
 }
 
-/// Handles pressing Up from the top line of composer segment `focused_seg_id`:
-/// - Moves to the end of the previous segment when `idx > 0`.
+/// Handles pressing Up from the top line of composer focus target `target`:
+/// - From `BlockBody`, moves up into the block's header (`BlockArgs`, end).
+/// - Otherwise moves to the bottom of the previous segment when `idx > 0`.
 /// - Highlights the bottom-most queued prompt when queued prompts are present.
 /// - Otherwise, if segment 0 is a semantic block, inserts a leading empty text
 ///   segment above it and focuses it so the user can leave the block upward.
 /// - Otherwise highlights the most recent sent user prompt in the transcript.
-pub(super) fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> bool {
+pub(super) fn navigate_composer_up_target(live: &LiveAgent, target: FocusTarget) -> bool {
+    if target.slot == SegmentSlot::BlockBody {
+        request_slot_focus(live, target.seg_id, SegmentSlot::BlockArgs, None);
+        return true;
+    }
     let seg_info = live.composer_segments.with_untracked(|segs| {
-        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
-        let prev_id = idx.checked_sub(1).map(|p| segs[p].id);
+        let idx = segs.iter().position(|s| s.id == target.seg_id)?;
+        let prev = idx.checked_sub(1).map(|p| (segs[p].id, segs[p].entry_slot_from_bottom()));
         let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
-        Some((idx, prev_id, is_block))
+        Some((idx, prev, is_block))
     });
-    let Some((idx, prev_id, is_block)) = seg_info else {
+    let Some((idx, prev, is_block)) = seg_info else {
         return false;
     };
-    if let Some(prev_id) = prev_id {
-        request_segment_focus(live, prev_id, None);
+    if let Some((prev_id, prev_slot)) = prev {
+        request_slot_focus(live, prev_id, prev_slot, None);
         return true;
     }
     debug_assert_eq!(idx, 0);
@@ -1262,7 +1389,7 @@ pub(super) fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> boo
     if is_block {
         let leading = ComposerSegment::new_text(live.owner, String::new());
         let leading_id = leading.id;
-        request_segment_focus(live, leading_id, Some(0));
+        request_slot_focus(live, leading_id, SegmentSlot::Text, Some(0));
         live.composer_segments.update(|segs| {
             segs.insert(0, leading);
         });
@@ -1271,28 +1398,47 @@ pub(super) fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> boo
     move_prompt_nav_vertical(live, -1)
 }
 
-/// Handles pressing Down from the bottom line of composer segment `focused_seg_id`:
-/// - Moves to the start of the next segment when `idx + 1 < len`.
+#[cfg(test)]
+pub(super) fn navigate_composer_up(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let slot = live
+        .composer_segments
+        .with_untracked(|segs| {
+            segs.iter().find(|s| s.id == focused_seg_id).map(|s| match s.kind {
+                ComposerSegmentKind::Text { .. } => SegmentSlot::Text,
+                ComposerSegmentKind::Block { .. } => SegmentSlot::BlockArgs,
+            })
+        })
+        .unwrap_or(SegmentSlot::Text);
+    navigate_composer_up_target(live, FocusTarget { seg_id: focused_seg_id, slot })
+}
+
+/// Handles pressing Down from the bottom line of composer focus target `target`:
+/// - From `BlockTag` or `BlockArgs`, moves down into the block's body (`BlockBody`, start).
+/// - Otherwise moves to the top of the next segment when `idx + 1 < len`.
 /// - If the last segment is a semantic block with no trailing text segment, appends
 ///   a fresh text segment below it and focuses it so the user can leave the block downward.
-pub(super) fn navigate_composer_down(live: &LiveAgent, focused_seg_id: u64) -> bool {
+pub(super) fn navigate_composer_down_target(live: &LiveAgent, target: FocusTarget) -> bool {
+    if matches!(target.slot, SegmentSlot::BlockTag | SegmentSlot::BlockArgs) {
+        request_slot_focus(live, target.seg_id, SegmentSlot::BlockBody, Some(0));
+        return true;
+    }
     let seg_info = live.composer_segments.with_untracked(|segs| {
-        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
-        let next_id = segs.get(idx + 1).map(|s| s.id);
+        let idx = segs.iter().position(|s| s.id == target.seg_id)?;
+        let next = segs.get(idx + 1).map(|s| (s.id, s.entry_slot_from_top()));
         let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
-        Some((next_id, is_block))
+        Some((next, is_block))
     });
-    let Some((next_id, is_block)) = seg_info else {
+    let Some((next, is_block)) = seg_info else {
         return false;
     };
-    if let Some(next_id) = next_id {
-        request_segment_focus(live, next_id, Some(0));
+    if let Some((next_id, next_slot)) = next {
+        request_slot_focus(live, next_id, next_slot, Some(0));
         return true;
     }
     if is_block {
         let trailing = ComposerSegment::new_text(live.owner, String::new());
         let trailing_id = trailing.id;
-        request_segment_focus(live, trailing_id, Some(0));
+        request_slot_focus(live, trailing_id, SegmentSlot::Text, Some(0));
         live.composer_segments.update(|segs| {
             segs.push(trailing);
         });
@@ -1301,32 +1447,89 @@ pub(super) fn navigate_composer_down(live: &LiveAgent, focused_seg_id: u64) -> b
     false
 }
 
-/// Handles pressing Left from offset 0 of composer segment `focused_seg_id`,
-/// moving focus to the end of the preceding segment when one exists.
-pub(super) fn navigate_composer_left(live: &LiveAgent, focused_seg_id: u64) -> bool {
-    let prev_id = live.composer_segments.with_untracked(|segs| {
-        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
-        idx.checked_sub(1).map(|p| segs[p].id)
+#[cfg(test)]
+pub(super) fn navigate_composer_down(live: &LiveAgent, focused_seg_id: u64) -> bool {
+    let slot = live
+        .composer_segments
+        .with_untracked(|segs| {
+            segs.iter().find(|s| s.id == focused_seg_id).map(|s| match s.kind {
+                ComposerSegmentKind::Text { .. } => SegmentSlot::Text,
+                ComposerSegmentKind::Block { .. } => SegmentSlot::BlockBody,
+            })
+        })
+        .unwrap_or(SegmentSlot::Text);
+    navigate_composer_down_target(live, FocusTarget { seg_id: focused_seg_id, slot })
+}
+
+/// Handles pressing Left from offset 0 of composer focus target `target`:
+/// - `BlockBody` -> end of `BlockArgs`
+/// - `BlockArgs` -> end of `BlockTag`
+/// - `BlockTag` / `Text` -> end of the preceding segment's bottom slot
+pub(super) fn navigate_composer_left_target(live: &LiveAgent, target: FocusTarget) -> bool {
+    match target.slot {
+        SegmentSlot::BlockBody => {
+            request_slot_focus(live, target.seg_id, SegmentSlot::BlockArgs, None);
+            return true;
+        }
+        SegmentSlot::BlockArgs => {
+            request_slot_focus(live, target.seg_id, SegmentSlot::BlockTag, None);
+            return true;
+        }
+        SegmentSlot::BlockTag | SegmentSlot::Text => {}
+    }
+    let prev = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == target.seg_id)?;
+        idx.checked_sub(1).map(|p| (segs[p].id, segs[p].entry_slot_from_bottom()))
     });
-    if let Some(prev_id) = prev_id {
-        request_segment_focus(live, prev_id, None);
+    if let Some((prev_id, prev_slot)) = prev {
+        request_slot_focus(live, prev_id, prev_slot, None);
         return true;
     }
     false
 }
 
-/// Handles pressing Right from the end of composer segment `focused_seg_id`,
-/// moving focus to the start of the next segment when one exists.
-pub(super) fn navigate_composer_right(live: &LiveAgent, focused_seg_id: u64) -> bool {
-    let next_id = live.composer_segments.with_untracked(|segs| {
-        let idx = segs.iter().position(|s| s.id == focused_seg_id)?;
-        segs.get(idx + 1).map(|s| s.id)
+/// Handles pressing Right from the end of composer focus target `target`:
+/// - `BlockTag` -> start of `BlockArgs`
+/// - `BlockArgs` -> start of `BlockBody`
+/// - `BlockBody` / `Text` -> start of the next segment's top slot
+pub(super) fn navigate_composer_right_target(live: &LiveAgent, target: FocusTarget) -> bool {
+    match target.slot {
+        SegmentSlot::BlockTag => {
+            request_slot_focus(live, target.seg_id, SegmentSlot::BlockArgs, Some(0));
+            return true;
+        }
+        SegmentSlot::BlockArgs => {
+            request_slot_focus(live, target.seg_id, SegmentSlot::BlockBody, Some(0));
+            return true;
+        }
+        SegmentSlot::BlockBody | SegmentSlot::Text => {}
+    }
+    let next = live.composer_segments.with_untracked(|segs| {
+        let idx = segs.iter().position(|s| s.id == target.seg_id)?;
+        segs.get(idx + 1).map(|s| (s.id, s.entry_slot_from_top()))
     });
-    if let Some(next_id) = next_id {
-        request_segment_focus(live, next_id, Some(0));
+    if let Some((next_id, next_slot)) = next {
+        request_slot_focus(live, next_id, next_slot, Some(0));
         return true;
     }
     false
+}
+
+/// Builds the ordered Tab focus cycle across all segments and block slots.
+pub(super) fn composer_focus_order(segs: &[ComposerSegment]) -> Vec<FocusTarget> {
+    let mut order = Vec::with_capacity(segs.len() * 2);
+    for seg in segs {
+        match seg.kind {
+            ComposerSegmentKind::Text { .. } => {
+                order.push(FocusTarget { seg_id: seg.id, slot: SegmentSlot::Text });
+            }
+            ComposerSegmentKind::Block { .. } => {
+                order.push(FocusTarget { seg_id: seg.id, slot: SegmentSlot::BlockArgs });
+                order.push(FocusTarget { seg_id: seg.id, slot: SegmentSlot::BlockBody });
+            }
+        }
+    }
+    order
 }
 
 /// Coordinates focusing the ACP composer's active/last-used/trailing input
@@ -1338,12 +1541,13 @@ pub(super) struct ComposerFocus {
     pub(super) shell: Shell,
     pub(super) group: u64,
     pub(super) column_active: Memo<bool>,
-    pub(super) focused_seg: Signal<Option<u64>>,
-    pub(super) requested_seg: Rc<Cell<Option<u64>>>,
-    pub(super) last_focused_seg: Rc<Cell<Option<u64>>>,
-    pub(super) segment_refs: Rc<RefCell<HashMap<u64, ElementRef>>>,
+    pub(super) hub: Option<crate::hub::Hub>,
+    pub(super) focused_target: Signal<Option<FocusTarget>>,
+    pub(super) requested_target: Rc<Cell<Option<FocusTarget>>>,
+    pub(super) last_focused_target: Rc<Cell<Option<FocusTarget>>>,
+    pub(super) target_refs: Rc<RefCell<HashMap<FocusTarget, ElementRef>>>,
     pub(super) segments: Signal<Vec<ComposerSegment>>,
-    pub(super) pending_focus: Signal<Option<(u64, u64, Option<u32>)>>,
+    pub(super) pending_focus: Signal<Option<(u64, FocusTarget, Option<u32>)>>,
 }
 
 impl ComposerFocus {
@@ -1351,111 +1555,143 @@ impl ComposerFocus {
         shell: Shell,
         group: u64,
         column_active: Memo<bool>,
+        hub: Option<crate::hub::Hub>,
         segments: Signal<Vec<ComposerSegment>>,
-        pending_focus: Signal<Option<(u64, u64, Option<u32>)>>,
+        pending_focus: Signal<Option<(u64, FocusTarget, Option<u32>)>>,
     ) -> Self {
         Self {
             shell,
             group,
             column_active,
-            focused_seg: signal(None),
-            requested_seg: Rc::new(Cell::new(None)),
-            last_focused_seg: Rc::new(Cell::new(None)),
-            segment_refs: Rc::new(RefCell::new(HashMap::new())),
+            hub,
+            focused_target: signal(None),
+            requested_target: Rc::new(Cell::new(None)),
+            last_focused_target: Rc::new(Cell::new(None)),
+            target_refs: Rc::new(RefCell::new(HashMap::new())),
             segments,
             pending_focus,
         }
     }
 
-    pub(super) fn register(&self, seg_id: u64, input_ref: ElementRef) {
-        self.segment_refs.borrow_mut().insert(seg_id, input_ref);
-        let refs = self.segment_refs.clone();
-        let requested = self.requested_seg.clone();
-        let last = self.last_focused_seg.clone();
+    pub(super) fn register(&self, target: FocusTarget, input_ref: ElementRef) {
+        self.target_refs.borrow_mut().insert(target, input_ref);
+        let refs = self.target_refs.clone();
+        let focused = self.focused_target;
+        let requested = self.requested_target.clone();
+        let last = self.last_focused_target.clone();
         cleanup(move || {
-            refs.borrow_mut().remove(&seg_id);
-            if requested.get() == Some(seg_id) {
+            refs.borrow_mut().remove(&target);
+            if focused.try_get() == Some(Some(target)) {
+                focused.try_set(None);
+            }
+            if requested.get() == Some(target) {
                 requested.set(None);
             }
-            if last.get() == Some(seg_id) {
+            if last.get() == Some(target) {
                 last.set(None);
             }
         });
     }
 
-    pub(super) fn note_requested(&self, seg_id: u64) {
-        if self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == seg_id)) {
-            self.requested_seg.set(Some(seg_id));
-            self.last_focused_seg.set(Some(seg_id));
+    pub(super) fn clear_requested(&self) {
+        self.requested_target.set(None);
+    }
+
+    pub(super) fn palette_focused(&self) -> bool {
+        self.hub.is_some_and(|h| h.palette_focused.get_untracked())
+    }
+
+    pub(super) fn can_take_focus(&self) -> bool {
+        self.column_active.get_untracked()
+            && !self.shell.panes_overlay.get_untracked()
+            && !self.palette_focused()
+    }
+
+    pub(super) fn note_requested(&self, target: FocusTarget) {
+        if self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == target.seg_id)) {
+            self.requested_target.set(Some(target));
+            self.last_focused_target.set(Some(target));
         }
     }
 
     pub(super) fn has_active_or_requested_focus(&self) -> bool {
-        self.focused_seg.get_untracked().is_some()
-            || self.requested_seg.get().is_some()
+        self.focused_target.get_untracked().is_some()
+            || self.requested_target.get().is_some()
             || self.pending_focus.with_untracked(Option::is_some)
     }
 
-    pub(super) fn on_segment_focus(&self, seg_id: u64) {
-        self.requested_seg.set(None);
-        self.last_focused_seg.set(Some(seg_id));
+    pub(super) fn on_target_focus(&self, target: FocusTarget) {
+        self.requested_target.set(None);
+        self.last_focused_target.set(Some(target));
         if !self.column_active.get_untracked() {
-            self.shell.focus_column(self.group);
+            self.shell.set_active_column(self.group);
+        }
+        if self.shell.focus_pending.get_untracked() {
+            self.shell.focus_pending.set(false);
         }
     }
 
-    pub(super) fn focus_segment(&self, seg_id: u64) {
-        if !self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == seg_id)) {
+    pub(super) fn focus_target(&self, target: FocusTarget) {
+        if !self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == target.seg_id)) {
             return;
         }
         let was_active = self.column_active.get_untracked();
-        let already_focused = self.focused_seg.get_untracked() == Some(seg_id);
+        let already_focused = self.focused_target.get_untracked() == Some(target);
         if already_focused {
-            self.requested_seg.set(None);
-            self.last_focused_seg.set(Some(seg_id));
+            self.requested_target.set(None);
+            self.last_focused_target.set(Some(target));
         } else {
-            self.note_requested(seg_id);
+            self.note_requested(target);
         }
         if !was_active {
-            self.shell.focus_column(self.group);
+            self.shell.set_active_column(self.group);
         }
         if self.shell.focus_pending.get_untracked() {
             self.shell.focus_pending.set(false);
         }
         if !was_active || !already_focused {
-            let input_ref = self.segment_refs.borrow().get(&seg_id).copied();
+            let input_ref = self.target_refs.borrow().get(&target).copied();
             if let Some(input_ref) = input_ref {
                 input_ref.focus();
             }
         }
     }
 
-    pub(super) fn focus(&self) {
-        let pending_target = self.pending_focus.with_untracked(|p| p.map(|(_, seg_id, _)| seg_id));
+    pub(super) fn focus(&self) -> bool {
+        let pending_target = self.pending_focus.with_untracked(|p| p.map(|(_, t, _)| t));
         let input_ref = {
-            let refs = self.segment_refs.borrow();
-            let valid = |seg_id: &u64| {
-                refs.contains_key(seg_id)
-                    && self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == *seg_id))
+            let refs = self.target_refs.borrow();
+            let valid = |t: &FocusTarget| {
+                refs.contains_key(t)
+                    && self.segments.with_untracked(|segs| segs.iter().any(|s| s.id == t.seg_id))
             };
-            if let Some(pid) = pending_target {
-                // If a segment focus transition is pending for a newly mounting segment,
-                // do not steal focus back to a previously focused segment while it mounts.
-                refs.get(&pid).copied()
+            if let Some(pt) = pending_target {
+                refs.get(&pt).copied()
             } else {
                 let target = self
-                    .requested_seg
+                    .requested_target
                     .get()
                     .filter(valid)
-                    .or_else(|| self.focused_seg.get_untracked().filter(valid))
-                    .or_else(|| self.last_focused_seg.get().filter(valid))
-                    .or_else(|| self.segments.with_untracked(|segs| segs.last().map(|s| s.id)));
-                target.and_then(|seg_id| refs.get(&seg_id).copied())
+                    .or_else(|| self.focused_target.get_untracked().filter(valid))
+                    .or_else(|| self.last_focused_target.get().filter(valid))
+                    .or_else(|| {
+                        self.segments.with_untracked(|segs| {
+                            segs.last().map(|s| FocusTarget {
+                                seg_id: s.id,
+                                slot: s.entry_slot_from_bottom(),
+                            })
+                        })
+                    });
+                target.and_then(|t| refs.get(&t).copied())
             }
         };
-        if let Some(input_ref) = input_ref {
+        if let Some(input_ref) = input_ref
+            && input_ref.node().is_some()
+        {
             input_ref.focus();
+            return true;
         }
+        false
     }
 }
 
@@ -1465,10 +1701,10 @@ pub(super) struct ComposerCtx {
     pub(super) id: u64,
     pub(super) live: LiveAgent,
     pub(super) composer_focus: ComposerFocus,
-    pub(super) focused_seg: Signal<Option<u64>>,
+    pub(super) focused_target: Signal<Option<FocusTarget>>,
     pub(super) focused_selection: Signal<(usize, usize)>,
     pub(super) focused_visual: Signal<Option<(f32, f32, f32, f32)>>,
-    pub(super) active_input: Rc<RefCell<Option<ActiveInput>>>,
+    pub(super) active_input: Rc<RefCell<Option<(FocusTarget, ActiveInput)>>>,
     pub(super) open: Memo<Option<SlashMenu>>,
     pub(super) sel: Signal<usize>,
     pub(super) dismissed: Signal<Option<usize>>,
@@ -1481,13 +1717,29 @@ pub(super) struct ComposerCtx {
     pub(super) send_submit: Rc<dyn Fn()>,
     pub(super) accept_slash: Rc<dyn Fn(&SlashSuggestion)>,
     pub(super) handle_escape: Rc<dyn Fn()>,
-    pub(super) initial_focus_id: Option<u64>,
+    pub(super) semantic_blocks: Memo<Vec<crate::semantic_blocks::ResolvedSemanticBlock>>,
+}
+
+/// Sanitizes a native `CaretEvent` rect, guarding against AppKit's `visibleRect()`
+/// fallback when `firstRectForCharacterRange` returns zero on an empty/unlaid-out range.
+pub(super) fn sanitize_caret_bounds(c: &CaretEvent, font_size: f32) -> (f32, f32, f32) {
+    let expected_h = (font_size * 1.45).max(12.0);
+    let x = c.bounds.origin.x.0;
+    let y = c.bounds.origin.y.0;
+    let raw_h = c.bounds.size.height.0;
+    let h = if raw_h <= 0.0 || raw_h > expected_h * 1.8 {
+        expected_h
+    } else {
+        raw_h
+    };
+    (x, y, h)
 }
 
 /// Editable ordinary text segment inside the composer, preserving inline
 /// `[Image #N]` / `[Note: ...]` / `[↗ ...]` pill rendering, Bolt block caret,
 /// and `><tag> ` semantic block trigger detection.
 pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Signal<String>) -> AnyElement {
+    let target = FocusTarget { seg_id, slot: SegmentSlot::Text };
     let segments = ctx.live.composer_segments;
     let attachments = ctx.live.attachments;
     let pending_focus = ctx.live.pending_focus;
@@ -1500,11 +1752,11 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
     let collapsed = signal(true);
     let selection = signal((0_usize, 0_usize));
     let caret = computed(move || selection.get().0);
-    let caret_at = signal((0.0_f32, 0.0_f32, 0.0_f32));
+    let caret_at = signal((10.0_f32, 8.0_f32, (untracked(|| ctx.shell.font_size_tracked()) * 1.45).max(12.0)));
     let content_h = signal(0.0_f32);
     let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
     let input_ref = element_ref();
-    ctx.composer_focus.register(seg_id, input_ref);
+    ctx.composer_focus.register(target, input_ref);
     let composer_focus_on_focus = ctx.composer_focus.clone();
     let composer_focus_on_pending = ctx.composer_focus.clone();
     let composer_focus_on_down = ctx.composer_focus.clone();
@@ -1513,9 +1765,20 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
     let is_last = move || segments.with(|s| s.last().is_some_and(|last| last.id == seg_id));
     let height = signal(if segments.with_untracked(|s| s.len() > 1) { 36.0_f32 } else { 44.0_f32 });
 
+    let use_overlay = computed(move || {
+        if content_h.get() + 16.0 > 160.0 {
+            return false;
+        }
+        let in_walk = parked_walk.with(Option::is_some);
+        attachments.with(|list| {
+            let links = link_tags_from_attachments(list);
+            text_sig.with(|v| needs_tagged_overlay(v, &links, in_walk))
+        })
+    });
+
     let last_focus_seq = Rc::new(Cell::new(0_u64));
     let mount_focus = pending_focus.with_untracked(|p| match *p {
-        Some((seq, tid, offset)) if tid == seg_id => Some((seq, offset)),
+        Some((seq, t, offset)) if t == target => Some((seq, offset)),
         _ => None,
     });
     let auto_focus = if let Some((seq, offset)) = mount_focus {
@@ -1524,32 +1787,48 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
         let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|t| utf16_of(t, t.len())));
         selection.set((pos as usize, pos as usize));
         force_sel.set((pos, pos));
-        ctx.composer_focus.note_requested(seg_id);
-        true
+        if ctx.composer_focus.can_take_focus() {
+            ctx.composer_focus.note_requested(target);
+            true
+        } else {
+            false
+        }
     } else {
-        pending_focus.with_untracked(Option::is_none) && ctx.initial_focus_id == Some(seg_id)
+        false
     };
 
     {
         let last_focus_seq = last_focus_seq.clone();
         effect(move || {
-            let Some((seq, tid, offset)) = pending_focus.get() else {
+            let Some((seq, t, offset)) = pending_focus.get() else {
                 return;
             };
-            if tid != seg_id || seq == last_focus_seq.get() {
+            if t != target || seq == last_focus_seq.get() {
                 return;
             }
             last_focus_seq.set(seq);
             pending_focus.set(None);
-            let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|t| utf16_of(t, t.len())));
+            let pos = offset.unwrap_or_else(|| text_sig.with_untracked(|s| utf16_of(s, s.len())));
             selection.set((pos as usize, pos as usize));
             force_sel.set((pos, pos));
-            composer_focus_on_pending.note_requested(seg_id);
-            input_ref.focus();
+            if composer_focus_on_pending.can_take_focus() {
+                composer_focus_on_pending.note_requested(target);
+                input_ref.focus();
+            }
+        });
+    }
+
+    {
+        let active_cleanup = ctx.active_input.clone();
+        cleanup(move || {
+            if active_cleanup.borrow().as_ref().is_some_and(|(t, _)| *t == target) {
+                *active_cleanup.borrow_mut() = None;
+            }
         });
     }
 
     let live_change = ctx.live.clone();
+    let live_paste = ctx.live.clone();
     let live_blur = ctx.live.clone();
     let live_key = ctx.live.clone();
     let live_submit = ctx.live.clone();
@@ -1560,7 +1839,7 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
     let handle_escape = ctx.handle_escape.clone();
     let shell = ctx.shell;
     let id = ctx.id;
-    let focused_seg = ctx.focused_seg;
+    let focused_target = ctx.focused_target;
     let focused_selection = ctx.focused_selection;
     let focused_visual = ctx.focused_visual;
     let open = ctx.open;
@@ -1577,9 +1856,9 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
         .relative()
         .w_full()
         .overflow_hidden()
-        .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(seg_id))
-        .on_press(move || composer_focus_on_press.focus_segment(seg_id))
-        .child(
+        .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(target))
+        .on_press(move || composer_focus_on_press.focus_target(target))
+        .child(when(move || use_overlay.get(), move || {
             view()
                 .absolute()
                 .top_0()
@@ -1596,15 +1875,34 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                     }
                     let links = attachments.with(|list| link_tags_from_attachments(list));
                     let in_walk = parked_walk.with(Option::is_some);
-                    untracked(|| paint_tagged_text_in(&v, sz, None, None, &links, None, in_walk))
-                })),
-        )
+                    untracked(|| paint_tagged_text_composer(&v, sz, &links, in_walk))
+                }))
+        }))
         .child(block_caret(shell, text_sig, caret, caret_at, caret_focused, collapsed))
         .child(
             input()
                 .element_ref(&input_ref)
                 .multiline(true)
                 .submit_behavior(SubmitBehavior::Submit)
+                .paste_behavior(PasteBehavior::Report)
+                .on_paste(move |ev: &PasteEvent| {
+                    if prompt_nav.get_untracked().is_some() {
+                        prompt_nav.set(None);
+                    }
+                    dismissed.set(None);
+                    mode_menu_open.set(false);
+                    model_menu_open.set(false);
+                    sel.set(0);
+                    let active = ActiveInput {
+                        text: text_sig,
+                        selection,
+                        force_sel,
+                    };
+                    handle_paste_event(&live_paste, Some(&active), ev);
+                    if focused_target.get_untracked() == Some(target) {
+                        focused_selection.set(selection.get_untracked());
+                    }
+                })
                 .value(move || text_sig.get())
                 .on_change(move |t: &str| {
                     if prompt_nav.get_untracked().is_some() {
@@ -1624,6 +1922,25 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                         return;
                     }
                     apply_link_aware_text_change(&live_change, text_sig, selection, force_sel, &prev, t, sel_before);
+                    let cur_len = text_sig.with_untracked(|s| utf16_of(s, s.len()) as usize);
+                    if cur_len == 0 {
+                        let line_h = (untracked(|| shell.font_size_tracked()) * 1.45).max(12.0);
+                        caret_at.set((10.0, 8.0, line_h));
+                        selection.set((0, 0));
+                        if focused_target.get_untracked() == Some(target) {
+                            focused_selection.set((0, 0));
+                            focused_visual.set(None);
+                        }
+                    } else {
+                        let cur_sel = selection.get_untracked();
+                        let clamped = (cur_sel.0.min(cur_len), cur_sel.1.min(cur_len));
+                        if clamped != cur_sel {
+                            selection.set(clamped);
+                        }
+                        if focused_target.get_untracked() == Some(target) {
+                            focused_selection.set(clamped);
+                        }
+                    }
                 })
                 .on_submit(move |_: &str| {
                     if any_popover_open.get_untracked() {
@@ -1658,24 +1975,36 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                     if prompt_nav.get_untracked().is_some() {
                         prompt_nav.set(None);
                     }
-                    focused_seg.set(Some(seg_id));
-                    focused_selection.set(selection.get_untracked());
+                    let cur_len = text_sig.with_untracked(|s| utf16_of(s, s.len()) as usize);
+                    let cur_sel = selection.get_untracked();
+                    let clamped = (cur_sel.0.min(cur_len), cur_sel.1.min(cur_len));
+                    if clamped != cur_sel {
+                        selection.set(clamped);
+                    }
+                    if cur_len == 0 {
+                        let line_h = (untracked(|| shell.font_size_tracked()) * 1.45).max(12.0);
+                        caret_at.set((10.0, 8.0, line_h));
+                    }
+                    focused_target.set(Some(target));
+                    focused_selection.set(clamped);
                     focused_visual.set(None);
-                    *active_on_focus.borrow_mut() = Some(ActiveInput {
-                        seg_id,
-                        text: text_sig,
-                        selection,
-                        force_sel,
-                    });
-                    composer_focus_on_focus.on_segment_focus(seg_id);
+                    *active_on_focus.borrow_mut() = Some((
+                        target,
+                        ActiveInput {
+                            text: text_sig,
+                            selection,
+                            force_sel,
+                        },
+                    ));
+                    composer_focus_on_focus.on_target_focus(target);
                 })
                 .on_blur(move || {
                     focused.set(false);
-                    if focused_seg.get_untracked() == Some(seg_id) {
-                        focused_seg.set(None);
+                    if focused_target.get_untracked() == Some(target) {
+                        focused_target.set(None);
                         focused_visual.set(None);
                     }
-                    if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
+                    if active_on_blur.borrow().as_ref().is_some_and(|(t, _)| *t == target) {
                         *active_on_blur.borrow_mut() = None;
                     }
                     prune_empty_text_segment(&live_blur, seg_id);
@@ -1686,7 +2015,7 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                     if prompt_nav.get_untracked().is_some() {
                         prompt_nav.set(None);
                     }
-                    if focused_seg.get_untracked() == Some(seg_id) {
+                    if focused_target.get_untracked() == Some(target) {
                         focused_selection.set(range);
                     }
                     collapsed.set(s.start == s.end);
@@ -1694,10 +2023,9 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                 })
                 .selected_range(move || force_sel.get())
                 .on_caret_move(move |c: &CaretEvent| {
-                    let y = c.bounds.origin.y.0;
-                    let h = c.bounds.size.height.0;
-                    caret_at.set((c.bounds.origin.x.0, y, h));
-                    if focused_seg.get_untracked() == Some(seg_id) {
+                    let (x, y, h) = sanitize_caret_bounds(c, untracked(|| shell.font_size_tracked()));
+                    caret_at.set((x, y, h));
+                    if focused_target.get_untracked() == Some(target) {
                         focused_visual.set(Some((y, h, content_h.get_untracked(), 8.0)));
                     }
                 })
@@ -1710,7 +2038,7 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                 })
                 .on_content_size_change(move |s: &Size<Points>| {
                     content_h.set(s.height.0);
-                    if focused_seg.get_untracked() == Some(seg_id) {
+                    if focused_target.get_untracked() == Some(target) {
                         focused_visual.update(|v| {
                             if let Some((_, _, ch, _)) = v {
                                 *ch = s.height.0;
@@ -1754,7 +2082,7 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                 .placeholder_color(rgba(0xffffff80))
                 .caret_color(rgba(0xffffff00))
                 .selection_color(rgba(0xffffff40))
-                .text_color(rgba(0xffffff00))
+                .text_color(move || if use_overlay.get() { rgba(0xffffff00) } else { rgb(FG) })
                 .font_family(terminals::font_family())
                 .text_size(move || px(shell.font_size_tracked()))
                 .px(px(10.0))
@@ -1765,93 +2093,222 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
         .into_element()
 }
 
-/// Editable semantic block card inside the composer (`><tag> ` → card titled `<tag>`).
-/// Serialized client-side as `<tag>content</tag>` on prompt submission.
-pub(super) fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedString, content: Signal<String>) -> AnyElement {
+/// Editable semantic block card inside the composer (`><tag> ` → card with an
+/// editable tag name, inline header args field, and multiline body).
+/// Serialized client-side as `<tag>content</tag>` or `<tag args="...">content</tag>`,
+/// and expanded on send when `tag` matches a configured or auto-discovered skill.
+pub(super) fn composer_semantic_card(
+    ctx: ComposerCtx,
+    seg_id: u64,
+    tag_sig: Signal<String>,
+    args_sig: Signal<String>,
+    content: Signal<String>,
+) -> AnyElement {
+    let tag_target = FocusTarget { seg_id, slot: SegmentSlot::BlockTag };
+    let args_target = FocusTarget { seg_id, slot: SegmentSlot::BlockArgs };
+    let body_target = FocusTarget { seg_id, slot: SegmentSlot::BlockBody };
     let attachments = ctx.live.attachments;
     let pending_focus = ctx.live.pending_focus;
     let prompt_nav = ctx.live.prompt_nav;
-    let selection = signal((0_usize, 0_usize));
-    let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
-    let input_ref = element_ref();
-    ctx.composer_focus.register(seg_id, input_ref);
-    let composer_focus_on_focus = ctx.composer_focus.clone();
-    let composer_focus_on_pending = ctx.composer_focus.clone();
-    let composer_focus_on_down = ctx.composer_focus.clone();
-    let composer_focus_on_card = ctx.composer_focus.clone();
-    let composer_focus_on_header = ctx.composer_focus.clone();
+    let semantic_blocks = ctx.semantic_blocks;
+
+    let matched_skill = computed(move || {
+        let cur_tag = tag_sig.get();
+        let trimmed = cur_tag.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        semantic_blocks.with(|list| {
+            list.iter()
+                .find(|b| b.enabled && b.tag.eq_ignore_ascii_case(trimmed))
+                .cloned()
+        })
+    });
+
+    // Tag input state
+    let tag_sel = signal((0_usize, 0_usize));
+    let tag_force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+    let tag_ref = element_ref();
+    ctx.composer_focus.register(tag_target, tag_ref);
+
+    // Args input state
+    let args_sel = signal((0_usize, 0_usize));
+    let args_force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+    let args_ref = element_ref();
+    ctx.composer_focus.register(args_target, args_ref);
+
+    // Body input state
+    let body_sel = signal((0_usize, 0_usize));
+    let body_force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+    let body_ref = element_ref();
+    ctx.composer_focus.register(body_target, body_ref);
     let content_h = signal(0.0_f32);
     let height = signal(34.0_f32);
 
+    let body_use_overlay = computed(move || {
+        if content_h.get() + 12.0 > 140.0 {
+            return false;
+        }
+        attachments.with(|list| {
+            let links = link_tags_from_attachments(list);
+            content.with(|v| needs_tagged_overlay(v, &links, false))
+        })
+    });
+
     let last_focus_seq = Rc::new(Cell::new(0_u64));
     let mount_focus = pending_focus.with_untracked(|p| match *p {
-        Some((seq, tid, offset)) if tid == seg_id => Some((seq, offset)),
+        Some((seq, t, offset)) if t.seg_id == seg_id => Some((seq, t.slot, offset)),
         _ => None,
     });
-    let auto_focus = if let Some((seq, offset)) = mount_focus {
+    let mut tag_auto_focus = false;
+    let mut args_auto_focus = false;
+    let mut body_auto_focus = false;
+    if let Some((seq, slot, offset)) = mount_focus {
         last_focus_seq.set(seq);
         pending_focus.set(None);
-        let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
-        selection.set((pos as usize, pos as usize));
-        force_sel.set((pos, pos));
-        ctx.composer_focus.note_requested(seg_id);
-        true
-    } else {
-        pending_focus.with_untracked(Option::is_none) && ctx.initial_focus_id == Some(seg_id)
-    };
+        let allow_focus = ctx.composer_focus.can_take_focus();
+        match slot {
+            SegmentSlot::BlockTag => {
+                let pos = offset.unwrap_or_else(|| tag_sig.with_untracked(|t| utf16_of(t, t.len())));
+                tag_sel.set((pos as usize, pos as usize));
+                tag_force_sel.set((pos, pos));
+                if allow_focus {
+                    ctx.composer_focus.note_requested(tag_target);
+                    tag_auto_focus = true;
+                }
+            }
+            SegmentSlot::BlockArgs => {
+                let pos = offset.unwrap_or_else(|| args_sig.with_untracked(|t| utf16_of(t, t.len())));
+                args_sel.set((pos as usize, pos as usize));
+                args_force_sel.set((pos, pos));
+                if allow_focus {
+                    ctx.composer_focus.note_requested(args_target);
+                    args_auto_focus = true;
+                }
+            }
+            _ => {
+                let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
+                body_sel.set((pos as usize, pos as usize));
+                body_force_sel.set((pos, pos));
+                if allow_focus {
+                    ctx.composer_focus.note_requested(body_target);
+                    body_auto_focus = true;
+                }
+            }
+        }
+    }
 
     {
         let last_focus_seq = last_focus_seq.clone();
+        let composer_focus_pending = ctx.composer_focus.clone();
         effect(move || {
-            let Some((seq, tid, offset)) = pending_focus.get() else {
+            let Some((seq, t, offset)) = pending_focus.get() else {
                 return;
             };
-            if tid != seg_id || seq == last_focus_seq.get() {
+            if t.seg_id != seg_id || seq == last_focus_seq.get() {
                 return;
             }
             last_focus_seq.set(seq);
             pending_focus.set(None);
-            let pos = offset.unwrap_or_else(|| content.with_untracked(|t| utf16_of(t, t.len())));
-            selection.set((pos as usize, pos as usize));
-            force_sel.set((pos, pos));
-            composer_focus_on_pending.note_requested(seg_id);
-            input_ref.focus();
+            let allow_focus = composer_focus_pending.can_take_focus();
+            match t.slot {
+                SegmentSlot::BlockTag => {
+                    let pos = offset.unwrap_or_else(|| tag_sig.with_untracked(|s| utf16_of(s, s.len())));
+                    tag_sel.set((pos as usize, pos as usize));
+                    tag_force_sel.set((pos, pos));
+                    if allow_focus {
+                        composer_focus_pending.note_requested(tag_target);
+                        tag_ref.focus();
+                    }
+                }
+                SegmentSlot::BlockArgs => {
+                    let pos = offset.unwrap_or_else(|| args_sig.with_untracked(|s| utf16_of(s, s.len())));
+                    args_sel.set((pos as usize, pos as usize));
+                    args_force_sel.set((pos, pos));
+                    if allow_focus {
+                        composer_focus_pending.note_requested(args_target);
+                        args_ref.focus();
+                    }
+                }
+                _ => {
+                    let pos = offset.unwrap_or_else(|| content.with_untracked(|s| utf16_of(s, s.len())));
+                    body_sel.set((pos as usize, pos as usize));
+                    body_force_sel.set((pos, pos));
+                    if allow_focus {
+                        composer_focus_pending.note_requested(body_target);
+                        body_ref.focus();
+                    }
+                }
+            }
         });
     }
 
-    let live_change = ctx.live.clone();
+    {
+        let active_cleanup = ctx.active_input.clone();
+        cleanup(move || {
+            if active_cleanup.borrow().as_ref().is_some_and(|(t, _)| t.seg_id == seg_id) {
+                *active_cleanup.borrow_mut() = None;
+            }
+        });
+    }
+
+    let composer_focus_on_down = ctx.composer_focus.clone();
+    let composer_focus_on_card = ctx.composer_focus.clone();
+    let composer_focus_tag_focus = ctx.composer_focus.clone();
+    let composer_focus_args_focus = ctx.composer_focus.clone();
+    let composer_focus_body_focus = ctx.composer_focus.clone();
+
+    let live_tag_change = ctx.live.clone();
+    let live_tag_paste = ctx.live.clone();
+    let live_tag_submit = ctx.live.clone();
+    let live_tag_key = ctx.live.clone();
+    let live_args_paste = ctx.live.clone();
+    let live_args_submit = ctx.live.clone();
+    let live_args_key = ctx.live.clone();
+    let live_body_change = ctx.live.clone();
+    let live_body_paste = ctx.live.clone();
     let live_remove_btn = ctx.live.clone();
-    let live_remove_key = ctx.live.clone();
-    let live_submit = ctx.live.clone();
-    let active_on_focus = ctx.active_input.clone();
-    let active_on_blur = ctx.active_input.clone();
+    let live_body_key = ctx.live.clone();
+    let live_body_submit = ctx.live.clone();
+    let active_on_tag_focus = ctx.active_input.clone();
+    let active_on_tag_blur = ctx.active_input.clone();
+    let active_on_args_focus = ctx.active_input.clone();
+    let active_on_args_blur = ctx.active_input.clone();
+    let active_on_body_focus = ctx.active_input.clone();
+    let active_on_body_blur = ctx.active_input.clone();
     let send_submit = ctx.send_submit.clone();
-    let handle_escape = ctx.handle_escape.clone();
+    let handle_escape_tag = ctx.handle_escape.clone();
+    let handle_escape_args = ctx.handle_escape.clone();
+    let handle_escape_body = ctx.handle_escape.clone();
     let shell = ctx.shell;
     let id = ctx.id;
-    let focused_seg = ctx.focused_seg;
+    let focused_target = ctx.focused_target;
     let focused_selection = ctx.focused_selection;
     let focused_visual = ctx.focused_visual;
     let mode_menu_open = ctx.mode_menu_open;
     let model_menu_open = ctx.model_menu_open;
-    let placeholder = format!("Write {tag}…");
+
+    let tag_width = move || {
+        let label = tag_sig.get();
+        let sample = if label.is_empty() { "tag" } else { label.as_str() };
+        let measured = measure_text(&format!("11px {}", terminals::font_family()), sample).0;
+        (measured + 10.0).clamp(28.0, 220.0)
+    };
 
     view()
         .w_full()
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(SEMANTIC_CARD_BG))
-        .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(seg_id))
-        .on_press(move || composer_focus_on_card.focus_segment(seg_id))
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(6.0))
                 .px(px(10.0))
-                .pt(px(7.0))
+                .pt(px(6.0))
                 .pb(px(2.0))
                 .child(
                     view()
@@ -1859,15 +2316,269 @@ pub(super) fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedS
                         .min_w(px(0.0))
                         .flex_row()
                         .items_center()
-                        .cursor_pointer()
-                        .on_press(move || composer_focus_on_header.focus_segment(seg_id))
+                        .gap(px(6.0))
                         .child(
-                            text(tag)
+                            input()
+                                .element_ref(&tag_ref)
+                                .multiline(false)
+                                .submit_behavior(SubmitBehavior::Submit)
+                                .paste_behavior(PasteBehavior::Report)
+                                .on_paste(move |ev: &PasteEvent| {
+                                    if prompt_nav.get_untracked().is_some() {
+                                        prompt_nav.set(None);
+                                    }
+                                    mode_menu_open.set(false);
+                                    model_menu_open.set(false);
+                                    if !ev.files.is_empty() || !ev.uris.is_empty() {
+                                        handle_paste_event(&live_tag_paste, None, ev);
+                                        return;
+                                    }
+                                    let cleaned: String = ev
+                                        .text
+                                        .chars()
+                                        .filter(|c| !c.is_whitespace() && !matches!(c, '<' | '>'))
+                                        .collect();
+                                    if !cleaned.is_empty() {
+                                        let cur = tag_sel.get_untracked();
+                                        insert_text_at_selection(tag_sig, cur, tag_sel, tag_force_sel, &cleaned);
+                                        if focused_target.get_untracked() == Some(tag_target) {
+                                            focused_selection.set(tag_sel.get_untracked());
+                                        }
+                                    }
+                                })
+                                .value(move || tag_sig.get())
+                                .on_change(move |raw: &str| {
+                                    if prompt_nav.get_untracked().is_some() {
+                                        prompt_nav.set(None);
+                                    }
+                                    mode_menu_open.set(false);
+                                    model_menu_open.set(false);
+                                    let had_space = raw.contains(char::is_whitespace);
+                                    let cleaned: String = raw
+                                        .chars()
+                                        .filter(|c| !c.is_whitespace() && !matches!(c, '<' | '>'))
+                                        .collect();
+                                    tag_sig.set(cleaned.clone());
+                                    let len = utf16_of(&cleaned, cleaned.len()) as usize;
+                                    let cur = tag_sel.get_untracked();
+                                    let clamped = (cur.0.min(len), cur.1.min(len));
+                                    tag_sel.set(clamped);
+                                    if focused_target.get_untracked() == Some(tag_target) {
+                                        focused_selection.set(clamped);
+                                    }
+                                    if had_space && !cleaned.is_empty() {
+                                        request_slot_focus(&live_tag_change, seg_id, SegmentSlot::BlockArgs, Some(0));
+                                    }
+                                })
+                                .on_submit(move |_: &str| {
+                                    request_slot_focus(&live_tag_submit, seg_id, SegmentSlot::BlockBody, Some(0));
+                                })
+                                .on_focus(move || {
+                                    if prompt_nav.get_untracked().is_some() {
+                                        prompt_nav.set(None);
+                                    }
+                                    let len = tag_sig.with_untracked(|s| utf16_of(s, s.len()) as usize);
+                                    let cur = tag_sel.get_untracked();
+                                    let clamped = (cur.0.min(len), cur.1.min(len));
+                                    tag_sel.set(clamped);
+                                    focused_target.set(Some(tag_target));
+                                    focused_selection.set(clamped);
+                                    focused_visual.set(None);
+                                    *active_on_tag_focus.borrow_mut() = Some((
+                                        tag_target,
+                                        ActiveInput {
+                                            text: tag_sig,
+                                            selection: tag_sel,
+                                            force_sel: tag_force_sel,
+                                        },
+                                    ));
+                                    composer_focus_tag_focus.on_target_focus(tag_target);
+                                })
+                                .on_blur(move || {
+                                    if focused_target.get_untracked() == Some(tag_target) {
+                                        focused_target.set(None);
+                                        focused_visual.set(None);
+                                    }
+                                    if active_on_tag_blur.borrow().as_ref().is_some_and(|(t, _)| *t == tag_target) {
+                                        *active_on_tag_blur.borrow_mut() = None;
+                                    }
+                                })
+                                .on_selection_change(move |s: &Selection| {
+                                    let range = (s.start as usize, s.end as usize);
+                                    tag_sel.set(range);
+                                    if focused_target.get_untracked() == Some(tag_target) {
+                                        focused_selection.set(range);
+                                    }
+                                })
+                                .selected_range(move || tag_force_sel.get())
+                                .on_key_press(move |key: &str| match key {
+                                    "Escape" => handle_escape_tag(),
+                                    "Backspace" if tag_sig.with_untracked(String::is_empty) => {
+                                        remove_semantic_block(&live_tag_key, seg_id);
+                                    }
+                                    _ => {}
+                                })
+                                .auto_focus(tag_auto_focus)
+                                .auto_correct(false)
+                                .auto_capitalize(AutoCapitalize::None)
+                                .placeholder("tag")
+                                .placeholder_color(rgba(0xffffff44))
+                                .text_color(move || Hsla::from(rgb(theme::current().vars.accent)))
+                                .caret_color(move || if prompt_nav.get().is_some() { rgba(0xffffff00) } else { rgb(FG) })
+                                .selection_color(rgba(0xffffff40))
                                 .font_family(terminals::font_family())
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .number_of_lines(1)
-                                .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                .flex_shrink_0()
+                                .w(move || px(tag_width()))
+                                .h(px(18.0)),
+                        )
+                        .child(dynamic(move || {
+                            let skill = matched_skill.get()?;
+                            let badge = skill.source.badge();
+                            let desc = skill.description.clone();
+                            let mut pill = view()
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .bg(move || Hsla::from(rgb(theme::current().vars.accent)).opacity(0.18))
+                                .child(
+                                    text(badge)
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || Hsla::from(rgb(theme::current().vars.accent))),
+                                );
+                            if !desc.is_empty() {
+                                pill = pill.tooltip(
+                                    view()
+                                        .max_w(px(340.0))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(move || Hsla::from(rgb(theme::current().vars.border)))
+                                        .bg(move || Hsla::from(rgb(theme::current().vars.bg_widget)))
+                                        .child(
+                                            text(desc)
+                                                .text_size(px(11.0))
+                                                .text_color(move || Hsla::from(rgb(theme::current().vars.fg))),
+                                        )
+                                        .into_element(),
+                                );
+                            }
+                            Some(pill.into_element())
+                        }))
+                        .child(
+                            input()
+                                .element_ref(&args_ref)
+                                .multiline(false)
+                                .submit_behavior(SubmitBehavior::Submit)
+                                .paste_behavior(PasteBehavior::Report)
+                                .on_paste(move |ev: &PasteEvent| {
+                                    if prompt_nav.get_untracked().is_some() {
+                                        prompt_nav.set(None);
+                                    }
+                                    mode_menu_open.set(false);
+                                    model_menu_open.set(false);
+                                    if !ev.files.is_empty() || !ev.uris.is_empty() {
+                                        handle_paste_event(&live_args_paste, None, ev);
+                                        return;
+                                    }
+                                    let flat = ev.text.replace("\r\n", " ").replace(['\n', '\r'], " ");
+                                    if !flat.is_empty() {
+                                        let cur = args_sel.get_untracked();
+                                        insert_text_at_selection(args_sig, cur, args_sel, args_force_sel, &flat);
+                                        if focused_target.get_untracked() == Some(args_target) {
+                                            focused_selection.set(args_sel.get_untracked());
+                                        }
+                                    }
+                                })
+                                .value(move || args_sig.get())
+                                .on_change(move |t: &str| {
+                                    if prompt_nav.get_untracked().is_some() {
+                                        prompt_nav.set(None);
+                                    }
+                                    mode_menu_open.set(false);
+                                    model_menu_open.set(false);
+                                    args_sig.set(t.to_owned());
+                                    let len = utf16_of(t, t.len()) as usize;
+                                    let cur = args_sel.get_untracked();
+                                    let clamped = (cur.0.min(len), cur.1.min(len));
+                                    args_sel.set(clamped);
+                                    if focused_target.get_untracked() == Some(args_target) {
+                                        focused_selection.set(clamped);
+                                    }
+                                })
+                                .on_submit(move |_: &str| {
+                                    // Enter from header args drops into the semantic block body.
+                                    request_slot_focus(&live_args_submit, seg_id, SegmentSlot::BlockBody, Some(0));
+                                })
+                                .on_focus(move || {
+                                    if prompt_nav.get_untracked().is_some() {
+                                        prompt_nav.set(None);
+                                    }
+                                    let len = args_sig.with_untracked(|s| utf16_of(s, s.len()) as usize);
+                                    let cur = args_sel.get_untracked();
+                                    let clamped = (cur.0.min(len), cur.1.min(len));
+                                    args_sel.set(clamped);
+                                    focused_target.set(Some(args_target));
+                                    focused_selection.set(clamped);
+                                    focused_visual.set(None);
+                                    *active_on_args_focus.borrow_mut() = Some((
+                                        args_target,
+                                        ActiveInput {
+                                            text: args_sig,
+                                            selection: args_sel,
+                                            force_sel: args_force_sel,
+                                        },
+                                    ));
+                                    composer_focus_args_focus.on_target_focus(args_target);
+                                })
+                                .on_blur(move || {
+                                    if focused_target.get_untracked() == Some(args_target) {
+                                        focused_target.set(None);
+                                        focused_visual.set(None);
+                                    }
+                                    if active_on_args_blur.borrow().as_ref().is_some_and(|(t, _)| *t == args_target) {
+                                        *active_on_args_blur.borrow_mut() = None;
+                                    }
+                                })
+                                .on_selection_change(move |s: &Selection| {
+                                    let range = (s.start as usize, s.end as usize);
+                                    args_sel.set(range);
+                                    if focused_target.get_untracked() == Some(args_target) {
+                                        focused_selection.set(range);
+                                    }
+                                })
+                                .selected_range(move || args_force_sel.get())
+                                .on_key_press(move |key: &str| match key {
+                                    "Escape" => handle_escape_args(),
+                                    "Backspace" if args_sig.with_untracked(String::is_empty) => {
+                                        // Backspace on empty header args jumps into the tag so it can be edited directly.
+                                        request_slot_focus(&live_args_key, seg_id, SegmentSlot::BlockTag, None);
+                                    }
+                                    _ => {}
+                                })
+                                .auto_focus(args_auto_focus)
+                                .auto_correct(false)
+                                .auto_capitalize(AutoCapitalize::None)
+                                .placeholder(move || {
+                                    matched_skill
+                                        .get()
+                                        .and_then(|s| s.args_placeholder)
+                                        .unwrap_or_else(|| "args…".to_owned())
+                                })
+                                .placeholder_color(rgba(0xffffff38))
+                                .text_color(muted())
+                                .caret_color(move || if prompt_nav.get().is_some() { rgba(0xffffff00) } else { rgb(FG) })
+                                .selection_color(rgba(0xffffff40))
+                                .font_family(terminals::font_family())
+                                .text_size(px(11.0))
+                                .flex_1()
+                                .min_w(px(40.0))
+                                .h(px(18.0)),
                         ),
                 )
                 .child(
@@ -1894,7 +2605,9 @@ pub(super) fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedS
                 .relative()
                 .w_full()
                 .overflow_hidden()
-                .child(
+                .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(body_target))
+                .on_press(move || composer_focus_on_card.focus_target(body_target))
+                .child(when(move || body_use_overlay.get(), move || {
                     view()
                         .absolute()
                         .top_0()
@@ -1911,36 +2624,65 @@ pub(super) fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedS
                                 return view().into_element();
                             }
                             let links = attachments.with(|list| link_tags_from_attachments(list));
-                            untracked(|| paint_tagged_text(&v, sz, None, None, &links, None))
-                        })),
-                )
+                            untracked(|| paint_tagged_text_composer(&v, sz, &links, false))
+                        }))
+                }))
                 .child(
                     input()
-                        .element_ref(&input_ref)
+                        .element_ref(&body_ref)
                         .multiline(true)
                         .submit_behavior(SubmitBehavior::Submit)
+                        .paste_behavior(PasteBehavior::Report)
+                        .on_paste(move |ev: &PasteEvent| {
+                            if prompt_nav.get_untracked().is_some() {
+                                prompt_nav.set(None);
+                            }
+                            mode_menu_open.set(false);
+                            model_menu_open.set(false);
+                            let active = ActiveInput {
+                                text: content,
+                                selection: body_sel,
+                                force_sel: body_force_sel,
+                            };
+                            handle_paste_event(&live_body_paste, Some(&active), ev);
+                            if focused_target.get_untracked() == Some(body_target) {
+                                focused_selection.set(body_sel.get_untracked());
+                            }
+                        })
                         .value(move || content.get())
                         .on_change(move |t: &str| {
                             if prompt_nav.get_untracked().is_some() {
                                 prompt_nav.set(None);
                             }
                             let prev = content.get_untracked();
-                            let sel_before = selection.get_untracked();
+                            let sel_before = body_sel.get_untracked();
                             mode_menu_open.set(false);
                             model_menu_open.set(false);
                             apply_link_aware_text_change(
-                                &live_change,
+                                &live_body_change,
                                 content,
-                                selection,
-                                force_sel,
+                                body_sel,
+                                body_force_sel,
                                 &prev,
                                 t,
                                 sel_before,
                             );
+                            let cur_len = content.with_untracked(|s| utf16_of(s, s.len()) as usize);
+                            let cur_sel = body_sel.get_untracked();
+                            let clamped = (cur_sel.0.min(cur_len), cur_sel.1.min(cur_len));
+                            if clamped != cur_sel {
+                                body_sel.set(clamped);
+                            }
+                            if focused_target.get_untracked() == Some(body_target) {
+                                focused_selection.set(clamped);
+                                if cur_len == 0 {
+                                    focused_visual.set(None);
+                                }
+                            }
                         })
                         .on_submit(move |_: &str| {
                             if prompt_nav.get_untracked().is_some() {
-                                activate_prompt_nav(shell, id, &live_submit);
+                                activate_prompt_nav(shell, id, &live_body_submit);
                                 return;
                             }
                             send_submit();
@@ -1949,57 +2691,65 @@ pub(super) fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedS
                             if prompt_nav.get_untracked().is_some() {
                                 prompt_nav.set(None);
                             }
-                            focused_seg.set(Some(seg_id));
-                            focused_selection.set(selection.get_untracked());
+                            let cur_len = content.with_untracked(|s| utf16_of(s, s.len()) as usize);
+                            let cur_sel = body_sel.get_untracked();
+                            let clamped = (cur_sel.0.min(cur_len), cur_sel.1.min(cur_len));
+                            if clamped != cur_sel {
+                                body_sel.set(clamped);
+                            }
+                            focused_target.set(Some(body_target));
+                            focused_selection.set(clamped);
                             focused_visual.set(None);
-                            *active_on_focus.borrow_mut() = Some(ActiveInput {
-                                seg_id,
-                                text: content,
-                                selection,
-                                force_sel,
-                            });
-                            composer_focus_on_focus.on_segment_focus(seg_id);
+                            *active_on_body_focus.borrow_mut() = Some((
+                                body_target,
+                                ActiveInput {
+                                    text: content,
+                                    selection: body_sel,
+                                    force_sel: body_force_sel,
+                                },
+                            ));
+                            composer_focus_body_focus.on_target_focus(body_target);
                         })
                         .on_blur(move || {
-                            if focused_seg.get_untracked() == Some(seg_id) {
-                                focused_seg.set(None);
+                            if focused_target.get_untracked() == Some(body_target) {
+                                focused_target.set(None);
                                 focused_visual.set(None);
                             }
-                            if active_on_blur.borrow().as_ref().is_some_and(|a| a.seg_id == seg_id) {
-                                *active_on_blur.borrow_mut() = None;
+                            if active_on_body_blur.borrow().as_ref().is_some_and(|(t, _)| *t == body_target) {
+                                *active_on_body_blur.borrow_mut() = None;
                             }
                         })
                         .on_selection_change(move |s: &Selection| {
                             let range = (s.start as usize, s.end as usize);
-                            selection.set(range);
+                            body_sel.set(range);
                             if prompt_nav.get_untracked().is_some() {
                                 prompt_nav.set(None);
                             }
-                            if focused_seg.get_untracked() == Some(seg_id) {
+                            if focused_target.get_untracked() == Some(body_target) {
                                 focused_selection.set(range);
                             }
                         })
-                        .selected_range(move || force_sel.get())
+                        .selected_range(move || body_force_sel.get())
                         .on_caret_move(move |c: &CaretEvent| {
-                            if focused_seg.get_untracked() == Some(seg_id) {
-                                focused_visual.set(Some((
-                                    c.bounds.origin.y.0,
-                                    c.bounds.size.height.0,
-                                    content_h.get_untracked(),
-                                    2.0,
-                                )));
+                            let (_, y, h) = sanitize_caret_bounds(c, untracked(|| shell.font_size_tracked()));
+                            if focused_target.get_untracked() == Some(body_target) {
+                                focused_visual.set(Some((y, h, content_h.get_untracked(), 2.0)));
                             }
                         })
                         .on_key_press(move |key: &str| match key {
-                            "Escape" => handle_escape(),
+                            "Escape" => handle_escape_body(),
                             "Backspace" if content.with_untracked(String::is_empty) => {
-                                remove_semantic_block(&live_remove_key, seg_id);
+                                if args_sig.with_untracked(String::is_empty) {
+                                    remove_semantic_block(&live_body_key, seg_id);
+                                } else {
+                                    request_slot_focus(&live_body_key, seg_id, SegmentSlot::BlockArgs, None);
+                                }
                             }
                             _ => {}
                         })
                         .on_content_size_change(move |s: &Size<Points>| {
                             content_h.set(s.height.0);
-                            if focused_seg.get_untracked() == Some(seg_id) {
+                            if focused_target.get_untracked() == Some(body_target) {
                                 focused_visual.update(|v| {
                                     if let Some((_, _, ch, _)) = v {
                                         *ch = s.height.0;
@@ -2008,12 +2758,22 @@ pub(super) fn composer_semantic_card(ctx: ComposerCtx, seg_id: u64, tag: SharedS
                             }
                             height.set((s.height.0 + 12.0).clamp(34.0, 140.0));
                         })
-                        .auto_focus(auto_focus)
+                        .auto_focus(body_auto_focus)
                         .auto_correct(false)
                         .auto_capitalize(AutoCapitalize::None)
-                        .placeholder(placeholder)
+                        .placeholder(move || {
+                            if let Some(custom) = matched_skill.get().and_then(|s| s.placeholder) {
+                                return custom;
+                            }
+                            let t = tag_sig.get();
+                            if t.trim().is_empty() {
+                                "Write block…".to_owned()
+                            } else {
+                                format!("Write {}…", t.trim())
+                            }
+                        })
                         .placeholder_color(rgba(0xffffff55))
-                        .text_color(rgba(0xffffff00))
+                        .text_color(move || if body_use_overlay.get() { rgba(0xffffff00) } else { rgb(FG) })
                         .caret_color(move || if prompt_nav.get().is_some() { rgba(0xffffff00) } else { rgb(FG) })
                         .selection_color(rgba(0xffffff40))
                         .font_family(terminals::font_family())
@@ -2242,13 +3002,13 @@ pub(super) fn composer(
     id: u64,
     live: LiveAgent,
     composer_focus: ComposerFocus,
-    should_auto_focus: bool,
 ) -> impl IntoElement {
     let composer_h = signal(88.0_f32);
-    let focused_seg = composer_focus.focused_seg;
+    let focused_target = composer_focus.focused_target;
+    let column_active = composer_focus.column_active;
     let focused_selection = signal((0_usize, 0_usize));
     let focused_visual = signal(None::<(f32, f32, f32, f32)>);
-    let active_input: Rc<RefCell<Option<ActiveInput>>> = Rc::new(RefCell::new(None));
+    let active_input: Rc<RefCell<Option<(FocusTarget, ActiveInput)>>> = Rc::new(RefCell::new(None));
     let sel = signal(0_usize);
     let dismissed = signal(None::<usize>);
 
@@ -2293,11 +3053,13 @@ pub(super) fn composer(
     let cwd_for_keys = live.cwd.clone();
     let cwd_for_queue_keys = live.cwd.clone();
     let cwd_for_branch = live.cwd.clone();
+    let cwd_for_semantic_blocks = live.cwd.clone();
     let branch_live = live.clone();
     let hub_ctx = use_context::<crate::hub::Hub>();
-    let initial_focus_id = should_auto_focus
-        .then(|| segments.with_untracked(|segs| segs.last().map(|s| s.id)))
-        .flatten();
+    let semantic_blocks = computed(move || {
+        let _rev = crate::semantic_blocks::tracked_rev();
+        crate::semantic_blocks::resolve_all(Some(&cwd_for_semantic_blocks), false)
+    });
 
     {
         let last_branch: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -2354,8 +3116,16 @@ pub(super) fn composer(
         btn_scale.stop();
     });
 
-    let any_focused = computed(move || focused_seg.get().is_some());
-    let has_blocks = computed(move || segments.with(|segs| segs.len() > 1));
+    let any_focused = computed(move || {
+        focused_target.get().is_some()
+            && column_active.get()
+            && !hub_ctx.is_some_and(|h| h.palette_focused.get())
+    });
+    let has_blocks = computed(move || {
+        segments.with(|segs| {
+            segs.len() > 1 || segs.iter().any(|s| matches!(s.kind, ComposerSegmentKind::Block { .. }))
+        })
+    });
 
     // Lazily populated workspace file list for rich `@` file mentions (#10).
     let mention_files: Signal<Vec<String>> = signal(Vec::new());
@@ -2367,7 +3137,7 @@ pub(super) fn composer(
             if loaded.get() {
                 return;
             }
-            let cid = focused_seg.get();
+            let cid = focused_target.get().filter(|t| t.slot == SegmentSlot::Text).map(|t| t.seg_id);
             let wants_mention = cid.is_some_and(|id_seg| {
                 segments.with(|segs| {
                     segs.iter()
@@ -2393,8 +3163,11 @@ pub(super) fn composer(
     let mention_cwd_for_menu = live.cwd.clone();
     let menu = computed(move || {
         let active_text = segments.with(|segs| {
-            if let Some(cid) = focused_seg.get() {
-                segs.iter().find(|s| s.id == cid).and_then(|s| match &s.kind {
+            if let Some(target) = focused_target.get() {
+                if target.slot != SegmentSlot::Text {
+                    return None;
+                }
+                segs.iter().find(|s| s.id == target.seg_id).and_then(|s| match &s.kind {
                     ComposerSegmentKind::Text { text } => Some((segs.len() == 1, text.get())),
                     ComposerSegmentKind::Block { .. } => None,
                 })
@@ -2421,8 +3194,9 @@ pub(super) fn composer(
             .map(|t| (t.id, t.title))
             .collect();
         let mentions = mention_files.with(|files| mention_suggestions(&v, at, files, &terms));
-        match (slash, mentions) {
-            (Some(mut s), Some(m)) if s.from == m.from => {
+        let semantic = semantic_blocks.with(|blocks| semantic_suggestions(&v, at, blocks));
+        match (slash, mentions, semantic) {
+            (Some(mut s), Some(m), _) if s.from == m.from => {
                 // Merge leading `@rivet/...` commands with `@changes`/`@terminal`/files.
                 for it in m.items {
                     if !s.items.iter().any(|x| x.insert == it.insert) {
@@ -2432,9 +3206,10 @@ pub(super) fn composer(
                 s.items.truncate(12);
                 Some(s)
             }
-            (Some(s), _) => Some(s),
-            (None, Some(m)) => Some(m),
-            (None, None) => None,
+            (Some(s), _, _) => Some(s),
+            (None, Some(m), _) => Some(m),
+            (None, None, Some(sb)) => Some(sb),
+            (None, None, None) => None,
         }
     });
     let open = computed(move || {
@@ -2499,19 +3274,23 @@ pub(super) fn composer(
         shell.directory() == cwd_for_queue_keys && shell.shown(&cwd_for_queue_keys) == Some(id)
     });
     let segment_edges = computed(move || {
-        let cid = focused_seg.get()?;
+        let target = focused_target.get()?;
         let selection = focused_selection.get();
         let visual = focused_visual.get();
         segments.with(|segs| {
-            let idx = segs.iter().position(|s| s.id == cid)?;
+            let idx = segs.iter().position(|s| s.id == target.seg_id)?;
             let is_block = matches!(segs[idx].kind, ComposerSegmentKind::Block { .. });
-            let (at_top, at_bottom, at_start, at_end) = segs[idx].text_signal().with(|t| {
-                let (at_top, at_bottom) = caret_at_segment_edges(t, selection, visual);
+            let sig = segs[idx].slot_signal(target.slot)?;
+            let (at_top, at_bottom, at_start, at_end) = sig.with(|t| {
                 let collapsed = selection.0 == selection.1;
+                let (at_top, at_bottom) = match target.slot {
+                    SegmentSlot::BlockTag | SegmentSlot::BlockArgs => (collapsed, collapsed),
+                    SegmentSlot::Text | SegmentSlot::BlockBody => caret_at_segment_edges(t, selection, visual),
+                };
                 let caret_byte = byte_of(t, selection.0).min(t.len());
                 (at_top, at_bottom, collapsed && caret_byte == 0, collapsed && caret_byte == t.len())
             });
-            Some((idx, segs.len(), is_block, at_top, at_bottom, at_start, at_end))
+            Some((target, idx, segs.len(), is_block, at_top, at_bottom, at_start, at_end))
         })
     });
     let nav_segment_edges = computed(move || {
@@ -2527,31 +3306,41 @@ pub(super) fn composer(
         segment_edges.get()
     });
     let can_up_from_composer = computed(move || {
-        let Some((idx, _, is_block, at_top, _, _, _)) = nav_segment_edges.get() else {
+        let Some((target, idx, _, is_block, at_top, _, _, _)) = nav_segment_edges.get() else {
             return false;
         };
         if !at_top {
             return false;
         }
-        idx > 0 || !queued.with(Vec::is_empty) || is_block || has_sent_prompts_tracked(entries)
+        target.slot == SegmentSlot::BlockBody
+            || idx > 0
+            || !queued.with(Vec::is_empty)
+            || is_block
+            || has_sent_prompts_tracked(entries)
     });
     let can_down_from_composer = computed(move || {
-        let Some((idx, len, is_block, _, at_bottom, _, _)) = nav_segment_edges.get() else {
+        let Some((target, idx, len, is_block, _, at_bottom, _, _)) = nav_segment_edges.get() else {
             return false;
         };
-        at_bottom && (idx + 1 < len || is_block)
+        at_bottom
+            && (matches!(target.slot, SegmentSlot::BlockTag | SegmentSlot::BlockArgs)
+                || idx + 1 < len
+                || is_block)
     });
     let can_left_from_composer = computed(move || {
-        let Some((idx, _, _, _, _, at_start, _)) = nav_segment_edges.get() else {
+        let Some((target, idx, _, _, _, _, at_start, _)) = nav_segment_edges.get() else {
             return false;
         };
-        at_start && idx > 0
+        at_start
+            && (matches!(target.slot, SegmentSlot::BlockBody | SegmentSlot::BlockArgs) || idx > 0)
     });
     let can_right_from_composer = computed(move || {
-        let Some((idx, len, _, _, _, _, at_end)) = nav_segment_edges.get() else {
+        let Some((target, idx, len, _, _, _, _, at_end)) = nav_segment_edges.get() else {
             return false;
         };
-        at_end && idx + 1 < len
+        at_end
+            && (matches!(target.slot, SegmentSlot::BlockTag | SegmentSlot::BlockArgs)
+                || idx + 1 < len)
     });
 
     let accept_slash: Rc<dyn Fn(&SlashSuggestion)> = Rc::new({
@@ -2561,7 +3350,10 @@ pub(super) fn composer(
                 return;
             };
             let seg = segments.with_untracked(|segs| {
-                let target_id = focused_seg.get_untracked();
+                let target_id = focused_target
+                    .get_untracked()
+                    .filter(|t| t.slot == SegmentSlot::Text)
+                    .map(|t| t.seg_id);
                 if let Some(cid) = target_id {
                     segs.iter().find(|s| s.id == cid).and_then(|s| match &s.kind {
                         ComposerSegmentKind::Text { text } => Some((s.id, *text)),
@@ -2581,8 +3373,22 @@ pub(super) fn composer(
             };
             let v = text_sig.get_untracked();
             let at = byte_of(&v, focused_selection.get_untracked().0).min(v.len());
+            if let SuggestionAction::InsertSemanticBlock(tag) = &item.action {
+                let trigger = SemanticTrigger {
+                    before: v[..m.from.min(v.len())].to_owned(),
+                    tag: tag.clone(),
+                    after: v[at..].to_owned(),
+                };
+                dismissed.set(None);
+                sel.set(0);
+                transform_text_to_semantic_block(&live, seg_id, trigger);
+                focused_visual.set(None);
+                prune_removed_tags(&live);
+                return;
+            }
             let replacement = match &item.action {
                 SuggestionAction::InsertText => item.insert.clone(),
+                SuggestionAction::InsertSemanticBlock(_) => unreachable!(),
                 SuggestionAction::AttachFile(rel) => {
                     let tag = attach_workspace_file(&live, Path::new(rel));
                     format!("{tag} ")
@@ -2630,7 +3436,7 @@ pub(super) fn composer(
             text_sig.set(next);
             dismissed.set(Some(m.from));
             sel.set(0);
-            request_segment_focus(&live, seg_id, Some(units));
+            request_slot_focus(&live, seg_id, SegmentSlot::Text, Some(units));
         }
     });
 
@@ -2685,7 +3491,6 @@ pub(super) fn composer(
     let q_enter_live = live.clone();
     let q_space_live = live.clone();
     let q_esc_live = live.clone();
-    let paste_live = live.clone();
     let drop_live = live.clone();
     let remove_live = live.clone();
     let mode_pick_live = live.clone();
@@ -2754,7 +3559,7 @@ pub(super) fn composer(
         id,
         live: live.clone(),
         composer_focus,
-        focused_seg,
+        focused_target,
         focused_selection,
         focused_visual,
         active_input: active_input.clone(),
@@ -2770,7 +3575,7 @@ pub(super) fn composer(
         send_submit: send_submit.clone(),
         accept_slash,
         handle_escape,
-        initial_focus_id,
+        semantic_blocks,
     };
     let parked_header_live = live.clone();
     let parked_chip_live = live.clone();
@@ -2826,27 +3631,7 @@ pub(super) fn composer(
     });
     let primary_walk_button = computed(move || (!is_busy.get()).then(|| walk_button_action.get()).flatten());
 
-    // Intercept Cmd+V while any composer input has focus. Leave Cmd+Enter
-    // unbound so the app-level `hints.activate` keybinding (⌘⏎) still works.
-    {
-        let active_paste = active_input.clone();
-        effect(move || {
-            if !any_focused.get() {
-                return;
-            }
-            let live = paste_live.clone();
-            let active_paste = active_paste.clone();
-            on_key_with("cmd+v", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-                let live = live.clone();
-                let target = active_paste.borrow().clone();
-                spawn(async move {
-                    handle_paste(&live, target).await;
-                });
-            });
-        });
-    }
-
-    // Tab / Shift+Tab cycle keyboard focus between composer segments when semantic blocks exist.
+    // Tab / Shift+Tab cycle keyboard focus between composer segments and block slots when semantic blocks exist.
     effect(move || {
         if !any_focused.get()
             || !has_blocks.get()
@@ -2859,43 +3644,63 @@ pub(super) fn composer(
         }
         let live_next = tab_live.clone();
         on_key_with("tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-            let cur = focused_seg.get_untracked();
-            let next_id = segments.with_untracked(|segs| {
-                if segs.len() < 2 {
+            let cur = focused_target.get_untracked();
+            if let Some(FocusTarget { seg_id, slot: SegmentSlot::BlockTag }) = cur {
+                request_slot_focus(&live_next, seg_id, SegmentSlot::BlockArgs, Some(0));
+                return;
+            }
+            let next_target = segments.with_untracked(|segs| {
+                let order = composer_focus_order(segs);
+                if order.len() < 2 {
                     return None;
                 }
-                let pos = cur.and_then(|cid| segs.iter().position(|s| s.id == cid)).unwrap_or(0);
-                Some(segs[(pos + 1) % segs.len()].id)
+                let pos = cur.and_then(|t| order.iter().position(|x| *x == t)).unwrap_or(0);
+                Some(order[(pos + 1) % order.len()])
             });
-            if let Some(target_id) = next_id {
-                request_segment_focus(&live_next, target_id, None);
+            if let Some(target) = next_target {
+                request_slot_focus(&live_next, target.seg_id, target.slot, None);
             }
         });
         let live_prev = shift_tab_live.clone();
         on_key_with("shift+tab", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-            let cur = focused_seg.get_untracked();
-            let prev_id = segments.with_untracked(|segs| {
-                if segs.len() < 2 {
+            let cur = focused_target.get_untracked();
+            if let Some(FocusTarget { seg_id, slot: SegmentSlot::BlockArgs }) = cur {
+                request_slot_focus(&live_prev, seg_id, SegmentSlot::BlockTag, None);
+                return;
+            }
+            let prev_target = segments.with_untracked(|segs| {
+                let order = composer_focus_order(segs);
+                if order.len() < 2 {
                     return None;
                 }
-                let pos = cur.and_then(|cid| segs.iter().position(|s| s.id == cid)).unwrap_or(0);
-                Some(segs[(pos + segs.len() - 1) % segs.len()].id)
+                let pos = cur
+                    .and_then(|t| {
+                        let lookup = if t.slot == SegmentSlot::BlockTag {
+                            FocusTarget { seg_id: t.seg_id, slot: SegmentSlot::BlockArgs }
+                        } else {
+                            t
+                        };
+                        order.iter().position(|x| *x == lookup)
+                    })
+                    .unwrap_or(0);
+                Some(order[(pos + order.len() - 1) % order.len()])
             });
-            if let Some(target_id) = prev_id {
-                request_segment_focus(&live_prev, target_id, None);
+            if let Some(target) = prev_target {
+                request_slot_focus(&live_prev, target.seg_id, target.slot, None);
             }
         });
     });
 
-    // Up / Down / Left / Right arrows move across semantic blocks (and Up moves from the chat composer into queued and sent prompts).
+    // Up / Down / Left / Right arrows move across semantic blocks and their header/body slots
+    // (and Up moves from the chat composer into queued and sent prompts).
     effect(move || {
         if !can_up_from_composer.get() {
             return;
         }
         let live_up = nav_up_live.clone();
         on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
-            if let Some(cid) = focused_seg.get_untracked() {
-                navigate_composer_up(&live_up, cid);
+            if let Some(target) = focused_target.get_untracked() {
+                navigate_composer_up_target(&live_up, target);
             }
         });
     });
@@ -2905,8 +3710,8 @@ pub(super) fn composer(
         }
         let live_down = nav_down_live.clone();
         on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
-            if let Some(cid) = focused_seg.get_untracked() {
-                navigate_composer_down(&live_down, cid);
+            if let Some(target) = focused_target.get_untracked() {
+                navigate_composer_down_target(&live_down, target);
             }
         });
     });
@@ -2916,8 +3721,8 @@ pub(super) fn composer(
         }
         let live_left = nav_left_live.clone();
         on_key_with("left", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
-            if let Some(cid) = focused_seg.get_untracked() {
-                navigate_composer_left(&live_left, cid);
+            if let Some(target) = focused_target.get_untracked() {
+                navigate_composer_left_target(&live_left, target);
             }
         });
     });
@@ -2927,8 +3732,8 @@ pub(super) fn composer(
         }
         let live_right = nav_right_live.clone();
         on_key_with("right", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
-            if let Some(cid) = focused_seg.get_untracked() {
-                navigate_composer_right(&live_right, cid);
+            if let Some(target) = focused_target.get_untracked() {
+                navigate_composer_right_target(&live_right, target);
             }
         });
     });
@@ -3004,7 +3809,11 @@ pub(super) fn composer(
     {
         let confirm_enter = confirm_popover.clone();
         effect(move || {
-            if !any_popover_open.get() || open.get().is_some() {
+            if !any_popover_open.get()
+                || open.get().is_some()
+                || !column_active.get()
+                || hub_ctx.is_some_and(|h| h.palette_focused.get())
+            {
                 return;
             }
             let item_count = move || -> usize {
@@ -3177,7 +3986,7 @@ pub(super) fn composer(
         .bg(rgba(0x00000059))
         .on_layout(move |b: &Bounds<Points>| composer_h.set(b.size.height.0))
         .on_file_drop(move |ev: &FileDropEvent| {
-            let target = active_drop.borrow().clone();
+            let target = active_drop.borrow().as_ref().map(|(_, inp)| inp.clone());
             for uri in &ev.uris {
                 attach_image_file_uri(&drop_live, target.as_ref(), uri);
             }
@@ -3222,7 +4031,12 @@ pub(super) fn composer(
                     let iref = element_ref();
                     spawn(async move {
                         next_frame().await;
-                        iref.focus();
+                        if column_active.get_untracked()
+                            && !shell.panes_overlay.get_untracked()
+                            && !hub_ctx.is_some_and(|h| h.palette_focused.get_untracked())
+                        {
+                            iref.focus();
+                        }
                     });
                     view()
                         .w_full()
@@ -3669,8 +4483,8 @@ pub(super) fn composer(
                                     ComposerSegmentKind::Text { text } => {
                                         composer_text_segment(seg_ctx.clone(), seg.id, text)
                                     }
-                                    ComposerSegmentKind::Block { tag, content } => {
-                                        composer_semantic_card(seg_ctx.clone(), seg.id, tag, content)
+                                    ComposerSegmentKind::Block { tag, args, content } => {
+                                        composer_semantic_card(seg_ctx.clone(), seg.id, tag, args, content)
                                     }
                                 }
                             },

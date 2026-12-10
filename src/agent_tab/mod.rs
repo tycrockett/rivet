@@ -322,9 +322,9 @@ struct LiveAgent {
     /// immediately or added to the queue) to drive composer submit animations.
     /// The boolean marks whether it was sent directly (`true`) vs queued (`false`).
     submit_pulse: Signal<(u64, bool)>,
-    /// Target `(seq, segment_id, utf16_offset)` for programmatic focus moves
+    /// Target `(seq, focus_target, utf16_offset)` for programmatic focus moves
     /// inside the composer (`None` offset places the caret at the end).
-    pending_focus: Signal<Option<(u64, u64, Option<u32>)>>,
+    pending_focus: Signal<Option<(u64, FocusTarget, Option<u32>)>>,
     next_image_num: Rc<Cell<u32>>,
     status: Signal<AgentStatus>,
     model: Signal<Option<String>>,

@@ -433,7 +433,7 @@ pub(super) fn force_dispatch_queued(shell: Shell, id: u64, live: &LiveAgent, que
             });
             let Some(item) = target else { return };
             clear_nav_if_queued_removed(live, item.id);
-            let blocks = build_prompt_blocks(&item.text, &item.attachments);
+            let blocks = build_prompt_blocks_for_cwd(&item.text, &item.attachments, Some(&live.cwd));
             live.error.set(None);
             live.follow_tail.set(true);
             finish_assistant(live);
@@ -490,7 +490,7 @@ pub(super) fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, at
         return Err("Prompt text is empty".into());
     }
     let client = live.client().ok_or_else(|| "Agent connection unavailable".to_owned())?;
-    let blocks = build_prompt_blocks(&display_text, &attachments);
+    let blocks = build_prompt_blocks_for_cwd(&display_text, &attachments, Some(&live.cwd));
     let attachments_json = serialize_attachments(&attachments);
     live.error.set(None);
     touch_model_activity(&live, true);
@@ -1515,7 +1515,7 @@ pub(super) fn parked_queue_header(
     let walk_sig = live.parked_walk;
     let overlay_sig = live.parked_overlay;
     let cwd = live.cwd.clone();
-
+    let hub_ctx = use_context::<crate::hub::Hub>();
     dynamic(move || {
         if let Some(overlay) = overlay_sig.get() {
             let el: AnyElement = match overlay {
@@ -1722,14 +1722,29 @@ pub(super) fn parked_queue_header(
                     let filter_q = signal(String::new());
                     let cursor = signal(0_usize);
                     let iref = element_ref();
+                    let cwd_focus = cwd.clone();
                     spawn(async move {
                         next_frame().await;
-                        iref.focus();
+                        let active_here = shell.directory() == cwd_focus
+                            && shell.shown(&cwd_focus) == Some(id)
+                            && !shell.panes_overlay.get_untracked()
+                            && !hub_ctx.is_some_and(|h| h.palette_focused.get_untracked());
+                        if active_here {
+                            iref.focus();
+                        }
                     });
 
                     let items_for_keys = items.clone();
+                    let cwd_keys = cwd.clone();
                     let live_enter = live.clone();
                     effect(move || {
+                        let active_here = shell.directory() == cwd_keys
+                            && shell.shown(&cwd_keys) == Some(id)
+                            && !shell.panes_overlay.get()
+                            && !hub_ctx.is_some_and(|h| h.palette_focused.get());
+                        if !active_here {
+                            return;
+                        }
                         let items_down = items_for_keys.clone();
                         on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
                             let q = filter_q.get_untracked();

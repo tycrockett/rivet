@@ -733,16 +733,21 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     };
     provide_context(markdown_parts(shell));
 
+    let tab_cwd = live.cwd.clone();
     let column_active = computed(move || {
         let dir = shell.directory();
-        shell.columns.with(|c| c.get(&dir).map_or(0, |cols| cols.active_group)) == group
+        if dir != tab_cwd {
+            return false;
+        }
+        shell.columns.with(|c| {
+            c.get(&dir)
+                .is_some_and(|cols| cols.active_group == group && cols.shown_in(group) == Some(id))
+        })
     });
     let hub_ctx = use_context::<crate::hub::Hub>();
     let palette_open = computed(move || hub_ctx.is_some_and(|h| h.palette.with(Option::is_some)));
-    let composer_focus = ComposerFocus::new(shell, group, column_active, live.composer_segments, live.pending_focus);
-    let should_auto_focus = column_active.get_untracked()
-        && !shell.panes_overlay.get_untracked()
-        && (!palette_open.get_untracked() || shell.focus_pending.get_untracked());
+    let search_open = signal(false);
+    let composer_focus = ComposerFocus::new(shell, group, column_active, hub_ctx, live.composer_segments, live.pending_focus);
 
     // Focus the composer input when this column becomes active, when a tab/column
     // click requests focus (`focus_pending`) while no composer input is focused or
@@ -757,6 +762,9 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
             let open = palette_open.get();
             let prev_ready = was_ready.replace(ready);
             let prev_open = was_open.replace(open);
+            if !ready {
+                focus.clear_requested();
+            }
             if open && !prev_open {
                 if pending {
                     untracked(|| shell.focus_pending.set(false));
@@ -766,8 +774,32 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
             if ready && (!open || pending) {
                 let became_ready = !prev_ready;
                 let palette_closed = prev_open && !open;
-                if became_ready || palette_closed || (pending && !focus.has_active_or_requested_focus()) {
-                    focus.focus();
+                let palette_focused = hub_ctx.is_some_and(|h| h.palette_focused.get_untracked());
+                let should_focus = !search_open.get_untracked()
+                    && ((became_ready && !focus.has_active_or_requested_focus() && !palette_focused)
+                        || palette_closed
+                        || (pending && !focus.has_active_or_requested_focus()));
+                if should_focus && !focus.focus() {
+                    // On initial mount the composer input ref receives its NodeId once
+                    // the returned element tree mounts; retry once after mount, re-checking
+                    // live ownership so we never steal focus if the user switched columns
+                    // or opened the Command Palette in the meantime.
+                    let focus_retry = focus.clone();
+                    let allow_over_palette = open && pending;
+                    spawn(async move {
+                        let open_now = palette_open.get_untracked();
+                        let palette_focused_now = hub_ctx.is_some_and(|h| h.palette_focused.get_untracked());
+                        let still_allowed = column_active.get_untracked()
+                            && !shell.panes_overlay.get_untracked()
+                            && !search_open.get_untracked()
+                            && !focus_retry.has_active_or_requested_focus()
+                            && ((!open_now && !palette_focused_now)
+                                || allow_over_palette
+                                || shell.focus_pending.get_untracked());
+                        if still_allowed {
+                            focus_retry.focus();
+                        }
+                    });
                 }
                 if pending {
                     untracked(|| shell.focus_pending.set(false));
@@ -777,15 +809,23 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     }
 
     // Re-focus the composer input whenever the Rivet window regains OS focus
-    // while this ACP tab is in the active column.
+    // while this ACP tab is in the active column and neither the palette nor
+    // in-transcript search owns focus.
     {
         let focus = composer_focus.clone();
         nsh_core::element::desktop::current_window().on_focus_change(move |focused| {
             if !focused {
                 return;
             }
+            let palette_open_now = palette_open.get_untracked();
             let palette_focused = hub_ctx.is_some_and(|h| h.palette_focused.get_untracked());
-            if column_active.get_untracked() && !shell.panes_overlay.get_untracked() && !palette_focused {
+            if column_active.get_untracked()
+                && !shell.panes_overlay.get_untracked()
+                && !palette_open_now
+                && !palette_focused
+                && !search_open.get_untracked()
+                && !focus.has_active_or_requested_focus()
+            {
                 focus.focus();
                 shell.focus_pending.set(false);
             }
@@ -850,7 +890,6 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     let measured_heights: Rc<RefCell<HashMap<u64, f32>>> = Rc::new(RefCell::new(HashMap::new()));
 
     // In-transcript Cmd+F search & right-gutter turn outline tick rail (#3).
-    let search_open = signal(false);
     let search_query = signal(String::new());
     let search_active_idx = signal(0_usize);
     let search_matches = computed({
@@ -1082,9 +1121,9 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
         .on_press(move |_: &PressEvent| {
             let was_active = column_active.get_untracked();
             if !was_active {
-                shell.focus_column(group);
+                shell.set_active_column(group);
             }
-            if !was_active || !press_focus.has_active_or_requested_focus() {
+            if !search_open.get_untracked() && (!was_active || !press_focus.has_active_or_requested_focus()) {
                 press_focus.focus();
             }
             if shell.focus_pending.get_untracked() {
@@ -1465,7 +1504,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                         .child(outage_bar(shell, id, live.clone()))
                         .child(error_bar(live.error, live.outage))
                         .child(queued_prompt_bar(shell, id, live.clone()))
-                        .child(composer(shell, id, live, composer_focus, should_auto_focus)),
+                        .child(composer(shell, id, live, composer_focus)),
                 ),
         )
         .into_element()
@@ -2054,9 +2093,9 @@ pub(super) fn sticky_prompt_overlay(
                                 );
                             }
                         }
-                        ComposerPart::Block { tag, content } => {
+                        ComposerPart::Block { tag, args, content } => {
                             col = col.child(
-                                semantic_text_card(tag, content, size(), Some(1), &links, None, user_bubble_max_w(shell))
+                                semantic_text_card(tag, args, content, size(), Some(1), &links, None, user_bubble_max_w(shell))
                                     .shadow_lg(),
                             );
                         }

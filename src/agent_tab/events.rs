@@ -875,7 +875,7 @@ pub(super) fn enqueue_prompt(live: &LiveAgent, text: String, attachments: Vec<At
     if trimmed.is_empty() && attachments.is_empty() {
         return;
     }
-    let blocks = build_prompt_blocks(&trimmed, &attachments);
+    let blocks = build_prompt_blocks_for_cwd(&trimmed, &attachments, Some(&live.cwd));
     let attachments_json = serialize_attachments(&attachments);
     let queued_id = next_key();
     let queued_at_ms = nsh_core::time::unix_ms();
@@ -1878,7 +1878,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                             shell.update_agent(id, |a| a.status = AgentStatus::Running);
                         }
                     } else if let Some(item) = local_item {
-                        let blocks = build_prompt_blocks(&item.text, &item.attachments);
+                        let blocks = build_prompt_blocks_for_cwd(&item.text, &item.attachments, Some(&live.cwd));
                         touch_model_activity(live, true);
                         live.status.set(AgentStatus::Running);
                         shell.update_agent(id, |a| a.status = AgentStatus::Running);
@@ -2073,7 +2073,7 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
             live.supports_steering.set(client.supports_steering());
             if client.is_daemon() {
                 for item in live.queued_prompts.get_untracked() {
-                    let blocks = build_prompt_blocks(&item.text, &item.attachments);
+                    let blocks = build_prompt_blocks_for_cwd(&item.text, &item.attachments, Some(&live.cwd));
                     let attachments_json = serialize_attachments(&item.attachments);
                     let _ = client.enqueue_prompt(&DaemonQueuedPrompt {
                         id: item.id,
