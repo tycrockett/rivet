@@ -76,6 +76,7 @@ pub fn App() -> impl IntoElement {
     mcp::start(shell);
     let hints = hints::provide();
     let pr = pr_bar::provide(shell);
+    install_application_menu();
     keys(shell, hub, hints, pr);
     let paths: Vec<String> = shell.settings.with_untracked(|s| {
         s.pinned.iter().chain(&s.tabs).map(|t| t.path.clone()).chain([s.directory.clone()]).collect()
@@ -127,6 +128,41 @@ pub fn App() -> impl IntoElement {
         )
         // ⌘⏎'s labels, over everything.
         .child(hints::overlay(hints))
+}
+
+/// Installs the desktop application menu, preserving the standard macOS
+/// app/Edit/Window roles while adding "Restart Rivet" to the Rivet menu.
+fn install_application_menu() {
+    use nsh_core::desktop::MenuRole;
+    use nsh_core::element::desktop::{MenuItem, restart, set_application_menu};
+
+    set_application_menu(vec![
+        MenuItem::submenu("Rivet", [
+            MenuItem::role(MenuRole::About),
+            MenuItem::separator(),
+            MenuItem::role(MenuRole::Hide),
+            MenuItem::role(MenuRole::HideOthers),
+            MenuItem::separator(),
+            MenuItem::new("Restart Rivet").on_select(restart),
+            MenuItem::role(MenuRole::Quit),
+        ]),
+        MenuItem::submenu("Edit", [
+            MenuItem::role(MenuRole::Undo),
+            MenuItem::role(MenuRole::Redo),
+            MenuItem::separator(),
+            MenuItem::role(MenuRole::Cut),
+            MenuItem::role(MenuRole::Copy),
+            MenuItem::role(MenuRole::Paste),
+            MenuItem::role(MenuRole::SelectAll),
+        ]),
+        MenuItem::submenu("Window", [
+            MenuItem::role(MenuRole::Minimize),
+            MenuItem::role(MenuRole::Zoom),
+            MenuItem::role(MenuRole::ToggleFullScreen),
+            MenuItem::separator(),
+            MenuItem::role(MenuRole::Close),
+        ]),
+    ]);
 }
 
 /// The strip's width (`{ width }`).
