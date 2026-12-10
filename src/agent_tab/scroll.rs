@@ -307,6 +307,87 @@ pub(super) fn resolve_spinner_activity(
     tail_phase.map(str::to_owned).or_else(|| Some("Working…".to_owned()))
 }
 
+/// GPU text shimmer effect swept across [`chat_spinner`]'s activity label.
+///
+/// Reads rendered glyph coverage from `sample_content(uv)` (with the inner text
+/// drawn at full opacity so anti-aliased edges stay exact), holds resting text
+/// at `uniforms.base_alpha`, and glides a softly slanted specular sheen across
+/// the text from left to right.
+pub(super) const TEXT_SHIMMER_WGSL: &str = r#"
+struct Uniforms {
+    highlight: vec4f,
+    base_alpha: f32,
+}
+
+fn shade(uv: vec2f) -> vec4f {
+    let c = sample_content(uv);
+    if (c.a <= 0.001) {
+        return vec4f(0.0);
+    }
+
+    let size = max(nsh.size, vec2f(1.0));
+    let pos = uv * size;
+
+    // Slight forward slant (~19°) for a crisp specular glint sweeping left -> right.
+    let x = pos.x - (pos.y - size.y * 0.5) * 0.35;
+
+    // Soft highlight band width scales gently with label length.
+    let band = clamp(size.x * 0.30, 26.0, 72.0);
+
+    // 1.85s cycle: ~1.44s smooth travel across the text followed by a ~0.41s calm pause.
+    let phase = fract(nsh.time / 1.85);
+    let t = clamp(phase / 0.78, 0.0, 1.0);
+    let eased = mix(t, t * t * (3.0 - 2.0 * t), 0.45);
+    let center = mix(-band * 1.25, size.x + band * 1.25, eased);
+
+    // C1-smooth bell with a gently sharpened specular core.
+    let u = clamp(1.0 - abs(x - center) / band, 0.0, 1.0);
+    let wide = u * u * (3.0 - 2.0 * u);
+    let sheen = mix(wide, wide * wide, 0.35);
+
+    let base_a = clamp(uniforms.base_alpha, 0.0, 1.0);
+    let out_rgb = mix(c.rgb, uniforms.highlight.rgb, sheen * uniforms.highlight.a);
+    let out_a = c.a * mix(base_a, 1.0, sheen);
+    return vec4f(out_rgb, out_a);
+}
+"#;
+
+pub(super) static TEXT_SHIMMER_SHADER: LazyLock<Option<Shader>> =
+    LazyLock::new(|| match Shader::compile(TEXT_SHIMMER_WGSL) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!("rivet: failed to compile ACP text-shimmer shader: {err}");
+            None
+        }
+    });
+
+/// Full-opacity base text color for the shimmered spinner label (resting
+/// opacity is applied in [`TEXT_SHIMMER_WGSL`] so glyph coverage stays crisp).
+fn shimmer_text_color(sev: Option<OutageSeverity>) -> Rgba {
+    match sev {
+        Some(OutageSeverity::Major) => error_tone(),
+        Some(OutageSeverity::Degraded) => warning(),
+        None => rgb(FG),
+    }
+}
+
+/// Resting opacity outside the shimmer crest.
+fn shimmer_base_alpha(sev: Option<OutageSeverity>) -> f32 {
+    match sev {
+        Some(OutageSeverity::Major) => 0.74,
+        Some(OutageSeverity::Degraded) => 0.70,
+        None => 0.52,
+    }
+}
+
+/// Specular highlight color (RGB) and tint blend strength (alpha) at the crest.
+fn shimmer_highlight(sev: Option<OutageSeverity>) -> Hsla {
+    match sev {
+        Some(OutageSeverity::Major | OutageSeverity::Degraded) => Hsla::from(rgb(FG)).opacity(0.65),
+        None => Hsla::from(rgb(theme::current().vars.accent)).opacity(0.22),
+    }
+}
+
 /// Spinning ring loader shown beneath the last chat entry while the ACP session
 /// is starting or actively running a turn, showing what the harness is currently
 /// working on (or an outage/stall warning when unresponsive).
@@ -398,6 +479,41 @@ pub(super) fn chat_spinner(live: LiveAgent) -> impl IntoElement {
                 )?;
                 Some((label, None))
             });
+            let label_el: AnyElement =
+                match TEXT_SHIMMER_SHADER.as_ref().filter(|_| !reduce_motion() && shaders_available()) {
+                    Some(program) => {
+                        // Wrap the text tightly with `flex_shrink(1.0)` so `nsh.size.x`
+                        // matches the rendered label width (never sweeping across empty
+                        // row space) while still shrinking & truncating long titles.
+                        shader_effect()
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .source(program.clone())
+                            .uniform("highlight", move || shimmer_highlight(hint.get().and_then(|(_, s)| s)))
+                            .uniform("base_alpha", move || shimmer_base_alpha(hint.get().and_then(|(_, s)| s)))
+                            .child(
+                                text(move || hint.get().map(|(l, _)| l).unwrap_or_default())
+                                    .min_w(px(0.0))
+                                    .number_of_lines(1)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || shimmer_text_color(hint.get().and_then(|(_, s)| s))),
+                            )
+                            .into_element()
+                    }
+                    None => text(move || hint.get().map(|(l, _)| l).unwrap_or_default())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || match hint.get().and_then(|(_, s)| s) {
+                            Some(OutageSeverity::Major) => error_tone(),
+                            Some(OutageSeverity::Degraded) => warning(),
+                            None => muted(),
+                        })
+                        .into_element(),
+                };
             view()
                 .w_full()
                 .flex_row()
@@ -420,23 +536,7 @@ pub(super) fn chat_spinner(live: LiveAgent) -> impl IntoElement {
                         })
                         .bind_rotate(&angle),
                 )
-                .child(dynamic(move || {
-                    let (label, sev) = hint.get()?;
-                    let tone = match sev {
-                        Some(OutageSeverity::Major) => error_tone(),
-                        Some(OutageSeverity::Degraded) => warning(),
-                        None => muted(),
-                    };
-                    Some(
-                        text(label)
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .number_of_lines(1)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tone),
-                    )
-                }))
+                .child(label_el)
         },
     )
 }
