@@ -17,6 +17,8 @@ if [[ "${1:-}" == "--acpd-bridge" || "${1:-}" == "--acpd" || "${1:-}" == "--ptyd
 	exec "$repo/target/release/rivet" "$@"
 fi
 
+[[ -d "$HOME/.cargo/bin" && ":$PATH:" != *":$HOME/.cargo/bin:"* ]] && PATH="$HOME/.cargo/bin:$PATH"
+
 # Not on a terminal (piped, redirected): no display, just the command.
 [[ -t 1 && -t 2 ]] || exec cargo run --release -- "$@"
 
@@ -33,7 +35,11 @@ cols=$(tput cols 2>/dev/null || echo 80)
 trap 'cols=$(tput cols 2>/dev/null || echo 80)' WINCH
 
 # ── helpers ────────────────────────────────────────────────────────────────
-now_us() { echo "${EPOCHREALTIME/[.,]/}"; }
+if [[ -n ${EPOCHREALTIME-} ]]; then
+	now_us() { echo "${EPOCHREALTIME/[.,]/}"; }
+else
+	now_us() { perl -MTime::HiRes=time -e 'printf "%.0f\n", time*1e6'; }
+fi
 
 # Microseconds → "4.2s" / "1m 05s".
 duration() {
@@ -63,8 +69,8 @@ bar() {
 	local filled=$(($1 * BAR_W / $2)) i s=
 	for ((i = 0; i < BAR_W; i++)); do
 		if ((i < filled)); then s+="$e[38;5;${GRAD[i * ${#GRAD[@]} / BAR_W]}m━"
-		elif ((i == filled)); then s+="$DIM╺"
-		else s+="$DIM━"; fi
+		elif ((i == filled)); then s+="${DIM}╺"
+		else s+="${DIM}━"; fi
 	done
 	printf '%s%s' "$s" "$R"
 }
@@ -74,15 +80,15 @@ printf '\n  %s%s◆ rivet%s  %srelease build · launch%s\n' "$B" "$ACC" "$R" "$M
 printf '  %s%s%s\n' "$DIM" "$(rule 46)" "$R"
 
 if ! command -v cargo >/dev/null; then
-	row "$ERR✖$R" Toolchain "${ERR}cargo not found$R"
+	row "${ERR}✖$R" Toolchain "${ERR}cargo not found$R"
 	exit 127
 fi
 cargo_v=$(cargo --version 2>/dev/null)
-row "$OK✔$R" Toolchain "cargo ${INFO}$(cut -d' ' -f2 <<<"$cargo_v")$R"
+row "${OK}✔$R" Toolchain "cargo ${INFO}$(cut -d' ' -f2 <<<"$cargo_v")$R"
 
 if sha=$(git rev-parse --short HEAD 2>/dev/null); then
 	branch=$(git symbolic-ref --short -q HEAD || echo detached)
-	changed=$(git status --porcelain 2>/dev/null | wc -l)
+	changed=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
 	src="${ACC}$branch$R ${MUT}@$R $sha"
 	if ((changed)); then src+=" ${MUT}·$R ${WARN}$changed changed$R"
 	else src+=" ${MUT}· clean$R"; fi
@@ -91,7 +97,7 @@ if sha=$(git rev-parse --short HEAD 2>/dev/null); then
 		((behind)) && src+=" ${MUT}·$R ${WARN}↓$behind$R"
 		((ahead)) && src+=" ${MUT}·$R ${INFO}↑$ahead$R"
 	fi
-	row "$OK✔$R" Source "$src"
+	row "${OK}✔$R" Source "$src"
 fi
 
 # ── build ──────────────────────────────────────────────────────────────────
@@ -110,9 +116,9 @@ done_n=0 total=0 names= phase=
 
 # Latest progress and status from the log's tail.
 parse() {
-	local chunk lines i got_p= got_s=
+	local chunk line lines=() i got_p= got_s=
 	chunk=$(tail -c 4096 "$log" 2>/dev/null) || return
-	mapfile -t lines <<<"${chunk//$'\r'/$'\n'}"
+	while IFS= read -r line; do lines+=("$line"); done <<<"${chunk//$'\r'/$'\n'}"
 	for ((i = ${#lines[@]} - 1; i >= 0; i--)); do
 		if [[ -z $got_p && ${lines[i]} =~ $progress_re ]]; then
 			done_n=${BASH_REMATCH[2]} total=${BASH_REMATCH[3]} names=${BASH_REMATCH[5]} got_p=1
@@ -151,7 +157,7 @@ CARGO_TERM_COLOR=always CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDT
 pid=$!
 trap 'printf "\e[?25h"; kill "$pid" 2>/dev/null' EXIT
 trap 'kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-	row "$ERR✖$R" Build "${MUT}cancelled after $(duration $(($(now_us) - start)))$R"; exit 130' INT TERM
+	row "${ERR}✖$R" Build "${MUT}cancelled after $(duration $(($(now_us) - start)))$R"; exit 130' INT TERM
 
 frame=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -169,7 +175,7 @@ warnings=0
 while read -r n; do ((warnings += n)); done < <(grep -aoE 'generated [0-9]+ warnings?' "$log" | grep -oE '[0-9]+')
 
 if ((status != 0)); then
-	row "$ERR✖$R" Build "${ERR}failed$R ${MUT}after $took$R"
+	row "${ERR}✖$R" Build "${ERR}failed$R ${MUT}after $took$R"
 	printf '  %s%s%s\n\n' "$DIM" "$(rule 46)" "$R"
 	# The log without progress and status lines: the errors, in color.
 	while IFS= read -r line; do
@@ -181,13 +187,13 @@ if ((status != 0)); then
 fi
 
 if ((compiled)); then
-	row "$OK✔$R" Build "release ${MUT}·$R ${INFO}$took$R ${MUT}· $compiled crates compiled$R"
+	row "${OK}✔$R" Build "release ${MUT}·$R ${INFO}$took$R ${MUT}· $compiled crates compiled$R"
 else
-	row "$OK✔$R" Build "up to date ${MUT}· $took$R"
+	row "${OK}✔$R" Build "up to date ${MUT}· $took$R"
 fi
-((warnings)) && row "$WARN⚠$R" Warnings "${WARN}$warnings$R ${MUT}· less -R $log$R"
+((warnings)) && row "${WARN}⚠$R" Warnings "${WARN}$warnings$R ${MUT}· less -R $log$R"
 
-row "$ACC▶$R" Launch "target/release/rivet${*:+ $MUT$*$R}"
+row "${ACC}▶$R" Launch "target/release/rivet${*:+ $MUT$*$R}"
 printf '  %s%s%s\n\n' "$DIM" "$(rule 46)" "$R"
 
 printf '\e[?25h'
