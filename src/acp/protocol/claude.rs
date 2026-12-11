@@ -2,6 +2,7 @@ use crate::acp::*;
 
 pub(in crate::acp) struct ClaudeAdapter {
     controls: Mutex<HashMap<String, ClaudeControlKind>>,
+    mcp_waiters: Mutex<HashMap<String, std_mpsc::Sender<Result<(), String>>>>,
     approvals: Mutex<HashMap<String, PendingClaudeToolApproval>>,
     turn_active: AtomicBool,
     read_state: Mutex<ClaudeReadState>,
@@ -11,6 +12,7 @@ impl ClaudeAdapter {
     pub(in crate::acp) fn new(initial_sid: Option<String>, requested_model: Option<String>) -> Self {
         Self {
             controls: Mutex::new(HashMap::new()),
+            mcp_waiters: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
             turn_active: AtomicBool::new(false),
             read_state: Mutex::new(ClaudeReadState {
@@ -231,9 +233,62 @@ impl HarnessAdapter for ClaudeAdapter {
         crate::acp_sessions::list_claude_sessions(cwd, cursor)
     }
 
+    fn reconnect_mcp(&self, client: &LocalClient, server_name: &str) -> Result<(), String> {
+        if client.session_id.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return Err("Session is not ready yet".to_owned());
+        }
+        let server_name = server_name.trim();
+        if server_name.is_empty() {
+            return Err("MCP server name is required".to_owned());
+        }
+        let req_id = format!("ctrl-{}", client.next_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = std_mpsc::channel();
+        self.controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id.clone(), ClaudeControlKind::McpReconnect(server_name.to_owned()));
+        self.mcp_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id.clone(), tx);
+        let send_res = client.send_json(&json!({
+            "type": "control_request",
+            "request_id": req_id,
+            "request": {
+                "subtype": "mcp_reconnect",
+                "serverName": server_name,
+            },
+        }));
+        if let Err(e) = send_res {
+            self.controls.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+            self.mcp_waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+            return Err(e);
+        }
+        match rx.recv_timeout(Duration::from_secs(12)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.controls.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+                self.mcp_waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&req_id);
+                Err(format!("Reconnecting {server_name} timed out"))
+            }
+        }
+    }
+
     fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender) {
         let mut state = self.read_state.lock().unwrap_or_else(|e| e.into_inner());
         handle_claude_stream_message(self, client, msg, &mut state, tx);
+    }
+
+    fn on_close(&self) {
+        let waiters: Vec<_> = self
+            .mcp_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for (_, waiter) in waiters {
+            let _ = waiter.send(Err("Agent session closed".to_owned()));
+        }
     }
 }
 
@@ -242,6 +297,7 @@ pub(in crate::acp) enum ClaudeControlKind {
     Initialize,
     SetPermissionMode(String),
     SetModel(String),
+    McpReconnect(String),
     Interrupt,
 }
 
@@ -969,6 +1025,28 @@ pub(in crate::acp) fn handle_claude_stream_message(
                         let _ = tx.send(AcpEvent::CurrentModel(requested));
                     } else if let Some(err) = resp.get("error").and_then(Value::as_str) {
                         let _ = tx.send(AcpEvent::Error(err.to_owned()));
+                    }
+                }
+                ClaudeControlKind::McpReconnect(server_name) => {
+                    let result = if is_success {
+                        Ok(())
+                    } else {
+                        let err = resp
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("Failed to reconnect {server_name}"));
+                        Err(err)
+                    };
+                    if let Some(waiter) = adapter
+                        .mcp_waiters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(req_id)
+                    {
+                        let _ = waiter.send(result);
                     }
                 }
                 ClaudeControlKind::Interrupt => {}

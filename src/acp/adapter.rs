@@ -27,6 +27,9 @@ pub(super) trait HarnessAdapter: Send + Sync {
         cwd: &str,
         cursor: Option<&str>,
     ) -> Result<crate::acp_sessions::SessionListPage, String>;
+    fn reconnect_mcp(&self, _client: &LocalClient, _server_name: &str) -> Result<(), String> {
+        Err("This agent does not support live MCP reconnect".into())
+    }
     fn handle_message(&self, client: &LocalClient, msg: &Value, tx: &EventSender);
     fn on_close(&self) {}
 }

@@ -1715,6 +1715,22 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             };
             shared.reply(client, id, res);
         }
+        "reconnect_mcp" => {
+            let daemon_id = text("daemon_id").unwrap_or_default();
+            let server_name = text("server_name").unwrap_or_default().to_owned();
+            let acp_client = shared.get_session(daemon_id).map(|slot| slot.lock().client.clone());
+            match acp_client {
+                Some(c) => {
+                    let shared = shared.clone();
+                    let id = id.cloned();
+                    let _ = thread::Builder::new().name("acpd-mcp-reconnect".into()).spawn(move || {
+                        let res = c.reconnect_mcp(&server_name).map(|()| json!({}));
+                        shared.reply(client, id.as_ref(), res);
+                    });
+                }
+                None => shared.reply(client, id, Err("Agent session is closed".into())),
+            }
+        }
         "respond_permission" => {
             let daemon_id = text("daemon_id").unwrap_or_default();
             let request_id = msg.get("request_id").cloned().unwrap_or(Value::Null);
@@ -2781,6 +2797,19 @@ impl DaemonHandle {
                     "daemon_id": self.daemon_id,
                     "config_id": config_id,
                     "value": value,
+                }),
+                None,
+            )
+            .map(|_| ())
+    }
+
+    pub fn reconnect_mcp(&self, server_name: &str) -> Result<(), String> {
+        self.conn
+            .request(
+                json!({
+                    "type": "reconnect_mcp",
+                    "daemon_id": self.daemon_id,
+                    "server_name": server_name,
                 }),
                 None,
             )

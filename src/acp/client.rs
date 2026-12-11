@@ -270,6 +270,15 @@ impl AcpClient {
         }
     }
 
+    /// Reconnects a named MCP server in place when the harness supports live MCP
+    /// reconnection (e.g. Claude Code `stream-json` `mcp_reconnect`).
+    pub fn reconnect_mcp(&self, server_name: &str) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local(c) => c.reconnect_mcp(server_name),
+            ClientInner::Daemon(d) => d.reconnect_mcp(server_name),
+        }
+    }
+
     /// Responds to an inbound `session/request_permission` (or `rho` approval) request from the agent.
     pub fn respond_permission(&self, request_id: Value, option_id: Option<&str>) {
         match &self.inner {

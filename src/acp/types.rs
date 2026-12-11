@@ -518,6 +518,8 @@ pub struct HarnessCapabilities {
     pub fork_session: bool,
     #[serde(default)]
     pub resume_session: bool,
+    #[serde(default)]
+    pub mcp_reconnect: bool,
 }
 
 /// How a spawned ACP/Claude/Rho session should initialize its history.

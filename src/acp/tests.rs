@@ -2301,3 +2301,78 @@ send({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}
     client.close();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn claude_stream_json_supports_live_mcp_reconnect_and_reports_errors() {
+    let dir = std::env::temp_dir().join(format!("rivet-claude-mcp-reconnect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let script = dir.join("mock-claude");
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+*'"subtype":"initialize"'*)
+  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":[],"current_permission_mode":"default"}}}\n' "$req_id"
+  ;;
+*'"subtype":"mcp_reconnect"'*'"serverName":"linear"'*)
+  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$req_id"
+  ;;
+*'"subtype":"mcp_reconnect"'*'"serverName":"broken"'*)
+  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"server unreachable"}}\n' "$req_id"
+  ;;
+  esac
+done
+"#;
+    std::fs::write(&script, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (client, mut rx) = AcpClient::spawn(
+        dir.to_str().unwrap(),
+        script.to_str().unwrap(),
+        &claude_stream_json_default_args(),
+        Vec::new(),
+        Some("sess-mcp-rec".into()),
+    )
+    .expect("spawn mock claude");
+
+    assert!(client.capabilities().mcp_reconnect);
+    assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { .. }));
+
+    client.reconnect_mcp("linear").expect("linear reconnect succeeds");
+    let err = client.reconnect_mcp("broken").expect_err("broken reconnect fails");
+    assert_eq!(err, "server unreachable");
+
+    client.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_harness_reports_no_live_mcp_reconnect_capability() {
+    let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+*'"method":"initialize"'*)
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp","version":"0.1"},"agentCapabilities":{}}}'
+  ;;
+*'"method":"session/new"'*)
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_no_mcp_rec"}}'
+  ;;
+  esac
+done
+"#;
+    let (client, mut rx) = AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), script.into()], Vec::new(), None)
+        .expect("spawn mock acp");
+    assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { .. }));
+    assert!(!client.capabilities().mcp_reconnect);
+    let err = client.reconnect_mcp("linear").expect_err("acp does not support live reconnect");
+    assert!(err.contains("does not support live MCP reconnect"), "got: {err}");
+    client.close();
+}

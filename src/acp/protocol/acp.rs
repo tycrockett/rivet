@@ -756,6 +756,7 @@ pub(in crate::acp) fn handle_message(
                 list_sessions: supports_list,
                 fork_session: supports_fork,
                 resume_session: supports_resume,
+                mcp_reconnect: false,
             };
             let servers = state.filter_mcp_servers(mcp_servers);
             let mode = std::mem::take(start_mode);

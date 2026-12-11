@@ -35,6 +35,7 @@ impl LocalClient {
                 list_sessions: true,
                 fork_session: true,
                 resume_session: true,
+                mcp_reconnect: true,
             },
             Protocol::RhoRpc => HarnessCapabilities {
                 steering: true,
@@ -153,6 +154,10 @@ impl LocalClient {
         cursor: Option<&str>,
     ) -> Result<crate::acp_sessions::SessionListPage, String> {
         self.adapter.list_sessions(self, cwd, cursor)
+    }
+
+    pub(super) fn reconnect_mcp(&self, server_name: &str) -> Result<(), String> {
+        self.adapter.reconnect_mcp(self, server_name)
     }
 
     pub(super) fn steer_prompt_blocks(&self, blocks: &[PromptBlock]) -> Result<(), String> {
