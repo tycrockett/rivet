@@ -2902,10 +2902,14 @@ pub(super) fn composer_semantic_card(
 pub(super) fn mcp_drift_banner(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
     let spawned_sig = live.spawned_mcp_servers;
     let dismissed_rev = live.mcp_drift_dismissed_rev;
+    let overlay_sig = live.parked_overlay;
     let status = live.status;
     let harness = live.harness.clone();
     dynamic(move || {
         if matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited) {
+            return None;
+        }
+        if overlay_sig.with(|o| matches!(o, Some(ParkedOverlay::Mcp))) {
             return None;
         }
         let rev = crate::mcp::config::tracked_rev();
@@ -3128,20 +3132,17 @@ pub(super) fn composer(
     let usage = live.usage;
     let mode_menu_open = signal(false);
     let model_menu_open = signal(false);
-    let mcp_menu_open = signal(false);
     let active_config_menu: Signal<Option<String>> = signal(None);
     let popover_cursor = signal(0_usize);
     let model_filter = signal(String::new());
     let any_popover_open = computed(move || {
         mode_menu_open.get()
             || model_menu_open.get()
-            || mcp_menu_open.get()
             || active_config_menu.with(Option::is_some)
     });
     let close_popovers = move || {
         mode_menu_open.set(false);
         model_menu_open.set(false);
-        mcp_menu_open.set(false);
         active_config_menu.set(None);
         model_filter.set(String::new());
     };
@@ -3667,7 +3668,6 @@ pub(super) fn composer(
     let config_pick_live = live.clone();
     let cycle_mode_live = live.clone();
     let history_chip_live = live.clone();
-    let mcp_popover_live = live.clone();
     let seg_ctx = ComposerCtx {
         shell,
         id,
@@ -4343,272 +4343,6 @@ pub(super) fn composer(
                     })),
                 )
         }))
-        .child(when(move || mcp_menu_open.get() && open.get().is_none(), move || {
-            let live_mcp = mcp_popover_live.clone();
-            let harness_mcp = live_mcp.harness.clone();
-            let spawned_sig = live_mcp.spawned_mcp_servers;
-            composer_popover_shell(composer_h, 400.0)
-                .child(dynamic(move || {
-                    let _rev = crate::mcp::config::tracked_rev();
-                    let spawned = spawned_sig.get();
-                    let disk = mcp_servers_for_tab(id, &harness_mcp);
-                    let has_drift = crate::mcp::config::servers_differ(&spawned, &disk);
-                    let configured = crate::mcp::config::load();
-                    let live_reload = live_mcp.clone();
-                    let open_cwd = live_mcp.cwd.clone();
-                    let mut col = view().w_full();
-                    col = col.child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px_3()
-                            .py(px(7.0))
-                            .border_b_1()
-                            .border_color(move || ui_theme().border)
-                            .child(
-                                text(format!("MCP servers ({} active)", spawned.len()))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(FG)),
-                            )
-                            .child(
-                                text("Open mcp.json")
-                                    .text_size(px(10.0))
-                                    .text_color(move || Hsla::from(rgb(theme::current().vars.info)))
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        mcp_menu_open.set(false);
-                                        if let Ok(path) = crate::mcp::config::ensure_file() {
-                                            shell.open_editable(
-                                                open_cwd.clone(),
-                                                path.to_string_lossy().into_owned(),
-                                            );
-                                        }
-                                    }),
-                            ),
-                    );
-                    // Built-in Rivet server row.
-                    col = col.child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px_3()
-                            .py(px(6.0))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(success()))
-                                    .child(text("rivet").text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(FG)))
-                                    .child(text("built-in").text_size(px(9.5)).text_color(faint())),
-                            )
-                            .child(text("http").font_family(terminals::font_family()).text_size(px(9.5)).text_color(faint())),
-                    );
-                    for entry in configured {
-                        let name = entry.name.clone();
-                        let name_toggle = entry.name.clone();
-                        let name_cancel = entry.name.clone();
-                        let entry_for_auth = entry.clone();
-                        let entry_for_signout = entry.clone();
-                        let enabled = entry.enabled;
-                        let auth_status = crate::mcp::oauth::status_for(&entry);
-                        let is_spawned = spawned.iter().any(|s| s.name() == entry.name);
-                        let effective_enabled = enabled && !auth_status.is_gated();
-                        let pending = effective_enabled != is_spawned;
-                        let transport = entry.config.transport_label();
-                        let dot_color = if !enabled {
-                            faint()
-                        } else {
-                            match &auth_status {
-                                crate::mcp::oauth::McpAuthStatus::NotRequired
-                                | crate::mcp::oauth::McpAuthStatus::Authenticated => success(),
-                                crate::mcp::oauth::McpAuthStatus::NeedsAuth
-                                | crate::mcp::oauth::McpAuthStatus::Authenticating
-                                | crate::mcp::oauth::McpAuthStatus::Expired => warning(),
-                                crate::mcp::oauth::McpAuthStatus::Failed(_) => error_tone(),
-                            }
-                        };
-                        let auth_badge: Option<(&'static str, Rgba)> = match &auth_status {
-                            crate::mcp::oauth::McpAuthStatus::NeedsAuth => Some(("needs auth", warning())),
-                            crate::mcp::oauth::McpAuthStatus::Authenticating => Some(("authenticating…", warning())),
-                            crate::mcp::oauth::McpAuthStatus::Expired => Some(("auth expired", warning())),
-                            crate::mcp::oauth::McpAuthStatus::Failed(_) => Some(("auth failed", error_tone())),
-                            crate::mcp::oauth::McpAuthStatus::NotRequired
-                            | crate::mcp::oauth::McpAuthStatus::Authenticated => None,
-                        };
-                        let auth_err = match &auth_status {
-                            crate::mcp::oauth::McpAuthStatus::Failed(err) => Some(err.clone()),
-                            _ => None,
-                        };
-                        let show_auth_btn = matches!(
-                            auth_status,
-                            crate::mcp::oauth::McpAuthStatus::NeedsAuth
-                                | crate::mcp::oauth::McpAuthStatus::Expired
-                                | crate::mcp::oauth::McpAuthStatus::Failed(_)
-                        );
-                        let show_cancel_btn = matches!(auth_status, crate::mcp::oauth::McpAuthStatus::Authenticating);
-                        let show_signout_btn = matches!(auth_status, crate::mcp::oauth::McpAuthStatus::Authenticated);
-
-                        let mut row_wrap = view().w_full();
-                        row_wrap = row_wrap.child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .px_3()
-                                .py(px(6.0))
-                                .hover(|s| s.bg(rgba(0xffffff0f)))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .cursor_pointer()
-                                        .on_press_down(move || {
-                                            let _ = crate::mcp::config::set_enabled(&name_toggle, !enabled);
-                                        })
-                                        .child(
-                                            view()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .flex_shrink_0()
-                                                .bg(dot_color),
-                                        )
-                                        .child(
-                                            text(name)
-                                                .min_w(px(0.0))
-                                                .number_of_lines(1)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if enabled { rgb(FG) } else { faint() }),
-                                        )
-                                        .child(when(move || auth_badge.is_some(), move || {
-                                            let (label, tone) = auth_badge.unwrap();
-                                            text(label).text_size(px(9.5)).text_color(tone)
-                                        }))
-                                        .child(when(move || auth_badge.is_none() && pending, move || {
-                                            text("pending reload")
-                                                .text_size(px(9.5))
-                                                .text_color(warning())
-                                        })),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .flex_shrink_0()
-                                        .child(when(move || show_auth_btn, move || {
-                                            let entry = entry_for_auth.clone();
-                                            view()
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(rgba(0xffffff16))
-                                                .hover(|s| s.bg(rgba(0xffffff28)))
-                                                .cursor_pointer()
-                                                .on_press_down(move || {
-                                                    crate::mcp::oauth::start_auth(entry.clone());
-                                                })
-                                                .child(
-                                                    text("Authenticate")
-                                                        .text_size(px(9.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(FG)),
-                                                )
-                                        }))
-                                        .child(when(move || show_cancel_btn, move || {
-                                            let name = name_cancel.clone();
-                                            view()
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(rgba(0xffffff16))
-                                                .hover(|s| s.bg(rgba(0xffffff28)))
-                                                .cursor_pointer()
-                                                .on_press_down(move || {
-                                                    crate::mcp::oauth::cancel_auth(&name);
-                                                })
-                                                .child(
-                                                    text("Cancel")
-                                                        .text_size(px(9.5))
-                                                        .text_color(warning()),
-                                                )
-                                        }))
-                                        .child(when(move || show_signout_btn, move || {
-                                            let entry = entry_for_signout.clone();
-                                            text("Sign out")
-                                                .text_size(px(9.5))
-                                                .text_color(faint())
-                                                .hover(|s| s.text_color(rgb(FG)))
-                                                .cursor_pointer()
-                                                .on_press_down(move || {
-                                                    crate::mcp::oauth::sign_out(&entry);
-                                                })
-                                        }))
-                                        .child(
-                                            text(transport)
-                                                .font_family(terminals::font_family())
-                                                .text_size(px(9.5))
-                                                .text_color(faint()),
-                                        ),
-                                ),
-                        );
-                        if let Some(err) = auth_err {
-                            row_wrap = row_wrap.child(
-                                text(err)
-                                    .px_3()
-                                    .pb(px(4.0))
-                                    .number_of_lines(2)
-                                    .text_size(px(9.5))
-                                    .text_color(error_tone()),
-                            );
-                        }
-                        col = col.child(row_wrap);
-                    }
-                    if has_drift {
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .border_t_1()
-                                .border_color(move || ui_theme().border)
-                                .px_3()
-                                .py(px(6.0))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .items_center()
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgba(0xffffff16))
-                                        .hover(|s| s.bg(rgba(0xffffff24)))
-                                        .cursor_pointer()
-                                        .on_press_down(move || {
-                                            mcp_menu_open.set(false);
-                                            reload_session(shell, id, &live_reload, None);
-                                        })
-                                        .child(
-                                            text("Reload session to apply MCP changes")
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(FG)),
-                                        ),
-                                ),
-                        );
-                    }
-                    Some(col)
-                }))
-        }))
         .child(when(move || open.get().is_some(), move || {
             let items = move || open.get().map(|m| m.items).unwrap_or_default();
             let accept_menu = accept_for_menu.clone();
@@ -4861,13 +4595,24 @@ pub(super) fn composer(
                                 .rounded_full()
                                 .px_2()
                                 .py(px(4.0))
-                                .bg(move || if mcp_menu_open.get() { rgba(0xffffff38) } else { rgba(0xffffff14) })
+                                .bg(move || {
+                                    if parked_overlay.with(|o| matches!(o, Some(ParkedOverlay::Mcp))) {
+                                        rgba(0xffffff38)
+                                    } else {
+                                        rgba(0xffffff14)
+                                    }
+                                })
                                 .hover(|s| s.bg(rgba(0xffffff28)))
                                 .cursor_pointer()
                                 .on_press(move || {
-                                    let opening = !mcp_menu_open.get_untracked();
                                     close_popovers();
-                                    mcp_menu_open.set(opening);
+                                    let is_open = parked_overlay
+                                        .with_untracked(|o| matches!(o, Some(ParkedOverlay::Mcp)));
+                                    if is_open {
+                                        parked_overlay.set(None);
+                                    } else {
+                                        parked_overlay.set(Some(ParkedOverlay::Mcp));
+                                    }
                                 })
                                 .child(when(
                                     {

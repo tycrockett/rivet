@@ -433,6 +433,18 @@ pub(super) fn mcp_servers_for_tab(id: u64, program: &str) -> Vec<crate::acp::Mcp
     }
 }
 
+pub(super) fn configured_mcp_servers() -> Vec<crate::mcp::config::ConfiguredMcpServer> {
+    #[cfg(test)]
+    if let Some(path) = TEST_MCP_CONFIG_PATH.with(|p| p.borrow().clone()) {
+        return crate::mcp::config::load_from(&path);
+    }
+    if cfg!(test) {
+        Vec::new()
+    } else {
+        crate::mcp::config::load()
+    }
+}
+
 pub(super) fn spawn_acp_client_with_mode(
     cwd: &str,
     program: &str,
@@ -2074,6 +2086,7 @@ pub(super) const LOADING_SESSIONS_NOTICE: &str = "Loading sessions…";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionCommand {
+    Mcp,
     Reload,
     Resume,
     Continue,
@@ -2086,10 +2099,11 @@ pub(super) fn strip_rivet_prefix(text: &str) -> Option<&str> {
     text.get(n..)
 }
 
-/// `@rivet/reload`, `@rivet/resume`, or `@rivet/continue` alone on the line.
+/// `@rivet/mcp`, `@rivet/reload`, `@rivet/resume`, or `@rivet/continue` alone on the line.
 pub(super) fn parse_session_command(text: &str) -> Option<SessionCommand> {
     let name = strip_rivet_prefix(text.trim())?;
     [
+        ("mcp", SessionCommand::Mcp),
         ("reload", SessionCommand::Reload),
         ("resume", SessionCommand::Resume),
         ("continue", SessionCommand::Continue),
@@ -2364,6 +2378,9 @@ pub(super) fn try_handle_session_command(shell: Shell, id: u64, live: &LiveAgent
     };
     clear_composer(live, true);
     match cmd {
+        SessionCommand::Mcp => {
+            live.parked_overlay.set(Some(ParkedOverlay::Mcp));
+        }
         SessionCommand::Reload => reload_session(shell, id, live, None),
         SessionCommand::Resume => pick_session(shell, id, live, false),
         SessionCommand::Continue => pick_session(shell, id, live, true),

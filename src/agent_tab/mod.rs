@@ -250,6 +250,8 @@ enum ParkedOverlay {
         next_cursor: Option<String>,
         loading_more: bool,
     },
+    /// `@rivet/mcp` / MCP chip overlay: manage, authenticate, and reconnect MCP servers.
+    Mcp,
 }
 
 #[derive(Debug, Clone)]

@@ -218,7 +218,7 @@ fn inject_bearer_header(config: &mut McpServerConfig, token: &str) {
     headers.push(("Authorization".into(), format!("Bearer {token}")));
 }
 
-fn load_from(config_path: &Path) -> Vec<ConfiguredMcpServer> {
+pub(crate) fn load_from(config_path: &Path) -> Vec<ConfiguredMcpServer> {
     let Ok(text) = fs::read_to_string(config_path) else {
         return Vec::new();
     };

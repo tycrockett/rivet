@@ -5351,9 +5351,12 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
 
 #[test]
 fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
+    assert_eq!(parse_session_command("@rivet/mcp"), Some(SessionCommand::Mcp));
+    assert_eq!(parse_session_command("  @RIVET/MCP \n"), Some(SessionCommand::Mcp));
     assert_eq!(parse_session_command("@rivet/reload"), Some(SessionCommand::Reload));
     assert_eq!(parse_session_command("  @RIVET/Resume \n"), Some(SessionCommand::Resume));
     assert_eq!(parse_session_command("@rivet/continue"), Some(SessionCommand::Continue));
+    assert_eq!(parse_session_command("@rivet/mcp now"), None);
     assert_eq!(parse_session_command("@rivet/reload now"), None);
     assert_eq!(parse_session_command("/reload"), None);
     assert_eq!(parse_session_command("please @rivet/reload"), None);
@@ -5372,9 +5375,14 @@ fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
     for typed in ["@", "@riv", "@rivet/"] {
         let m = slash_suggestions(typed, typed.len(), &server, false).expect(typed);
         assert!(m.items.iter().all(|i| i.insert.starts_with("@rivet/")), "{typed}");
+        assert!(m.items.iter().any(|i| i.name == "mcp"), "{typed}");
         assert!(m.items.iter().any(|i| i.name == "resume"), "{typed}");
         assert!(!m.items.iter().any(|i| i.name == "end"), "{typed}");
     }
+    let mcp_menu = slash_suggestions("@rivet/m", 8, &server, false).unwrap();
+    assert_eq!(mcp_menu.items[0].insert, "@rivet/mcp");
+    let exact_mcp = slash_suggestions("@rivet/mcp", 10, &server, false).unwrap();
+    assert!(slash_menu_matches_exact("@rivet/mcp", 10, &exact_mcp, &exact_mcp.items[0]));
     let m = slash_suggestions("@rivet/res", 10, &server, false).unwrap();
     assert_eq!(m.items[0].insert, "@rivet/resume");
     assert!(!slash_menu_matches_exact("@rivet/res", 10, &m, &m.items[0]));
@@ -5609,6 +5617,13 @@ done
             append_user(&live, "old stale prompt".into());
             append_assistant(&live, "old stale reply".into());
             assert_eq!(live.entries.with_untracked(Vec::len), 2);
+            // `@rivet/mcp` opens the MCP overlay in place without sending a prompt.
+            set_composer_plain_text(&live, "@rivet/mcp".into(), false);
+            send_draft(shell_for_reload, tab_id, &live);
+            assert!(composer_strictly_empty(live.composer_segments));
+            assert_eq!(live.parked_overlay.get_untracked(), Some(ParkedOverlay::Mcp));
+            assert_eq!(live.entries.with_untracked(Vec::len), 2);
+
             set_composer_plain_text(&live, "@rivet/reload".into(), false);
             send_draft(shell_for_reload, tab_id, &live);
             assert!(composer_strictly_empty(live.composer_segments));
@@ -5658,6 +5673,131 @@ done
     .expect("verifies reload state");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn mcp_overlay_items_filtering_and_primary_actions() {
+    use crate::acp::McpServerConfig;
+    use crate::mcp::config::ConfiguredMcpServer;
+    use crate::mcp::oauth::{McpAuthStatus, McpOAuthConfig};
+
+    let rivet_cfg = McpServerConfig::Http {
+        name: "rivet".into(),
+        url: "http://127.0.0.1:41779/mcp?tab=1".into(),
+        headers: Vec::new(),
+    };
+    let linear_old = McpServerConfig::Http {
+        name: "linear".into(),
+        url: "https://mcp.linear.app/mcp".into(),
+        headers: vec![("Authorization".into(), "Bearer old".into())],
+    };
+    let linear_new = McpServerConfig::Http {
+        name: "linear".into(),
+        url: "https://mcp.linear.app/mcp".into(),
+        headers: vec![("Authorization".into(), "Bearer new".into())],
+    };
+    let context7_cfg = McpServerConfig::Stdio {
+        name: "context7".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+        env: Vec::new(),
+    };
+    let disabled_cfg = McpServerConfig::Stdio {
+        name: "postgres".into(),
+        command: "pg-mcp".into(),
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    let other_harness_cfg = McpServerConfig::Http {
+        name: "omp-only".into(),
+        url: "https://omp.example/mcp".into(),
+        headers: Vec::new(),
+    };
+
+    let configured = vec![
+        ConfiguredMcpServer {
+            name: "context7".into(),
+            enabled: true,
+            harnesses: Vec::new(),
+            oauth: None,
+            config: context7_cfg.clone(),
+        },
+        ConfiguredMcpServer {
+            name: "linear".into(),
+            enabled: true,
+            harnesses: Vec::new(),
+            oauth: Some(McpOAuthConfig::default()),
+            config: McpServerConfig::Http {
+                name: "linear".into(),
+                url: "https://mcp.linear.app/mcp".into(),
+                headers: Vec::new(),
+            },
+        },
+        ConfiguredMcpServer {
+            name: "omp-only".into(),
+            enabled: true,
+            harnesses: vec!["omp".into()],
+            oauth: None,
+            config: other_harness_cfg,
+        },
+        ConfiguredMcpServer {
+            name: "postgres".into(),
+            enabled: false,
+            harnesses: Vec::new(),
+            oauth: None,
+            config: disabled_cfg,
+        },
+    ];
+
+    let spawned = vec![rivet_cfg.clone(), context7_cfg.clone(), linear_old];
+    let disk = vec![rivet_cfg, context7_cfg, linear_new];
+    let items = build_mcp_overlay_items(configured, &spawned, &disk, "claude");
+
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0].name, "rivet");
+    assert!(items[0].builtin);
+    assert!(!items[0].pending_reload);
+
+    let ctx7 = items.iter().find(|i| i.name == "context7").unwrap();
+    assert!(ctx7.is_spawned);
+    assert!(!ctx7.pending_reload);
+    assert_eq!(primary_mcp_action(ctx7, true), McpPrimaryAction::LiveReconnect);
+    assert_eq!(primary_mcp_action(ctx7, false), McpPrimaryAction::ReloadSession);
+
+    // Token rotation causes spawned != disk -> pending_reload == true.
+    let linear = items.iter().find(|i| i.name == "linear").unwrap();
+    assert!(linear.is_spawned);
+    assert!(linear.pending_reload);
+    // In tests with no cached token, linear's auth_status is NeedsAuth -> Authenticate.
+    assert_eq!(linear.auth_status, McpAuthStatus::NeedsAuth);
+    assert_eq!(primary_mcp_action(linear, true), McpPrimaryAction::Authenticate);
+
+    // Harness-excluded server is neither spawned nor on disk -> not pending reload.
+    let omp_only = items.iter().find(|i| i.name == "omp-only").unwrap();
+    assert!(!omp_only.matches_harness);
+    assert!(!omp_only.pending_reload);
+
+    let pg = items.iter().find(|i| i.name == "postgres").unwrap();
+    assert!(!pg.enabled);
+    assert_eq!(primary_mcp_action(pg, true), McpPrimaryAction::Enable);
+
+    // Verify authenticated + pending_reload falls back to ReloadSession even on Claude.
+    let mut authed_pending = linear.clone();
+    authed_pending.auth_status = McpAuthStatus::Authenticated;
+    assert_eq!(primary_mcp_action(&authed_pending, true), McpPrimaryAction::ReloadSession);
+    authed_pending.pending_reload = false;
+    assert_eq!(primary_mcp_action(&authed_pending, true), McpPrimaryAction::LiveReconnect);
+
+    let mut authing = linear.clone();
+    authing.auth_status = McpAuthStatus::Authenticating;
+    assert_eq!(primary_mcp_action(&authing, true), McpPrimaryAction::CancelAuth);
+
+    // Filter matching across name, transport, summary, disabled, built-in, and auth status.
+    assert_eq!(filter_mcp_items(&items, "ctx").len(), 0);
+    assert_eq!(filter_mcp_items(&items, "upstash").iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["context7"]);
+    assert_eq!(filter_mcp_items(&items, "disabled").iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["postgres"]);
+    assert_eq!(filter_mcp_items(&items, "built-in").iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["rivet"]);
+    assert_eq!(filter_mcp_items(&items, "needs auth").iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["linear"]);
 }
 
 #[test]

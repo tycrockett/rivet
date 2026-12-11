@@ -1505,6 +1505,208 @@ pub(super) fn session_summary_row(
     row
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum McpReconnectState {
+    Reconnecting,
+    Reconnected,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum McpPrimaryAction {
+    Authenticate,
+    CancelAuth,
+    LiveReconnect,
+    ReloadSession,
+    Enable,
+}
+
+impl McpPrimaryAction {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Authenticate => "Authenticate",
+            Self::CancelAuth => "Cancel auth",
+            Self::LiveReconnect => "Reconnect",
+            Self::ReloadSession => "Reload session",
+            Self::Enable => "Enable",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct McpOverlayItem {
+    pub name: String,
+    pub transport: &'static str,
+    pub summary: String,
+    pub builtin: bool,
+    pub enabled: bool,
+    pub matches_harness: bool,
+    pub harnesses: Vec<String>,
+    pub is_spawned: bool,
+    pub pending_reload: bool,
+    pub auth_status: crate::mcp::oauth::McpAuthStatus,
+    pub entry: Option<crate::mcp::config::ConfiguredMcpServer>,
+}
+
+pub(super) fn build_mcp_overlay_items(
+    configured: Vec<crate::mcp::config::ConfiguredMcpServer>,
+    spawned: &[crate::acp::McpServerConfig],
+    disk: &[crate::acp::McpServerConfig],
+    harness: &str,
+) -> Vec<McpOverlayItem> {
+    let target_harness = crate::acp::harness_key(harness);
+    let mut items = Vec::with_capacity(configured.len() + 1);
+    items.push(McpOverlayItem {
+        name: "rivet".into(),
+        transport: "http",
+        summary: "Built-in Rivet workspace, terminal & editor tools".into(),
+        builtin: true,
+        enabled: true,
+        matches_harness: true,
+        harnesses: Vec::new(),
+        is_spawned: spawned.iter().any(|s| s.name() == "rivet"),
+        pending_reload: false,
+        auth_status: crate::mcp::oauth::McpAuthStatus::NotRequired,
+        entry: None,
+    });
+    for entry in configured {
+        let auth_status = crate::mcp::oauth::status_for(&entry);
+        let matches_harness =
+            entry.harnesses.is_empty() || entry.harnesses.iter().any(|h| h == &target_harness);
+        let spawned_cfg = spawned.iter().find(|s| s.name() == entry.name);
+        let disk_cfg = disk.iter().find(|s| s.name() == entry.name);
+        let is_spawned = spawned_cfg.is_some();
+        let pending_reload = spawned_cfg != disk_cfg;
+        items.push(McpOverlayItem {
+            name: entry.name.clone(),
+            transport: entry.config.transport_label(),
+            summary: entry.config.summary(),
+            builtin: false,
+            enabled: entry.enabled,
+            matches_harness,
+            harnesses: entry.harnesses.clone(),
+            is_spawned,
+            pending_reload,
+            auth_status,
+            entry: Some(entry),
+        });
+    }
+    items
+}
+
+pub(super) fn filter_mcp_items<'a>(items: &'a [McpOverlayItem], query: &str) -> Vec<&'a McpOverlayItem> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return items.iter().collect();
+    }
+    items
+        .iter()
+        .filter(|item| {
+            let auth_tag = match &item.auth_status {
+                crate::mcp::oauth::McpAuthStatus::NotRequired => "",
+                crate::mcp::oauth::McpAuthStatus::NeedsAuth => "needs auth",
+                crate::mcp::oauth::McpAuthStatus::Authenticating => "authenticating",
+                crate::mcp::oauth::McpAuthStatus::Authenticated => "authenticated",
+                crate::mcp::oauth::McpAuthStatus::Expired => "auth expired",
+                crate::mcp::oauth::McpAuthStatus::Failed(_) => "auth failed",
+            };
+            item.name.to_ascii_lowercase().contains(&q)
+                || item.transport.to_ascii_lowercase().contains(&q)
+                || item.summary.to_ascii_lowercase().contains(&q)
+                || auth_tag.contains(&q)
+                || (item.builtin && "built-in".contains(&q))
+                || (!item.enabled && "disabled".contains(&q))
+                || (item.pending_reload && "pending reload".contains(&q))
+        })
+        .collect()
+}
+
+pub(super) fn primary_mcp_action(item: &McpOverlayItem, supports_live_reconnect: bool) -> McpPrimaryAction {
+    if !item.builtin && !item.enabled {
+        return McpPrimaryAction::Enable;
+    }
+    match &item.auth_status {
+        crate::mcp::oauth::McpAuthStatus::NeedsAuth
+        | crate::mcp::oauth::McpAuthStatus::Expired
+        | crate::mcp::oauth::McpAuthStatus::Failed(_) => McpPrimaryAction::Authenticate,
+        crate::mcp::oauth::McpAuthStatus::Authenticating => McpPrimaryAction::CancelAuth,
+        crate::mcp::oauth::McpAuthStatus::NotRequired | crate::mcp::oauth::McpAuthStatus::Authenticated => {
+            if item.is_spawned && supports_live_reconnect && !item.pending_reload {
+                McpPrimaryAction::LiveReconnect
+            } else {
+                McpPrimaryAction::ReloadSession
+            }
+        }
+    }
+}
+
+fn trigger_live_mcp_reconnect(
+    view_owner: Owner,
+    live: &LiveAgent,
+    server_name: String,
+    reconnect_states: Signal<HashMap<String, McpReconnectState>>,
+) {
+    let Some(client) = live.client() else {
+        reconnect_states.update(|m| {
+            m.insert(server_name, McpReconnectState::Failed("Session is not running".into()));
+        });
+        return;
+    };
+    let already_running = reconnect_states.with_untracked(|m| {
+        matches!(m.get(&server_name), Some(McpReconnectState::Reconnecting))
+    });
+    if already_running {
+        return;
+    }
+    reconnect_states.update(|m| {
+        m.insert(server_name.clone(), McpReconnectState::Reconnecting);
+    });
+    let name_task = server_name.clone();
+    view_owner.run(|| {
+        spawn(async move {
+            let res = git::off_thread(move || client.reconnect_mcp(&name_task)).await;
+            reconnect_states.update(|m| match res {
+                Ok(()) => {
+                    m.insert(server_name, McpReconnectState::Reconnected);
+                }
+                Err(err) => {
+                    m.insert(server_name, McpReconnectState::Failed(err));
+                }
+            });
+        });
+    });
+}
+
+fn run_mcp_primary_action(
+    shell: Shell,
+    id: u64,
+    view_owner: Owner,
+    live: &LiveAgent,
+    item: &McpOverlayItem,
+    supports_live_reconnect: bool,
+    reconnect_states: Signal<HashMap<String, McpReconnectState>>,
+) {
+    match primary_mcp_action(item, supports_live_reconnect) {
+        McpPrimaryAction::Enable => {
+            let _ = crate::mcp::config::set_enabled(&item.name, true);
+        }
+        McpPrimaryAction::Authenticate => {
+            if let Some(entry) = item.entry.clone() {
+                crate::mcp::oauth::start_auth(entry);
+            }
+        }
+        McpPrimaryAction::CancelAuth => {
+            crate::mcp::oauth::cancel_auth(&item.name);
+        }
+        McpPrimaryAction::LiveReconnect => {
+            trigger_live_mcp_reconnect(view_owner, live, item.name.clone(), reconnect_states);
+        }
+        McpPrimaryAction::ReloadSession => {
+            reload_session(shell, id, live, None);
+        }
+    }
+}
+
 /// Floating dark composer box + semantic block cards + inline attachments
 /// + circular send/stop button + Bolt block caret matching `src/hub/palette/`.
 pub(super) fn parked_queue_header(
@@ -1896,6 +2098,612 @@ pub(super) fn parked_queue_header(
                                     )
                             },
                         ))
+                        .into_element()
+                }
+                ParkedOverlay::Mcp => {
+                    let filter_q = signal(String::new());
+                    let cursor = signal(0_usize);
+                    let reconnect_states: Signal<HashMap<String, McpReconnectState>> = signal(HashMap::new());
+                    let view_owner = Owner::current();
+                    let iref = element_ref();
+                    let cwd_focus = cwd.clone();
+                    spawn(async move {
+                        next_frame().await;
+                        let active_here = shell.directory() == cwd_focus
+                            && shell.shown(&cwd_focus) == Some(id)
+                            && !shell.panes_overlay.get_untracked()
+                            && !hub_ctx.is_some_and(|h| h.palette_focused.get_untracked());
+                        if active_here {
+                            iref.focus();
+                        }
+                    });
+
+                    let spawned_sig = live.spawned_mcp_servers;
+                    let harness_mcp = live.harness.clone();
+                    let status_sig = live.status;
+                    let supports_live_sig = signal(false);
+                    {
+                        let live_caps = live.clone();
+                        effect(move || {
+                            let status_now = status_sig.get();
+                            if status_now == AgentStatus::Exited {
+                                supports_live_sig.set(false);
+                                return;
+                            }
+                            let Some(client) = live_caps.client() else {
+                                supports_live_sig.set(false);
+                                return;
+                            };
+                            if !client.is_daemon() {
+                                supports_live_sig.set(client.capabilities().mcp_reconnect);
+                                return;
+                            }
+                            view_owner.run(|| {
+                                spawn(async move {
+                                    let supported =
+                                        git::off_thread(move || client.capabilities().mcp_reconnect).await;
+                                    supports_live_sig.set(supported);
+                                });
+                            });
+                        });
+                    }
+
+                    let load_items_untracked = {
+                        let harness_u = harness_mcp.clone();
+                        move || {
+                            let spawned = spawned_sig.get_untracked();
+                            let disk = mcp_servers_for_tab(id, &harness_u);
+                            let configured = configured_mcp_servers();
+                            build_mcp_overlay_items(configured, &spawned, &disk, &harness_u)
+                        }
+                    };
+
+                    let cwd_keys = cwd.clone();
+                    let load_down = load_items_untracked.clone();
+                    let load_up = load_items_untracked.clone();
+                    effect(move || {
+                        let active_here = shell.directory() == cwd_keys
+                            && shell.shown(&cwd_keys) == Some(id)
+                            && !shell.panes_overlay.get()
+                            && !hub_ctx.is_some_and(|h| h.palette_focused.get());
+                        if !active_here {
+                            return;
+                        }
+                        let load_d = load_down.clone();
+                        on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                            let q = filter_q.get_untracked();
+                            let items = load_d();
+                            let n = filter_mcp_items(&items, &q).len();
+                            if n > 0 {
+                                cursor.update(|c| *c = (*c + 1) % n);
+                            }
+                        });
+                        let load_u = load_up.clone();
+                        on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                            let q = filter_q.get_untracked();
+                            let items = load_u();
+                            let n = filter_mcp_items(&items, &q).len();
+                            if n > 0 {
+                                cursor.update(|c| *c = (*c + n - 1) % n);
+                            }
+                        });
+                        on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
+                            overlay_sig.set(None);
+                        });
+                    });
+
+                    let live_header = live.clone();
+                    let live_submit = live.clone();
+                    let live_list = live.clone();
+                    let harness_header = harness_mcp.clone();
+                    let harness_list = harness_mcp.clone();
+                    let harness_footer = harness_mcp.clone();
+                    let open_cwd = cwd.clone();
+
+                    view()
+                        .w_full()
+                        .px(px(10.0))
+                        .pt(px(8.0))
+                        .pb(px(6.0))
+                        .gap(px(6.0))
+                        .child(dynamic(move || {
+                            let _rev = crate::mcp::config::tracked_rev();
+                            let spawned = spawned_sig.get();
+                            let disk = mcp_servers_for_tab(id, &harness_header);
+                            let has_drift = crate::mcp::config::servers_differ(&spawned, &disk);
+                            let live_reload = live_header.clone();
+                            let open_dir = open_cwd.clone();
+                            Some(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        text(format!("MCP servers ({} active)", spawned.len()))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(faint()),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                view()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(if has_drift { rgba(0xffffff22) } else { rgba(0xffffff10) })
+                                                    .hover(|s| s.bg(rgba(0xffffff2c)))
+                                                    .cursor_pointer()
+                                                    .on_press(move || {
+                                                        reload_session(shell, id, &live_reload, None);
+                                                    })
+                                                    .child(
+                                                        text(if has_drift { "Reload to apply" } else { "Reload session" })
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(if has_drift { rgb(FG) } else { muted() }),
+                                                    ),
+                                            )
+                                            .child(
+                                                text("Open mcp.json")
+                                                    .text_size(px(10.5))
+                                                    .text_color(move || Hsla::from(rgb(theme::current().vars.info)))
+                                                    .cursor_pointer()
+                                                    .on_press(move || {
+                                                        overlay_sig.set(None);
+                                                        if let Ok(path) = crate::mcp::config::ensure_file() {
+                                                            shell.open_editable(
+                                                                open_dir.clone(),
+                                                                path.to_string_lossy().into_owned(),
+                                                            );
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_shrink_0()
+                                                    .cursor_pointer()
+                                                    .on_press(move || overlay_sig.set(None))
+                                                    .child(text("×").text_size(px(13.0)).text_color(faint())),
+                                            ),
+                                    ),
+                            )
+                        }))
+                        .child(
+                            view()
+                                .w_full()
+                                .rounded(px(7.0))
+                                .bg(rgba(0x00000038))
+                                .border_1()
+                                .border_color(rgba(0xffffff14))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .child(
+                                    nsh_base::input()
+                                        .element_ref(&iref)
+                                        .w_full()
+                                        .value(move || filter_q.get())
+                                        .placeholder("Filter MCP servers…")
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(FG))
+                                        .on_change(move |next: &str| {
+                                            filter_q.set(next.to_owned());
+                                            cursor.set(0);
+                                        })
+                                        .on_submit({
+                                            let load_sub = load_items_untracked.clone();
+                                            move |_: &str| {
+                                                let q = filter_q.get_untracked();
+                                                let items = load_sub();
+                                                let filtered = filter_mcp_items(&items, &q);
+                                                let idx = cursor.get_untracked().min(filtered.len().saturating_sub(1));
+                                                if let Some(pick) = filtered.get(idx) {
+                                                    let supports_live = supports_live_sig.get_untracked()
+                                                        && status_sig.get_untracked() != AgentStatus::Exited;
+                                                    run_mcp_primary_action(
+                                                        shell,
+                                                        id,
+                                                        view_owner,
+                                                        &live_submit,
+                                                        pick,
+                                                        supports_live,
+                                                        reconnect_states,
+                                                    );
+                                                }
+                                            }
+                                        })
+                                        .on_key_press(move |key: &str| {
+                                            if key == "Escape" {
+                                                overlay_sig.set(None);
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
+                            scroll().w_full().max_h(px(260.0)).child(dynamic(move || {
+                                let _rev = crate::mcp::config::tracked_rev();
+                                let spawned = spawned_sig.get();
+                                let disk = mcp_servers_for_tab(id, &harness_list);
+                                let configured = configured_mcp_servers();
+                                let q = filter_q.get();
+                                let status_now = status_sig.get();
+                                let supports_live =
+                                    supports_live_sig.get() && status_now != AgentStatus::Exited;
+                                let states = reconnect_states.get();
+
+                                let items = build_mcp_overlay_items(configured, &spawned, &disk, &harness_list);
+                                let filtered = filter_mcp_items(&items, &q);
+                                let mut col = view().w_full().gap(px(2.0));
+                                if filtered.is_empty() {
+                                    col = col.child(
+                                        text("No matching MCP servers")
+                                            .px(px(6.0))
+                                            .py(px(6.0))
+                                            .text_size(px(11.5))
+                                            .text_color(faint()),
+                                    );
+                                    return col;
+                                }
+                                let clamped_cursor = cursor.get_untracked().min(filtered.len().saturating_sub(1));
+                                if clamped_cursor != cursor.get_untracked() {
+                                    cursor.set(clamped_cursor);
+                                }
+
+                                for (idx, item) in filtered.into_iter().enumerate() {
+                                    let name = item.name.clone();
+                                    let name_toggle = item.name.clone();
+                                    let name_cancel = item.name.clone();
+                                    let name_reconnect = item.name.clone();
+                                    let entry_for_auth = item.entry.clone();
+                                    let entry_for_signout = item.entry.clone();
+                                    let builtin = item.builtin;
+                                    let enabled = item.enabled;
+                                    let matches_harness = item.matches_harness;
+                                    let pending = item.pending_reload;
+                                    let is_spawned = item.is_spawned;
+                                    let reconnect_state = states.get(&item.name).cloned();
+                                    let is_reconnecting =
+                                        matches!(reconnect_state, Some(McpReconnectState::Reconnecting));
+                                    let reconnect_err = match &reconnect_state {
+                                        Some(McpReconnectState::Failed(err)) => Some(err.clone()),
+                                        _ => None,
+                                    };
+                                    let auth_err = match &item.auth_status {
+                                        crate::mcp::oauth::McpAuthStatus::Failed(err) => Some(err.clone()),
+                                        _ => None,
+                                    };
+                                    let err_line = reconnect_err.or(auth_err);
+
+                                    let dot_color = if !enabled || !matches_harness {
+                                        faint()
+                                    } else if matches!(reconnect_state, Some(McpReconnectState::Failed(_))) {
+                                        error_tone()
+                                    } else if is_reconnecting {
+                                        warning()
+                                    } else {
+                                        match &item.auth_status {
+                                            crate::mcp::oauth::McpAuthStatus::NotRequired
+                                            | crate::mcp::oauth::McpAuthStatus::Authenticated => {
+                                                if pending { warning() } else { success() }
+                                            }
+                                            crate::mcp::oauth::McpAuthStatus::NeedsAuth
+                                            | crate::mcp::oauth::McpAuthStatus::Authenticating
+                                            | crate::mcp::oauth::McpAuthStatus::Expired => warning(),
+                                            crate::mcp::oauth::McpAuthStatus::Failed(_) => error_tone(),
+                                        }
+                                    };
+
+                                    let status_badge: Option<(&'static str, Rgba)> = match &reconnect_state {
+                                        Some(McpReconnectState::Reconnecting) => Some(("reconnecting…", warning())),
+                                        Some(McpReconnectState::Reconnected) => Some(("reconnected", success())),
+                                        Some(McpReconnectState::Failed(_)) => Some(("reconnect failed", error_tone())),
+                                        None => match &item.auth_status {
+                                            crate::mcp::oauth::McpAuthStatus::NeedsAuth => Some(("needs auth", warning())),
+                                            crate::mcp::oauth::McpAuthStatus::Authenticating => Some(("authenticating…", warning())),
+                                            crate::mcp::oauth::McpAuthStatus::Expired => Some(("auth expired", warning())),
+                                            crate::mcp::oauth::McpAuthStatus::Failed(_) => Some(("auth failed", error_tone())),
+                                            crate::mcp::oauth::McpAuthStatus::Authenticated => {
+                                                if !enabled {
+                                                    Some(("disabled", faint()))
+                                                } else if !matches_harness {
+                                                    Some(("other harness", faint()))
+                                                } else if pending {
+                                                    Some(("pending reload", warning()))
+                                                } else {
+                                                    Some(("authenticated", success()))
+                                                }
+                                            }
+                                            crate::mcp::oauth::McpAuthStatus::NotRequired => {
+                                                if !enabled {
+                                                    Some(("disabled", faint()))
+                                                } else if !matches_harness {
+                                                    Some(("other harness", faint()))
+                                                } else if pending {
+                                                    Some(("pending reload", warning()))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                        },
+                                    };
+
+                                    let show_auth_btn = !builtin
+                                        && matches!(
+                                            item.auth_status,
+                                            crate::mcp::oauth::McpAuthStatus::NeedsAuth
+                                                | crate::mcp::oauth::McpAuthStatus::Expired
+                                                | crate::mcp::oauth::McpAuthStatus::Failed(_)
+                                        );
+                                    let show_cancel_btn = !builtin
+                                        && matches!(item.auth_status, crate::mcp::oauth::McpAuthStatus::Authenticating);
+                                    let show_signout_btn = !builtin
+                                        && matches!(item.auth_status, crate::mcp::oauth::McpAuthStatus::Authenticated);
+                                    let show_enable_btn = !builtin && !enabled;
+                                    let can_reconnect_or_reload = builtin
+                                        || (enabled && matches_harness && !item.auth_status.is_gated());
+                                    let use_live_reconnect =
+                                        can_reconnect_or_reload && is_spawned && supports_live && !pending;
+
+                                    let harness_tag = (!item.harnesses.is_empty())
+                                        .then(|| format!("[{}]", item.harnesses.join(", ")));
+                                    let subtitle = format!("{} · {}", item.transport, item.summary);
+
+                                    let mut title_line = view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w(px(0.0))
+                                        .child(
+                                            view()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            text(name)
+                                                .min_w(px(0.0))
+                                                .number_of_lines(1)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if enabled && matches_harness { rgb(FG) } else { faint() }),
+                                        );
+                                    if builtin {
+                                        title_line = title_line.child(
+                                            text("built-in").text_size(px(9.5)).text_color(faint()),
+                                        );
+                                    } else if let Some(htag) = harness_tag {
+                                        title_line = title_line.child(
+                                            text(htag).text_size(px(9.5)).text_color(faint()),
+                                        );
+                                    }
+                                    if let Some((badge_label, badge_tone)) = status_badge {
+                                        title_line = title_line.child(
+                                            text(badge_label).text_size(px(9.5)).text_color(badge_tone),
+                                        );
+                                    }
+
+                                    let mut left_col = view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(2.0))
+                                        .cursor_pointer()
+                                        .on_press_down(move || {
+                                            cursor.set(idx);
+                                            if !builtin {
+                                                let _ = crate::mcp::config::set_enabled(&name_toggle, !enabled);
+                                            }
+                                        })
+                                        .child(title_line)
+                                        .child(
+                                            text(subtitle)
+                                                .pl(px(12.0))
+                                                .number_of_lines(1)
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(10.0))
+                                                .text_color(faint()),
+                                        );
+                                    if let Some(err) = err_line {
+                                        left_col = left_col.child(
+                                            text(err)
+                                                .pl(px(12.0))
+                                                .number_of_lines(2)
+                                                .text_size(px(10.0))
+                                                .text_color(error_tone()),
+                                        );
+                                    }
+
+                                    let mut actions = view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_shrink_0();
+                                    if show_enable_btn {
+                                        let name_en = item.name.clone();
+                                        actions = actions.child(
+                                            view()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(0xffffff16))
+                                                .hover(|s| s.bg(rgba(0xffffff28)))
+                                                .cursor_pointer()
+                                                .on_press_down(move || {
+                                                    let _ = crate::mcp::config::set_enabled(&name_en, true);
+                                                })
+                                                .child(
+                                                    text("Enable")
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(FG)),
+                                                ),
+                                        );
+                                    }
+                                    if show_auth_btn {
+                                        if let Some(entry) = entry_for_auth {
+                                            actions = actions.child(
+                                                view()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0xffffff18))
+                                                    .hover(|s| s.bg(rgba(0xffffff2c)))
+                                                    .cursor_pointer()
+                                                    .on_press_down(move || {
+                                                        crate::mcp::oauth::start_auth(entry.clone());
+                                                    })
+                                                    .child(
+                                                        text("Authenticate")
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(FG)),
+                                                    ),
+                                            );
+                                        }
+                                    } else if show_cancel_btn {
+                                        actions = actions.child(
+                                            view()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(0xffffff16))
+                                                .hover(|s| s.bg(rgba(0xffffff28)))
+                                                .cursor_pointer()
+                                                .on_press_down(move || {
+                                                    crate::mcp::oauth::cancel_auth(&name_cancel);
+                                                })
+                                                .child(
+                                                    text("Cancel")
+                                                        .text_size(px(9.5))
+                                                        .text_color(warning()),
+                                                ),
+                                        );
+                                    } else if show_signout_btn {
+                                        if let Some(entry) = entry_for_signout {
+                                            actions = actions.child(
+                                                text("Sign out")
+                                                    .text_size(px(9.5))
+                                                    .text_color(faint())
+                                                    .hover(|s| s.text_color(rgb(FG)))
+                                                    .cursor_pointer()
+                                                    .on_press_down(move || {
+                                                        crate::mcp::oauth::sign_out(&entry);
+                                                    }),
+                                            );
+                                        }
+                                    }
+                                    if can_reconnect_or_reload {
+                                        if is_reconnecting {
+                                            actions = actions.child(
+                                                text("Reconnecting…")
+                                                    .text_size(px(9.5))
+                                                    .text_color(warning()),
+                                            );
+                                        } else if use_live_reconnect {
+                                            let live_rec = live_list.clone();
+                                            actions = actions.child(
+                                                view()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0xffffff16))
+                                                    .hover(|s| s.bg(rgba(0xffffff28)))
+                                                    .cursor_pointer()
+                                                    .on_press_down(move || {
+                                                        trigger_live_mcp_reconnect(
+                                                            view_owner,
+                                                            &live_rec,
+                                                            name_reconnect.clone(),
+                                                            reconnect_states,
+                                                        );
+                                                    })
+                                                    .child(
+                                                        text("Reconnect")
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(FG)),
+                                                    ),
+                                            );
+                                        } else {
+                                            let live_rel = live_list.clone();
+                                            actions = actions.child(
+                                                view()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0xffffff16))
+                                                    .hover(|s| s.bg(rgba(0xffffff28)))
+                                                    .cursor_pointer()
+                                                    .on_press_down(move || {
+                                                        reload_session(shell, id, &live_rel, None);
+                                                    })
+                                                    .child(
+                                                        text("Reload")
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(FG)),
+                                                    ),
+                                            );
+                                        }
+                                    }
+
+                                    let row = view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .bg(move || {
+                                            if cursor.get() == idx {
+                                                rgba(0xffffff1a)
+                                            } else {
+                                                rgba(0x00000000)
+                                            }
+                                        })
+                                        .on_mouse_enter(move |_: &_| cursor.set(idx))
+                                        .child(left_col)
+                                        .child(actions);
+                                    col = col.child(row);
+                                }
+                                col
+                            })),
+                        )
+                        .child(dynamic(move || {
+                            let _rev = crate::mcp::config::tracked_rev();
+                            let spawned = spawned_sig.get();
+                            let disk = mcp_servers_for_tab(id, &harness_footer);
+                            let configured = configured_mcp_servers();
+                            let q = filter_q.get();
+                            let cur = cursor.get();
+                            let supports_live =
+                                supports_live_sig.get() && status_sig.get() != AgentStatus::Exited;
+                            let items = build_mcp_overlay_items(configured, &spawned, &disk, &harness_footer);
+                            let filtered = filter_mcp_items(&items, &q);
+                            let action_hint = filtered
+                                .get(cur.min(filtered.len().saturating_sub(1)))
+                                .map(|item| primary_mcp_action(item, supports_live).label());
+                            let hint = match action_hint {
+                                Some(act) => format!("↑↓ navigate · Enter: {act} · click row to toggle · Esc close"),
+                                None => "Esc close".into(),
+                            };
+                            Some(
+                                text(hint)
+                                    .px(px(4.0))
+                                    .text_size(px(10.0))
+                                    .text_color(faint()),
+                            )
+                        }))
                         .into_element()
                 }
             };
