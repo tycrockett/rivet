@@ -966,17 +966,35 @@ pub fn run_bridge(no_start: bool) -> io::Result<()> {
     let mut sock_write = stream;
     let stdin_thread = thread::Builder::new().name("acpd-bridge-in".into()).spawn(move || {
         let stdin = io::stdin();
-        let mut locked_in = stdin.lock();
-        let _ = io::copy(&mut locked_in, &mut sock_write);
+        let locked_in = stdin.lock();
+        let _ = copy_flushing(locked_in, &mut sock_write);
         let _ = sock_write.shutdown(std::net::Shutdown::Write);
     })?;
     let stdout = io::stdout();
     let mut locked_out = stdout.lock();
-    let _ = io::copy(&mut sock_read, &mut locked_out);
+    let _ = copy_flushing(&mut sock_read, &mut locked_out);
     let _ = locked_out.flush();
     let _ = sock_read.shutdown(std::net::Shutdown::Both);
     drop(stdin_thread);
     Ok(())
+}
+
+/// Copies bytes from `reader` to `writer`, flushing after every read chunk.
+/// Required when writing binary length-prefixed frames to `io::StdoutLock`,
+/// which wraps fd 1 in a `LineWriter` and would otherwise buffer sub-1 KiB
+/// frames without `\n` until EOF.
+fn copy_flushing<R: Read, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        writer.write_all(&buf[..n])?;
+        writer.flush()?;
+    }
 }
 
 fn local_hostname() -> String {
@@ -4212,5 +4230,32 @@ mod tests {
         local_conn.shutdown();
         let _ = std::fs::remove_dir_all(&allowed_dir);
         let _ = std::fs::remove_dir_all(&private_dir);
+    }
+
+    #[test]
+    fn copy_flushing_delivers_binary_frames_through_line_writer_before_eof() {
+        let (mut src_write, src_read) = UnixStream::pair().expect("src pair");
+        let (mut dst_read, dst_write) = UnixStream::pair().expect("dst pair");
+        dst_read.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+
+        // Wrap destination in `LineWriter`, matching `io::stdout().lock()`.
+        let bridge = thread::spawn(move || {
+            let line_writer = io::LineWriter::new(dst_write);
+            let _ = copy_flushing(src_read, line_writer);
+        });
+
+        // Write a small length-prefixed JSON frame containing no `\n` and keep `src_write` open.
+        let frame = encode(&json!({ "id": 1, "ok": true, "version": PROTOCOL_VERSION }));
+        assert!(!frame.contains(&b'\n'));
+        src_write.write_all(&frame).expect("write frame");
+
+        // Must arrive immediately without closing `src_write` (EOF).
+        let decoded = read_frame(&mut dst_read).expect("frame must flush before EOF");
+        assert_eq!(decoded["id"], 1);
+        assert_eq!(decoded["ok"], true);
+        assert_eq!(decoded["version"], PROTOCOL_VERSION);
+
+        drop(src_write);
+        bridge.join().expect("bridge exit");
     }
 }
