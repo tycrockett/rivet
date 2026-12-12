@@ -1321,6 +1321,18 @@ impl Shell {
         remote_cwd: String,
         label: String,
     ) -> u64 {
+        self.open_remote_agent_with_mode(target, remote_cwd, label, crate::acp::SessionStartMode::New)
+    }
+
+    /// Spawns a new or forked ACP agent session on a remote host's `acceptRemote: true`
+    /// workspace tab asynchronously and opens it in the remote workspace's columns.
+    pub fn open_remote_agent_with_mode(
+        &self,
+        target: crate::acpd::HostTarget,
+        remote_cwd: String,
+        label: String,
+        start_mode: crate::acp::SessionStartMode,
+    ) -> u64 {
         let workspace_key = target.workspace_key(&remote_cwd);
         let id = next_id();
         self.agents.update(|a| {
@@ -1343,7 +1355,7 @@ impl Shell {
             .update(|c| c.entry(workspace_key.clone()).or_default().add(id, new_column));
         self.select_remote_workspace(workspace_key.clone());
         self.focus_pending.set(true);
-        crate::agent_tab::start_remote(*self, id, workspace_key, target, remote_cwd);
+        crate::agent_tab::start_remote_with_mode(*self, id, workspace_key, target, remote_cwd, start_mode);
         id
     }
 

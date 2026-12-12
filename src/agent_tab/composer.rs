@@ -2900,13 +2900,14 @@ pub(super) fn composer_semantic_card(
 /// Dismissible config-change banner shown above the composer when `mcp.json` on
 /// disk diverges from the MCP servers this ACP session was spawned with (#13).
 pub(super) fn mcp_drift_banner(shell: Shell, id: u64, live: LiveAgent) -> impl IntoElement {
+    let is_remote = crate::acpd::is_remote_workspace_key(&live.cwd);
     let spawned_sig = live.spawned_mcp_servers;
     let dismissed_rev = live.mcp_drift_dismissed_rev;
     let overlay_sig = live.parked_overlay;
     let status = live.status;
     let harness = live.harness.clone();
     dynamic(move || {
-        if matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited) {
+        if is_remote || matches!(status.get(), AgentStatus::Starting | AgentStatus::Exited) {
             return None;
         }
         if overlay_sig.with(|o| matches!(o, Some(ParkedOverlay::Mcp))) {

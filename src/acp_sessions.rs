@@ -55,14 +55,20 @@ pub fn list_sessions_page(
     args: &[String],
     cursor: Option<&str>,
 ) -> Result<SessionListPage, String> {
+    let remote_cwd = crate::acpd::parse_remote_workspace_key(cwd).map(|(_, path)| path);
+    let effective_cwd = remote_cwd.unwrap_or(cwd);
     if let Some(c) = client {
-        match c.list_sessions(cwd, cursor) {
+        match c.list_sessions(effective_cwd, cursor) {
             Ok(page) => return Ok(page),
+            Err(e) if remote_cwd.is_some() => return Err(e),
             Err(e) if e.contains("not support") || e.contains("not supported") => return Err(e),
             Err(_) => {
                 // Live client may be disconnected/starting; fall through to direct/probe path.
             }
         }
+    }
+    if remote_cwd.is_some() || crate::acpd::is_remote_workspace_key(cwd) {
+        return Err("Remote agent connection unavailable for listing sessions".into());
     }
     if crate::acp::is_claude_harness(program, args) {
         return list_claude_sessions(cwd, cursor);
@@ -398,5 +404,18 @@ done
         assert_eq!(page.sessions[0].message_count, Some(2));
         assert_eq!(page.next_cursor, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_workspace_key_never_spawns_local_probe() {
+        let err = list_sessions_page(
+            None,
+            "remote://user@box.ts.net/home/user/repo",
+            "",
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("Remote agent connection unavailable"), "got: {err}");
     }
 }

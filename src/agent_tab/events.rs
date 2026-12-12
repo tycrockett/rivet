@@ -557,14 +557,30 @@ pub fn start_with_mode(
     }
 }
 
-/// Spawns a new ACP session on a remote host's `acceptRemote: true` workspace tab
-/// asynchronously (over SSH) so the UI never blocks during handshake or spawn.
-pub fn start_remote(
+fn resolve_remote_target(
+    shell: Shell,
+    existing_client: Option<&AcpClient>,
+    host: &str,
+) -> crate::acpd::HostTarget {
+    if let Some(client) = existing_client {
+        let target = client.host();
+        if !target.is_local() {
+            return target;
+        }
+    }
+    let remote_bin = crate::remote::RemoteState::find_machine(shell, host).and_then(|m| m.remote_bin);
+    crate::acpd::HostTarget::ssh(host.to_owned(), remote_bin)
+}
+
+/// Spawns a new, resumed, or forked ACP session on a remote host's `acceptRemote: true`
+/// workspace tab asynchronously (over SSH) so the UI never blocks during handshake or spawn.
+pub fn start_remote_with_mode(
     shell: Shell,
     id: u64,
     workspace_key: String,
     target: crate::acpd::HostTarget,
     remote_cwd: String,
+    start_mode: crate::acp::SessionStartMode,
 ) {
     let started_at_ms = nsh_core::time::unix_ms();
     let host_label = target.display_name().to_owned();
@@ -595,7 +611,7 @@ pub fn start_remote(
                     &[],
                     "",
                     Vec::new(),
-                    crate::acp::SessionStartMode::New,
+                    start_mode,
                 )
             })
             .await;
@@ -1329,6 +1345,16 @@ pub(super) fn fork_session_tab(shell: Shell, id: u64, live: &LiveAgent) {
         live.error.set(Some("Cannot fork before the session is ready".into()));
         return;
     };
+    if let Some((host, remote_cwd)) = crate::acpd::parse_remote_workspace_key(&tab.cwd) {
+        let target = resolve_remote_target(shell, live.client().as_deref(), host);
+        shell.open_remote_agent_with_mode(
+            target,
+            remote_cwd.to_owned(),
+            format!("{} (fork)", tab.label),
+            crate::acp::SessionStartMode::Fork(sid),
+        );
+        return;
+    }
     let spec = crate::acp::CommandSpec {
         program: tab.program,
         args: tab.args,
@@ -2157,11 +2183,20 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
     live.error.set(None);
     touch_model_activity(live, true);
     live.commands.set(Vec::new());
-    if let Some(old_client) = live.client.borrow_mut().take() {
+    let old_client = live.client.borrow_mut().take();
+    let remote_target = crate::acpd::parse_remote_workspace_key(&tab.cwd).map(|(host, remote_cwd)| {
+        let target = resolve_remote_target(shell, old_client.as_deref(), host);
+        (target, remote_cwd.to_owned())
+    });
+    if let Some(old_client) = old_client {
         old_client.close();
     }
 
-    let mcp_servers = mcp_servers_for_tab(id, &tab.program);
+    let mcp_servers = if remote_target.is_some() {
+        Vec::new()
+    } else {
+        mcp_servers_for_tab(id, &tab.program)
+    };
     live.spawned_mcp_servers.set(mcp_servers.clone());
     live.mcp_drift_dismissed_rev.set(0);
     let mcp_count = mcp_servers.len();
@@ -2176,7 +2211,9 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
         // The resumed session replays its own transcript; nothing of this one carries over.
         clear_transcript_for_reload(live);
         live.usage.set(None);
-        restore_persisted_walk(shell, id, live, true);
+        if remote_target.is_none() {
+            restore_persisted_walk(shell, id, live, true);
+        }
     }
     live.parked_overlay.set(Some(ParkedOverlay::Notice(
         if resumed { RESUMING_NOTICE } else { RELOADING_NOTICE }.into(),
@@ -2189,6 +2226,81 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
         previous_mode,
         resumed,
     });
+
+    if let Some((target, remote_cwd)) = remote_target {
+        let task_live = live.clone();
+        let program = tab.program;
+        let args = tab.args;
+        let command = tab.command;
+        let start_mode = crate::acp::SessionStartMode::from_resume(resume_session);
+        live.owner.run(|| {
+            spawn(async move {
+                let spawn_target = target.clone();
+                let res = git::off_thread(move || {
+                    AcpClient::spawn_daemon_on_target(
+                        &spawn_target,
+                        &remote_cwd,
+                        &program,
+                        &args,
+                        &command,
+                        Vec::new(),
+                        start_mode,
+                    )
+                })
+                .await;
+                if task_live.generation.get() != generation {
+                    if let Ok((client, _)) = res {
+                        client.detach();
+                    }
+                    return;
+                }
+                match res {
+                    Ok((client, rx)) => {
+                        if let Some(did) = client.daemon_session_id() {
+                            let did = did.to_owned();
+                            shell.update_agent(id, |a| a.daemon_session_id = Some(did));
+                        }
+                        let harness = client.resolved_harness().to_owned();
+                        let friendly = friendly_agent_name(None, &harness);
+                        task_live.supports_steering.set(client.supports_steering());
+                        if !friendly.is_empty() {
+                            task_live.agent_name.set(friendly.clone());
+                            shell.update_agent(id, |a| a.label = friendly.clone());
+                        }
+                        if client.is_daemon() {
+                            for item in task_live.queued_prompts.get_untracked() {
+                                let blocks =
+                                    build_prompt_blocks_for_cwd(&item.text, &item.attachments, Some(&task_live.cwd));
+                                let attachments_json = serialize_attachments(&item.attachments);
+                                let _ = client.enqueue_prompt(&DaemonQueuedPrompt {
+                                    id: item.id,
+                                    text: item.text,
+                                    attachments: attachments_json,
+                                    blocks,
+                                    queued_at_ms: item.queued_at_ms,
+                                });
+                            }
+                        }
+                        *task_live.client.borrow_mut() = Some(client);
+                        if let (Some(rs), Some(host)) = (crate::remote::try_remote_state(), target.ssh_host()) {
+                            if let Some(machine) = crate::remote::RemoteState::find_machine(shell, host) {
+                                rs.refresh_machine(machine);
+                            }
+                        }
+                        spawn_event_loop(shell, id, task_live, generation, rx);
+                    }
+                    Err(msg) => {
+                        *task_live.pending_reload.borrow_mut() = None;
+                        task_live.parked_overlay.set(None);
+                        task_live.status.set(AgentStatus::Exited);
+                        task_live.error.set(Some(msg));
+                        shell.update_agent(id, |a| a.status = AgentStatus::Exited);
+                    }
+                }
+            });
+        });
+        return;
+    }
 
     match spawn_acp_client_with_mode(
         &tab.cwd,
