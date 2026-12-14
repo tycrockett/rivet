@@ -9708,3 +9708,515 @@ fn agent_view_sticky_prompt_tracks_real_layout_submission_and_scroll_up() {
         })),
     }));
 }
+
+#[test]
+fn paste_semantic_blocks_splits_preserves_links_protects_secrets_and_handles_edge_cases() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let f = RefCell::new(Some(Box::new(|| {
+        let (owner, (live, text_sig, selection, force_sel)) = Owner::detached().run(|| {
+            create_root(|| {
+                let text_seg = ComposerSegment::new_text_in_current_owner(String::new());
+                let text_sig = text_seg.text_signal();
+                let selection = signal((0_usize, 0_usize));
+                let force_sel = signal_with((0_u32, 0_u32), SignalEquals::Never);
+                let live = LiveAgent {
+                    owner: Owner::current(),
+                    agent_name: signal("Agent".into()),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: signal(Vec::new()),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    permission_queue: signal(Vec::new()),
+                    permission_cursor: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![text_seg]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    prompt_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, false)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Idle),
+                    model: signal(None),
+                    models: signal(None),
+                    modes: signal(None),
+                    config_options: signal(Vec::new()),
+                    plan: signal(Vec::new()),
+                    activity_status: signal(None),
+                    last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+                    path_cache_rev: signal(0),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(false),
+                    superseded_todos: signal(HashSet::new()),
+                    parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                    spawned_mcp_servers: signal(Vec::new()),
+                    mcp_drift_dismissed_rev: signal(0),
+                    outage: OutageSignals::in_current_owner(),
+                };
+                (live, text_sig, selection, force_sel)
+            })
+        });
+
+        let active = ActiveInput { text: text_sig, selection, force_sel };
+
+        // 1. Pasting a batch of semantic blocks into an empty composer turns each into an editable card
+        //    plus a trailing empty text segment, chipifying normal URLs but never <secret> bodies or args.
+        let batch1 = concat!(
+            "\n<role>You are a Rust engineer.</role>\n",
+            "<orient args=\"https://example.com/spec\">Review https://github.com/acme/rivet/pull/42</orient>\n\n",
+            "<task>\nLine 1\n```xml\n<inner>keep</inner>\n```\nLine 2\n</task>\n",
+            "<secret args=\"DB_URL\">https://user:pass@db.internal/prod</secret>\n",
+        );
+        paste_text_into_composer(&live, Some(&active), batch1);
+        assert_eq!(
+            composer_snapshot(&live),
+            vec![
+                ComposerPart::Block {
+                    tag: "role".into(),
+                    args: String::new(),
+                    content: "You are a Rust engineer.".into(),
+                },
+                ComposerPart::Block {
+                    tag: "orient".into(),
+                    args: "https://example.com/spec".into(),
+                    content: "Review [↗ PR #42]".into(),
+                },
+                ComposerPart::Block {
+                    tag: "task".into(),
+                    args: String::new(),
+                    content: "Line 1\n```xml\n<inner>keep</inner>\n```\nLine 2".into(),
+                },
+                ComposerPart::Block {
+                    tag: "secret".into(),
+                    args: "DB_URL".into(),
+                    content: "https://user:pass@db.internal/prod".into(),
+                },
+                ComposerPart::Text(String::new()),
+            ]
+        );
+        // Only the PR URL inside <orient> should be a link attachment — never the secret URL or args URL.
+        assert_eq!(live.attachments.with_untracked(Vec::len), 1);
+        // Trailing text segment was reused and stays focused at offset 0.
+        let trailing_id = live.composer_segments.with_untracked(|s| s.last().unwrap().id);
+        assert_eq!(
+            live.pending_focus.get_untracked().map(|(_, t, off)| (t, off)),
+            Some((FocusTarget { seg_id: trailing_id, slot: SegmentSlot::Text }, Some(0)))
+        );
+
+        // 2. Immediately pasting a second batch into the trailing text segment stacks more cards cleanly.
+        paste_text_into_composer(&live, Some(&active), "<1>Step one</1><2>Step two</2>");
+        assert_eq!(live.composer_segments.with_untracked(Vec::len), 7);
+        assert!(matches!(
+            &composer_snapshot(&live)[4],
+            ComposerPart::Block { tag, content, .. } if tag == "1" && content == "Step one"
+        ));
+        assert!(matches!(
+            &composer_snapshot(&live)[5],
+            ComposerPart::Block { tag, content, .. } if tag == "2" && content == "Step two"
+        ));
+        assert_eq!(composer_snapshot(&live)[6], ComposerPart::Text(String::new()));
+
+        // 3. Pasting XML inside an existing BlockBody keeps it inside that block's body (no split),
+        //    and pasting a URL inside a <secret> block body does NOT register a link attachment.
+        let secret_body_sig = live.composer_segments.with_untracked(|s| s[3].text_signal());
+        let sec_sel = owner.run(|| signal((0_usize, 0_usize)));
+        let sec_force = owner.run(|| signal_with((0_u32, 0_u32), SignalEquals::Never));
+        let secret_active = ActiveInput { text: secret_body_sig, selection: sec_sel, force_sel: sec_force };
+        paste_text_into_composer(&live, Some(&secret_active), "https://secret.example.com/tok ");
+        assert_eq!(live.attachments.with_untracked(Vec::len), 1);
+        assert!(secret_body_sig.get_untracked().starts_with("https://secret.example.com/tok "));
+
+        let role_body_sig = live.composer_segments.with_untracked(|s| s[0].text_signal());
+        let role_len = utf16_of(&role_body_sig.get_untracked(), role_body_sig.get_untracked().len()) as usize;
+        let role_sel = owner.run(|| signal((role_len, role_len)));
+        let role_force = owner.run(|| signal_with((0_u32, 0_u32), SignalEquals::Never));
+        let role_active = ActiveInput { text: role_body_sig, selection: role_sel, force_sel: role_force };
+        paste_text_into_composer(&live, Some(&role_active), " <note>inline</note>");
+        assert_eq!(live.composer_segments.with_untracked(Vec::len), 7);
+        assert_eq!(role_body_sig.get_untracked(), "You are a Rust engineer. <note>inline</note>");
+
+        // 4. Pasting in the middle of existing text (replacing a selection) splits cleanly and sets caret.
+        clear_composer(&live, false);
+        let seg0_sig = live.composer_segments.with_untracked(|s| s[0].text_signal());
+        seg0_sig.set("Hello REPLACE world".into());
+        let mid_sel = owner.run(|| signal((6_usize, 13_usize)));
+        let mid_force = owner.run(|| signal_with((0_u32, 0_u32), SignalEquals::Never));
+        let mid_active = ActiveInput { text: seg0_sig, selection: mid_sel, force_sel: mid_force };
+        paste_text_into_composer(&live, Some(&mid_active), "start\n<ctx>middle</ctx>\nend");
+        assert_eq!(
+            composer_snapshot(&live),
+            vec![
+                ComposerPart::Text("Hello start".into()),
+                ComposerPart::Block { tag: "ctx".into(), args: String::new(), content: "middle".into() },
+                ComposerPart::Text("end world".into()),
+            ]
+        );
+        let tail_id = live.composer_segments.with_untracked(|s| s[2].id);
+        assert_eq!(
+            live.pending_focus.get_untracked().map(|(_, t, off)| (t, off)),
+            Some((FocusTarget { seg_id: tail_id, slot: SegmentSlot::Text }, Some(3)))
+        );
+
+        // 5. Pasting XML inside markdown fenced code blocks or inline backticks remains plain text.
+        clear_composer(&live, false);
+        let plain_sig = live.composer_segments.with_untracked(|s| s[0].text_signal());
+        let plain_sel = owner.run(|| signal((0_usize, 0_usize)));
+        let plain_force = owner.run(|| signal_with((0_u32, 0_u32), SignalEquals::Never));
+        let plain_active = ActiveInput { text: plain_sig, selection: plain_sel, force_sel: plain_force };
+        let code_snippet = "Use `<role>text</role>` or:\n```xml\n<dependency>foo</dependency>\n```";
+        paste_text_into_composer(&live, Some(&plain_active), code_snippet);
+        assert_eq!(composer_single_plain_text(&live).as_deref(), Some(code_snippet));
+
+        // 6. Native Edit -> Paste detector finds multi-char XML insertions and ignores single-char typing.
+        assert_eq!(detect_pasted_semantic_edit("<role>hi</role", "<role>hi</role>"), None);
+        assert_eq!(
+            detect_pasted_semantic_edit("Intro  Outro", "Intro <a/><a>hi</a> Outro"),
+            Some((6, 19))
+        );
+
+        owner.dispose();
+    }) as Box<dyn FnOnce()>));
+    let done = Rc::new(Cell::new(false));
+    let done_inner = done.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            (f.borrow_mut().take().unwrap())();
+            done_inner.set(true);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("rust op executes cleanly");
+    assert!(done.get());
+}
+
+#[test]
+fn paste_many_semantic_blocks_displays_all_cards_in_composer_ui() {
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Op,
+        element::{Root, RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, panes::Columns, settings::Settings, state::AgentTab};
+
+    const TEST_TAB_ID: u64 = 999_912;
+
+    thread_local! {
+        static LIVE: RefCell<Option<LiveAgent>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn TestPasteBlocksHost() -> impl IntoElement {
+        theme::provide();
+        let mut cols = Columns::default();
+        cols.add(TEST_TAB_ID, true);
+        let acp_group = cols.active_group;
+        let mut columns = HashMap::new();
+        columns.insert("/tmp".to_owned(), cols);
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![AgentTab {
+                id: TEST_TAB_ID,
+                cwd: "/tmp".into(),
+                program: "omp".into(),
+                args: vec!["acp".into()],
+                label: "omp".into(),
+                command: "omp acp".into(),
+                status: AgentStatus::Idle,
+                session_id: None,
+                daemon_session_id: None,
+                model: None,
+                prompt: None,
+            }]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(columns),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            file_refresh: signal(HashMap::new()),
+            changes_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                (
+                    signal(Vec::new()),
+                    signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        let live = LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            permission_queue: owner.run(|| signal(Vec::new())),
+            permission_cursor: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Idle)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            config_options: owner.run(|| signal(Vec::new())),
+            plan: owner.run(|| signal(Vec::new())),
+            activity_status: owner.run(|| signal(None)),
+            last_turn_usage: Rc::new(RefCell::new(None)),
+            turn_started_at_ms: Rc::new(Cell::new(None)),
+            turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+            path_cache_rev: owner.run(|| signal(0)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(false)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+            mcp_drift_dismissed_rev: owner.run(|| signal(0)),
+            outage: OutageSignals::new(owner),
+        };
+        LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
+        SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
+
+        view()
+            .flex_1()
+            .child(agent_view().tab(TEST_TAB_ID as u32).group(acp_group as u32).flex_1())
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(760.0)));
+    core.mount_root(&Root::new::<TestPasteBlocksHost>(|| ()));
+    let batch1 = core.commit().expect("initial mount batch");
+    let text_input_id = batch1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Create { id, kind: nsh_core::ViewKind::Input } => Some(*id),
+            _ => None,
+        })
+        .expect("composer text input mounts");
+    assert!(core.component_event(text_input_id, EventKind::Focus, &EventPayload::None));
+    let _ = core.commit();
+
+    // 1. Paste 6 semantic blocks via EventKind::Paste (Cmd+V).
+    let pasted = concat!(
+        "<role>Senior Rust engineer</role>\n",
+        "<orient args=\"src/agent_tab\">Check composer and attachments</orient>\n",
+        "<context>\nLine 1\nLine 2\nLine 3\nLine 4\n</context>\n",
+        "<task>Parse semantic blocks on paste</task>\n",
+        "<secret args=\"STRIPE_KEY\">sk_live_test_999</secret>\n",
+        "<notes>Keep tests fast</notes>",
+    );
+    let ev = nsh_core::PasteEvent::new(pasted);
+    assert!(core.component_event(text_input_id, EventKind::Paste, &EventPayload::Paste(Box::new(ev))));
+    let batch2 = core.commit().expect("paste mount batch");
+
+    let mut tag_ids: Vec<u32> = Vec::new();
+    let mut body_ids: Vec<u32> = Vec::new();
+    let mut input_values: HashMap<u32, String> = HashMap::new();
+    let mut layouts: HashMap<u32, nsh_core::Bounds<Points>> = HashMap::new();
+    let mut parents: HashMap<u32, u32> = HashMap::new();
+    for item in batch1.items.iter().chain(batch2.items.iter()) {
+        match item {
+            MountItem::Insert { parent, child, .. } => {
+                parents.insert(*child, *parent);
+            }
+            MountItem::Frame { id, frame } => {
+                layouts.insert(*id, *frame);
+            }
+            _ => {}
+        }
+    }
+    for item in &batch2.items {
+        match item {
+            MountItem::Input { id, config } => {
+                if config.placeholder == "tag" {
+                    tag_ids.push(*id);
+                } else if config.multiline && *id != text_input_id {
+                    body_ids.push(*id);
+                }
+            }
+            MountItem::InputValue { id, text, .. } => {
+                input_values.insert(*id, text.clone());
+            }
+            _ => {}
+        }
+    }
+    let abs_y = |mut id: u32| -> f32 {
+        let mut y = 0.0_f32;
+        while let Some(b) = layouts.get(&id) {
+            y += b.origin.y.0;
+            let Some(&p) = parents.get(&id) else { break };
+            id = p;
+        }
+        y
+    };
+    let mut tag_with_y: Vec<(f32, &str)> = tag_ids
+        .iter()
+        .map(|id| {
+            let y = abs_y(*id);
+            let name = input_values.get(id).map(String::as_str).unwrap_or("");
+            (y, name)
+        })
+        .collect();
+    tag_with_y.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let tag_names: Vec<&str> = tag_with_y.iter().map(|(_, name)| *name).collect();
+    assert_eq!(tag_names, vec!["role", "orient", "context", "task", "secret", "notes"]);
+    assert!(
+        tag_with_y.windows(2).all(|w| w[1].0 > w[0].0),
+        "pasted semantic cards should stack top-to-bottom without overlapping, got {tag_with_y:?}"
+    );
+    assert_eq!(body_ids.len(), 6, "all 6 semantic block bodies should mount");
+
+    // Every mounted card body must have non-zero height and multiline <context> must start taller than 1-line <role>.
+    let mut role_h = 0.0_f32;
+    let mut context_h = 0.0_f32;
+    for id in &body_ids {
+        let body = input_values.get(id).map(String::as_str).unwrap_or("");
+        let bounds = layouts.get(id).expect("mounted semantic card body should have layout bounds");
+        assert!(bounds.size.width.0 > 0.0 && bounds.size.height.0 >= 34.0, "body {body:?} collapsed: {bounds:?}");
+        if body == "Senior Rust engineer" {
+            role_h = bounds.size.height.0;
+        }
+        if body.contains("Line 4") {
+            context_h = bounds.size.height.0;
+        }
+    }
+    assert!(context_h > role_h, "multiline pasted card ({context_h}) should mount taller than 1-line card ({role_h})");
+
+    // 2. Native Edit -> Paste fallback (EventKind::ChangeText on the trailing text input) also mounts cards.
+    let extra_paste = "<extra args=\"v2\">Added via Edit->Paste</extra>";
+    core.input_changed(text_input_id, extra_paste, 1);
+    assert!(core.component_event(
+        text_input_id,
+        EventKind::ChangeText,
+        &EventPayload::Text { text: extra_paste.into(), count: 1 },
+    ));
+    let batch3 = core.commit().expect("native paste mount batch");
+    let extra_tag_ids: HashSet<u32> = batch3
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Input { id, config } if config.placeholder == "tag" => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let added_extra = batch3.items.iter().any(|item| {
+        matches!(
+            item,
+            MountItem::InputValue { id, text, .. } if extra_tag_ids.contains(id) && text == "extra"
+        )
+    });
+    assert!(added_extra, "native Edit->Paste fallback should mount <extra> card in composer UI");
+
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let live = LIVE.with(|s| s.borrow().clone().expect("live"));
+            assert_eq!(
+                serialize_composer(&live),
+                concat!(
+                    "<role>Senior Rust engineer</role>\n",
+                    "<orient args=\"src/agent_tab\">Check composer and attachments</orient>\n",
+                    "<context>Line 1\nLine 2\nLine 3\nLine 4</context>\n",
+                    "<task>Parse semantic blocks on paste</task>\n",
+                    "<secret args=\"STRIPE_KEY\">sk_live_test_999</secret>\n",
+                    "<notes>Keep tests fast</notes>\n",
+                    "<extra args=\"v2\">Added via Edit->Paste</extra>",
+                )
+            );
+            close(TEST_TAB_ID);
+            LIVE.with(|s| s.borrow_mut().take());
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}

@@ -448,31 +448,103 @@ pub(super) fn handle_paste_event(live: &LiveAgent, active: Option<&ActiveInput>,
     }
 }
 
-pub(super) fn paste_text_into_composer(live: &LiveAgent, active: Option<&ActiveInput>, pasted: &str) {
-    if let Some(url) = standalone_url(pasted) {
-        let tag = register_link_attachment(live, url);
-        if let Some(inp) = active {
-            let sel = inp.selection.get_untracked();
-            let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
-            let mut new_pos = start;
-            inp.text.update(|d| {
-                let a = byte_of(d, start).min(d.len());
-                let b = byte_of(d, end).min(d.len());
-                let add_space = d[b..].is_empty()
-                    && !d[..a].ends_with(|c: char| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''));
-                let insert = if add_space { format!("{tag} ") } else { tag.clone() };
-                d.replace_range(a..b, &insert);
-                new_pos = start + insert.encode_utf16().count();
-            });
-            inp.selection.set((new_pos, new_pos));
-            inp.force_sel.set((new_pos as u32, new_pos as u32));
-        } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
-            trailing.update(|d| insert_tag_at_end(d, &tag));
-        }
-        prune_removed_tags(live);
-        return;
+fn paste_target_text_segment(live: &LiveAgent, active: Option<&ActiveInput>) -> Option<(u64, Signal<String>)> {
+    match active {
+        Some(inp) => live.composer_segments.with_untracked(|segs| {
+            segs.iter().find_map(|seg| match seg.kind {
+                ComposerSegmentKind::Text { text } if text == inp.text => Some((seg.id, text)),
+                _ => None,
+            })
+        }),
+        None => composer_trailing_text_signal(live),
     }
-    let (chipified, _) = chipify_links_in_text(live, pasted);
+}
+
+fn is_secret_block_body_input(live: &LiveAgent, text_sig: Signal<String>) -> bool {
+    live.composer_segments.with_untracked(|segs| {
+        segs.iter().any(|seg| match &seg.kind {
+            ComposerSegmentKind::Block { tag, content, .. } if *content == text_sig => {
+                tag.with_untracked(|t| crate::secrets::is_secret_tag(t))
+            }
+            _ => false,
+        })
+    })
+}
+
+pub(super) fn chipify_links_in_parts(live: &LiveAgent, parts: Vec<ComposerPart>) -> Vec<ComposerPart> {
+    parts
+        .into_iter()
+        .map(|part| match part {
+            ComposerPart::Text(t) => ComposerPart::Text(chipify_links_in_text(live, &t).0),
+            ComposerPart::Block { tag, args, content } => {
+                let content = if crate::secrets::is_secret_tag(&tag) {
+                    content
+                } else {
+                    chipify_links_in_text(live, &content).0
+                };
+                ComposerPart::Block { tag, args, content }
+            }
+        })
+        .collect()
+}
+
+pub(super) fn paste_text_into_composer(live: &LiveAgent, active: Option<&ActiveInput>, pasted: &str) {
+    let is_secret_body = active.is_some_and(|inp| is_secret_block_body_input(live, inp.text));
+    if !is_secret_body {
+        if let Some(url) = standalone_url(pasted) {
+            let tag = register_link_attachment(live, url);
+            if let Some(inp) = active {
+                let sel = inp.selection.get_untracked();
+                let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
+                let mut new_pos = start;
+                inp.text.update(|d| {
+                    let a = byte_of(d, start).min(d.len());
+                    let b = byte_of(d, end).min(d.len());
+                    let add_space = d[b..].is_empty()
+                        && !d[..a].ends_with(|c: char| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''));
+                    let insert = if add_space { format!("{tag} ") } else { tag.clone() };
+                    d.replace_range(a..b, &insert);
+                    new_pos = start + insert.encode_utf16().count();
+                });
+                inp.selection.set((new_pos, new_pos));
+                inp.force_sel.set((new_pos as u32, new_pos as u32));
+            } else if let Some((_, trailing)) = composer_trailing_text_signal(live) {
+                trailing.update(|d| insert_tag_at_end(d, &tag));
+            }
+            prune_removed_tags(live);
+            return;
+        }
+    }
+    if pasted.contains("</") {
+        if let Some((seg_id, text_sig)) = paste_target_text_segment(live, active) {
+            let parts = parse_semantic_parts(pasted, true);
+            if parts.iter().any(|p| matches!(p, ComposerPart::Block { .. })) {
+                let existing = text_sig.get_untracked();
+                let (a, b) = if let Some(inp) = active {
+                    let sel = inp.selection.get_untracked();
+                    let (start, end) = (sel.0.min(sel.1), sel.0.max(sel.1));
+                    (
+                        byte_of(&existing, start).min(existing.len()),
+                        byte_of(&existing, end).min(existing.len()),
+                    )
+                } else {
+                    (existing.len(), existing.len())
+                };
+                let before = existing[..a].to_owned();
+                let after = existing[b..].to_owned();
+                let parts = chipify_links_in_parts(live, parts);
+                if splice_semantic_parts_into_text_segment(live, seg_id, active, &before, parts, &after, true) {
+                    prune_removed_tags(live);
+                    return;
+                }
+            }
+        }
+    }
+    let chipified = if is_secret_body {
+        pasted.to_owned()
+    } else {
+        chipify_links_in_text(live, pasted).0
+    };
     if let Some(inp) = active {
         let sel = inp.selection.get_untracked();
         insert_text_at_selection(inp.text, sel, inp.selection, inp.force_sel, &chipified);

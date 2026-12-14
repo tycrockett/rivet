@@ -164,6 +164,39 @@ pub(super) fn detect_semantic_trigger(prev: &str, next: &str, caret_before: Opti
     })
 }
 
+/// Detects a multi-character insertion in `on_change` (e.g. native Edit -> Paste
+/// bypassing `on_paste`) that contains a closing XML tag (`</`). Returns the byte
+/// range `(prefix, end)` of the inserted slice in `next`.
+pub(super) fn detect_pasted_semantic_edit(prev: &str, next: &str) -> Option<(usize, usize)> {
+    if next.len() <= prev.len() {
+        return None;
+    }
+    let prefix = prev
+        .char_indices()
+        .zip(next.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let prev_rest = &prev[prefix..];
+    let next_rest = &next[prefix..];
+    let suffix = prev_rest
+        .chars()
+        .rev()
+        .zip(next_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let ins_end = next.len().saturating_sub(suffix);
+    if ins_end <= prefix {
+        return None;
+    }
+    let inserted = &next[prefix..ins_end];
+    if inserted.chars().count() < 2 || !inserted.contains("</") {
+        return None;
+    }
+    Some((prefix, ins_end))
+}
+
 /// Serializes interleaved ordinary text and semantic blocks into a standard
 /// text prompt, rendering each block as `<tag>content</tag>` (or
 /// `<tag args="...">content</tag>` when header args are present) in position.
@@ -1274,6 +1307,182 @@ pub(super) fn transform_text_to_semantic_block(live: &LiveAgent, seg_id: u64, tr
     }
 }
 
+/// Replaces the slice between `before_raw` and `after_raw` inside text segment
+/// `seg_id` with parsed semantic `parts` (containing at least one block),
+/// mounting editable semantic block cards in `live.composer_segments` and
+/// placing focus at the end of the pasted insertion.
+///
+/// When `allow_reuse` is true (`on_paste`), an empty leading splice reuses
+/// `seg_id` as the trailing text segment to preserve OS focus smoothly. Pass
+/// `false` from `on_change` so the native text view is never left displaying
+/// stale pre-splice text when the new text equals `prev`.
+pub(super) fn splice_semantic_parts_into_text_segment(
+    live: &LiveAgent,
+    seg_id: u64,
+    active: Option<&ActiveInput>,
+    before_raw: &str,
+    mut parts: Vec<ComposerPart>,
+    after_raw: &str,
+    allow_reuse: bool,
+) -> bool {
+    if !parts.iter().any(|p| matches!(p, ComposerPart::Block { .. })) {
+        return false;
+    }
+
+    if before_raw.is_empty()
+        && parts.len() > 1
+        && matches!(parts.first(), Some(ComposerPart::Text(t)) if t.trim().is_empty())
+    {
+        parts.remove(0);
+    }
+    if after_raw.is_empty()
+        && parts.len() > 1
+        && matches!(parts.last(), Some(ComposerPart::Text(t)) if t.trim().is_empty())
+    {
+        parts.pop();
+    }
+
+    let leading_text = match parts.first() {
+        Some(ComposerPart::Text(_)) => {
+            let ComposerPart::Text(first_t) = parts.remove(0) else {
+                unreachable!()
+            };
+            format!("{before_raw}{first_t}")
+        }
+        _ => before_raw
+            .strip_suffix("\r\n")
+            .or_else(|| before_raw.strip_suffix('\n'))
+            .unwrap_or(before_raw)
+            .to_owned(),
+    };
+
+    let (trailing_text, trailing_caret_byte) = match parts.last() {
+        Some(ComposerPart::Text(_)) => {
+            let ComposerPart::Text(last_t) = parts.pop().unwrap() else {
+                unreachable!()
+            };
+            let caret_byte = last_t.len();
+            (format!("{last_t}{after_raw}"), caret_byte)
+        }
+        _ => {
+            let clean_after = after_raw
+                .strip_prefix("\r\n")
+                .or_else(|| after_raw.strip_prefix('\n'))
+                .unwrap_or(after_raw);
+            (clean_after.to_owned(), 0)
+        }
+    };
+
+    let owner = live.owner;
+    let mut middle_segs = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ComposerPart::Text(t) => middle_segs.push(ComposerSegment::new_text(owner, t)),
+            ComposerPart::Block { tag, args, content } => {
+                middle_segs.push(ComposerSegment::new_block(owner, tag, args, content));
+            }
+        }
+    }
+    let Some(last_middle_id) = middle_segs.last().map(|s| s.id) else {
+        return false;
+    };
+
+    let trailing_caret_u16 = utf16_of(&trailing_text, trailing_caret_byte);
+    let leading_len_u16 = utf16_of(&leading_text, leading_text.len()) as usize;
+    let mut spliced = false;
+    let mut reused_trailing = false;
+    let mut updated_leading = false;
+
+    batch(|| {
+        let mut update_text: Option<(Signal<String>, String)> = None;
+        let mut middle_opt = Some(middle_segs);
+        let mut leading_opt = Some(leading_text);
+        let mut trailing_opt = Some(trailing_text);
+        let mut focus_target: Option<(u64, SegmentSlot, Option<u32>)> = None;
+
+        live.composer_segments.update(|segs| {
+            let Some(idx) = segs.iter().position(|s| s.id == seg_id) else {
+                return;
+            };
+            let ComposerSegmentKind::Text { text } = segs[idx].kind else {
+                return;
+            };
+            let Some(middle) = middle_opt.take() else { return };
+            let Some(leading) = leading_opt.take() else { return };
+            let Some(trailing) = trailing_opt.take() else { return };
+
+            spliced = true;
+            let is_last = idx + 1 == segs.len();
+            let need_trailing = !trailing.is_empty() || is_last;
+
+            if !leading.is_empty() {
+                if allow_reuse {
+                    updated_leading = true;
+                    update_text = Some((text, leading));
+                    let mut insert_segs = middle;
+                    if need_trailing {
+                        let tail_seg = ComposerSegment::new_text(owner, trailing);
+                        let tail_id = tail_seg.id;
+                        insert_segs.push(tail_seg);
+                        focus_target = Some((tail_id, SegmentSlot::Text, Some(trailing_caret_u16)));
+                    } else {
+                        focus_target = Some((last_middle_id, SegmentSlot::BlockBody, None));
+                    }
+                    segs.splice(idx + 1..idx + 1, insert_segs);
+                } else {
+                    let mut replacement = Vec::with_capacity(middle.len() + 2);
+                    replacement.push(ComposerSegment::new_text(owner, leading));
+                    replacement.extend(middle);
+                    if need_trailing {
+                        let tail_seg = ComposerSegment::new_text(owner, trailing);
+                        let tail_id = tail_seg.id;
+                        replacement.push(tail_seg);
+                        focus_target = Some((tail_id, SegmentSlot::Text, Some(trailing_caret_u16)));
+                    } else {
+                        focus_target = Some((last_middle_id, SegmentSlot::BlockBody, None));
+                    }
+                    segs.splice(idx..=idx, replacement);
+                }
+            } else if need_trailing {
+                if allow_reuse {
+                    reused_trailing = true;
+                    update_text = Some((text, trailing));
+                    segs.splice(idx..idx, middle);
+                    focus_target = Some((seg_id, SegmentSlot::Text, Some(trailing_caret_u16)));
+                } else {
+                    let mut replacement = middle;
+                    let tail_seg = ComposerSegment::new_text(owner, trailing);
+                    let tail_id = tail_seg.id;
+                    replacement.push(tail_seg);
+                    focus_target = Some((tail_id, SegmentSlot::Text, Some(trailing_caret_u16)));
+                    segs.splice(idx..=idx, replacement);
+                }
+            } else {
+                segs.splice(idx..=idx, middle);
+                focus_target = Some((last_middle_id, SegmentSlot::BlockBody, None));
+            }
+        });
+
+        if let Some((text, next_val)) = update_text {
+            text.set(next_val);
+        }
+        if let Some(inp) = active {
+            if reused_trailing {
+                inp.selection.set((trailing_caret_u16 as usize, trailing_caret_u16 as usize));
+                inp.force_sel.set((trailing_caret_u16, trailing_caret_u16));
+            } else if updated_leading {
+                let cur = inp.selection.get_untracked();
+                inp.selection.set((cur.0.min(leading_len_u16), cur.1.min(leading_len_u16)));
+            }
+        }
+        if let Some((target_id, slot, offset)) = focus_target {
+            request_slot_focus(live, target_id, slot, offset);
+        }
+    });
+
+    spliced
+}
+
 pub(super) fn remove_semantic_block(live: &LiveAgent, block_id: u64) {
     let mut focus_target: Option<(u64, SegmentSlot, Option<u32>)> = None;
     batch(|| {
@@ -1796,7 +2005,10 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
     let composer_focus_on_press = ctx.composer_focus.clone();
     let has_blocks = move || segments.with(|s| s.len() > 1);
     let is_last = move || segments.with(|s| s.last().is_some_and(|last| last.id == seg_id));
-    let height = signal(if segments.with_untracked(|s| s.len() > 1) { 36.0_f32 } else { 44.0_f32 });
+    let min_init_h = if segments.with_untracked(|s| s.len() > 1) { 36.0_f32 } else { 44.0_f32 };
+    let init_lines = text_sig.with_untracked(|s| s.split('\n').count().max(1));
+    let init_line_h = (untracked(|| ctx.shell.font_size_tracked()) * 1.45).max(12.0);
+    let height = signal((init_lines as f32 * init_line_h + 16.0).clamp(min_init_h, 160.0));
 
     let use_overlay = computed(move || {
         if content_h.get() + 16.0 > 160.0 {
@@ -1888,6 +2100,7 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
     view()
         .relative()
         .w_full()
+        .flex_shrink_0()
         .overflow_hidden()
         .on_press_down(move |_: &PressEvent| composer_focus_on_down.note_requested(target))
         .on_press(move || composer_focus_on_press.focus_target(target))
@@ -1932,6 +2145,7 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                         force_sel,
                     };
                     handle_paste_event(&live_paste, Some(&active), ev);
+                    focused_visual.set(None);
                     if focused_target.get_untracked() == Some(target) {
                         focused_selection.set(selection.get_untracked());
                     }
@@ -1953,6 +2167,26 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                         focused_visual.set(None);
                         prune_removed_tags(&live_change);
                         return;
+                    }
+                    if let Some((ins_start, ins_end)) = detect_pasted_semantic_edit(&prev, t) {
+                        let inserted = &t[ins_start..ins_end];
+                        let parts = parse_semantic_parts(inserted, true);
+                        if parts.iter().any(|p| matches!(p, ComposerPart::Block { .. })) {
+                            let parts = chipify_links_in_parts(&live_change, parts);
+                            if splice_semantic_parts_into_text_segment(
+                                &live_change,
+                                seg_id,
+                                None,
+                                &t[..ins_start],
+                                parts,
+                                &t[ins_end..],
+                                false,
+                            ) {
+                                focused_visual.set(None);
+                                prune_removed_tags(&live_change);
+                                return;
+                            }
+                        }
                     }
                     apply_link_aware_text_change(&live_change, text_sig, selection, force_sel, &prev, t, sel_before);
                     let cur_len = text_sig.with_untracked(|s| utf16_of(s, s.len()) as usize);
@@ -2177,7 +2411,9 @@ pub(super) fn composer_semantic_card(
     let body_ref = element_ref();
     ctx.composer_focus.register(body_target, body_ref);
     let content_h = signal(0.0_f32);
-    let height = signal(34.0_f32);
+    let init_lines = content.with_untracked(|s| s.split('\n').count().max(1));
+    let init_line_h = (untracked(|| ctx.shell.font_size_tracked()) * 1.45).max(12.0);
+    let height = signal((init_lines as f32 * init_line_h + 12.0).clamp(34.0, 140.0));
 
     let body_use_overlay = computed(move || {
         if content_h.get() + 12.0 > 140.0 {
@@ -2331,6 +2567,7 @@ pub(super) fn composer_semantic_card(
 
     view()
         .w_full()
+        .flex_shrink_0()
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(SEMANTIC_CARD_BG))
