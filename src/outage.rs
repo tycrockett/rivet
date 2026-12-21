@@ -330,6 +330,15 @@ pub fn classify_error_text(raw: &str) -> Option<SessionOutageSignal> {
         return None;
     }
     let lower = detail.to_ascii_lowercase();
+    // MCP server auth/connection notices are not LLM provider outages.
+    if lower.contains("mcp server")
+        || lower.contains("mcp-server")
+        || lower.contains("mcp_oauth")
+        || lower.contains("/mcp reauth")
+        || (lower.contains("www-authenticate") && lower.contains("resource_metadata"))
+    {
+        return None;
+    }
     let retrying = lower.contains("retrying")
         || lower.contains("retry attempt")
         || lower.contains("will retry")
@@ -1099,6 +1108,12 @@ mod tests {
         // Normal errors / stderr noise should NOT classify as provider outages.
         assert_eq!(classify_error_text("File not found: src/foo.rs"), None);
         assert_eq!(classify_error_text("Line 503: syntax error"), None);
+        assert_eq!(
+            classify_error_text(
+                "MCP server \"benefits_internal\" failed to connect: HTTP 401: {\"error\": \"invalid_token\"} [WWW-Authenticate: Bearer resource_metadata=\"https://benefits-internal-mcp-952583895036.us-west3.run.app/.well-known/oauth-protected-resource\"]. Its tools are unavailable until it is reauthorized (/mcp reauth benefits_internal) or the client restarts the session."
+            ),
+            None
+        );
         assert_eq!(classify_stderr_line("    at handleRequest (/app/index.js:503:12)"), None);
         assert_eq!(
             classify_stderr_line("(node:1234) [DEP0040] DeprecationWarning: punycode"),

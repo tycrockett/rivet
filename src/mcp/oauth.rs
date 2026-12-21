@@ -1476,7 +1476,7 @@ fn format_oauth_http_error(prefix: &str, resp: &HttpResponse) -> String {
 // Browser opener (called ONLY from explicit user-initiated `start_auth`)
 // ---------------------------------------------------------------------------
 
-fn open_browser(url: &str) -> Result<(), String> {
+pub(crate) fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(url).status();
     #[cfg(target_os = "linux")]

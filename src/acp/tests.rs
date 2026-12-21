@@ -907,8 +907,18 @@ fn parses_elicitation_form_request() {
     assert_eq!(untitled_req.fields[0].label, "");
     assert_eq!(untitled_req.fields[0].kind, ElicitationFieldKind::Boolean);
 
-    // URL mode is rejected cleanly.
-    assert!(parse_elicitation_request(json!(13), Some(&json!({ "mode": "url", "url": "https://example.com" }))).is_err());
+    // URL mode accepts valid http(s) URLs and rejects invalid/non-http schemes or unknown modes.
+    let url_req = parse_elicitation_request(
+        json!(13),
+        Some(&json!({ "mode": "url", "message": "Authorize MCP server", "url": "https://auth.example.com/oauth" })),
+    )
+    .expect("url elicitation");
+    assert_eq!(url_req.message, "Authorize MCP server");
+    assert_eq!(url_req.url.as_deref(), Some("https://auth.example.com/oauth"));
+    assert!(url_req.fields.is_empty());
+    assert!(parse_elicitation_request(json!(15), Some(&json!({ "mode": "url", "url": "javascript:alert(1)" }))).is_err());
+    assert!(parse_elicitation_request(json!(16), Some(&json!({ "mode": "url" }))).is_err());
+    assert!(parse_elicitation_request(json!(17), Some(&json!({ "mode": "other" }))).is_err());
 }
 
 #[test]

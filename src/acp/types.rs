@@ -101,12 +101,15 @@ pub struct ElicitationField {
     pub kind: ElicitationFieldKind,
 }
 
-/// An inbound `elicitation/create` (`mode: "form"`) waiting for the user's selections.
+/// An inbound `elicitation/create` (`mode: "form"` or `mode: "url"`) waiting
+/// for user input or browser authentication.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ElicitationRequest {
     pub request_id: Value,
     pub message: String,
     pub fields: Vec<ElicitationField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// One choice presented by `session/request_permission`.

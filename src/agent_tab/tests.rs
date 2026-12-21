@@ -514,6 +514,7 @@ fn parses_mcp_question_with_relaxed_multiline_json_patch_into_clean_diff() {
             required: true,
             kind: ElicitationFieldKind::Boolean,
         }],
+        url: None,
     };
     let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
     let (approval, suppress_first_prompt) =
@@ -572,6 +573,7 @@ fn parses_mcp_question_with_titled_field_metadata_and_fallback() {
             required: true,
             kind: ElicitationFieldKind::Boolean,
         }],
+        url: None,
     };
     let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
     let (approval, suppress_first_prompt) =
@@ -609,6 +611,7 @@ fn parses_mcp_question_with_titled_field_metadata_and_fallback() {
             required: true,
             kind: ElicitationFieldKind::Boolean,
         }],
+        url: None,
     };
     let ordinary_prompt = QuestionPrompt::from_elicitation(ordinary).expect("prompt");
     assert!(extract_question_tool_approval(&ordinary_prompt, "/repo").is_none());
@@ -1037,6 +1040,7 @@ fn multi_select_and_boolean_elicitation_toggles_and_builds_json_content() {
                 kind: ElicitationFieldKind::Boolean,
             },
         ],
+        url: None,
     };
     let mut prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
     assert!(prompt.has_multi_select());
@@ -1073,6 +1077,7 @@ fn single_untitled_boolean_elicitation_promotes_message_over_raw_key() {
             required: true,
             kind: ElicitationFieldKind::Boolean,
         }],
+        url: None,
     };
     let prompt = QuestionPrompt::from_elicitation(req).expect("prompt");
     assert_eq!(prompt.message, None);
@@ -1092,6 +1097,7 @@ fn single_untitled_boolean_elicitation_promotes_message_over_raw_key() {
             required: true,
             kind: ElicitationFieldKind::Boolean,
         }],
+        url: None,
     };
     let legacy_prompt = QuestionPrompt::from_elicitation(legacy_req).expect("prompt");
     assert_eq!(legacy_prompt.message, None);
@@ -1108,6 +1114,7 @@ fn single_untitled_boolean_elicitation_promotes_message_over_raw_key() {
             required: true,
             kind: ElicitationFieldKind::Boolean,
         }],
+        url: None,
     };
     let desc_prompt = QuestionPrompt::from_elicitation(desc_only_req).expect("prompt");
     assert_eq!(desc_prompt.message, None);
@@ -1125,6 +1132,7 @@ fn single_untitled_boolean_elicitation_promotes_message_over_raw_key() {
             required: true,
             kind: ElicitationFieldKind::Boolean,
         }],
+        url: None,
     };
     let dup_prompt = QuestionPrompt::from_elicitation(dup_req).expect("prompt");
     assert_eq!(dup_prompt.message, None);
@@ -2321,6 +2329,7 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
+                mcp_auth: McpAuthSignals::new(owner),
             };
 
             // 1. Typing `>role ` at start creates [Block(role), Text("")], focusing role's header args.
@@ -2824,6 +2833,7 @@ fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         };
         SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live.clone()));
         TEST_LIVE.with(|c| *c.borrow_mut() = Some(live));
@@ -3039,6 +3049,7 @@ fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         };
         SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
 
@@ -3239,6 +3250,7 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         };
         SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
 
@@ -3638,6 +3650,7 @@ fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
+                mcp_auth: McpAuthSignals::new(owner),
             };
 
             let mk_tool = |name: &str| {
@@ -3752,6 +3765,7 @@ fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() 
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
+                mcp_auth: McpAuthSignals::new(owner),
             };
 
             let mk_todo = |status: ToolStatus, out: &str| {
@@ -3930,6 +3944,7 @@ fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion(
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::new(owner),
+                mcp_auth: McpAuthSignals::new(owner),
             };
 
             let raw_ask_input = serde_json::json!({
@@ -3983,6 +3998,7 @@ fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion(
                             },
                         ]),
                     }],
+                    url: None,
                 }),
             );
             assert!(live.question.with_untracked(Option::is_some));
@@ -4170,6 +4186,7 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                     outage: OutageSignals::in_current_owner(),
+                    mcp_auth: McpAuthSignals::in_current_owner(),
                 }
             });
 
@@ -4577,6 +4594,7 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                     outage: OutageSignals::in_current_owner(),
+                    mcp_auth: McpAuthSignals::in_current_owner(),
                 }
             });
 
@@ -4818,6 +4836,7 @@ fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                     outage: OutageSignals::in_current_owner(),
+                    mcp_auth: McpAuthSignals::in_current_owner(),
                 })
             };
             let shell = owner.run(|| Shell {
@@ -5093,6 +5112,7 @@ fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::in_current_owner(),
+                mcp_auth: McpAuthSignals::in_current_owner(),
             });
 
             let mk_perm = |id: u64, tc_id: &str, title: &str| PermissionRequest {
@@ -5282,6 +5302,7 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::in_current_owner(),
+                mcp_auth: McpAuthSignals::in_current_owner(),
             });
 
             let mk_elic = |id: u64, msg: &str| crate::acp::ElicitationRequest {
@@ -5294,6 +5315,7 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
                     required: true,
                     kind: ElicitationFieldKind::Boolean,
                 }],
+                url: None,
             };
 
             apply_event(
@@ -5919,6 +5941,7 @@ fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                 outage: OutageSignals::in_current_owner(),
+                mcp_auth: McpAuthSignals::in_current_owner(),
             });
 
             // 1. Silent session/load (same session_id, zero replay chunks) keeps existing entries.
@@ -6285,6 +6308,7 @@ fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
                     outage: OutageSignals::in_current_owner(),
+                    mcp_auth: McpAuthSignals::in_current_owner(),
                 };
                 (live, text_sig, selection, force_sel)
             });
@@ -6786,6 +6810,7 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         }
     }
 
@@ -7261,6 +7286,7 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         };
         LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
 
@@ -7674,6 +7700,7 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
                 spawned_mcp_servers: owner.run(|| signal(Vec::new())),
                 mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         };
         LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
         SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));
@@ -8305,6 +8332,7 @@ fn chat_spinner_mounts_text_shimmer_effect_and_tracks_label_bounds() {
             spawned_mcp_servers: owner.run(|| signal(Vec::new())),
             mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         };
         view().w(px(400.0)).child(chat_spinner(live))
     }
@@ -8976,6 +9004,7 @@ fn multi_column_acp_tabs_never_steal_focus_from_each_other_or_palette() {
             spawned_mcp_servers: owner.run(|| signal(Vec::new())),
             mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         }
     }
 
@@ -9472,6 +9501,7 @@ fn agent_view_sticky_prompt_tracks_real_layout_submission_and_scroll_up() {
             spawned_mcp_servers: owner.run(|| signal(Vec::new())),
             mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         };
         push_user(&live, P1);
         push_long_assistant(&live, "RESP_1");
@@ -9786,6 +9816,7 @@ fn paste_semantic_blocks_splits_preserves_links_protects_secrets_and_handles_edg
                     spawned_mcp_servers: signal(Vec::new()),
                     mcp_drift_dismissed_rev: signal(0),
                     outage: OutageSignals::in_current_owner(),
+                    mcp_auth: McpAuthSignals::in_current_owner(),
                 };
                 (live, text_sig, selection, force_sel)
             })
@@ -10064,6 +10095,7 @@ fn paste_many_semantic_blocks_displays_all_cards_in_composer_ui() {
             spawned_mcp_servers: owner.run(|| signal(Vec::new())),
             mcp_drift_dismissed_rev: owner.run(|| signal(0)),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         };
         LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
         SESSIONS.with(|s| s.borrow_mut().insert(TEST_TAB_ID, live));

@@ -822,6 +822,7 @@ pub(in crate::acp) fn parse_claude_ask_user_question(
             request_id: Value::String(request_id.to_owned()),
             message: String::new(),
             fields,
+            url: None,
         },
         question_keys,
     ))

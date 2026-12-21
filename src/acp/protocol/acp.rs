@@ -68,7 +68,8 @@ impl AcpAdapter {
                     },
                     "terminal": true,
                     "elicitation": {
-                        "form": {}
+                        "form": {},
+                        "url": {}
                     }
                 },
                 "clientInfo": {
@@ -1284,15 +1285,33 @@ pub(in crate::acp) fn parse_elicitation_request(request_id: Value, params: Optio
         return Err("Missing elicitation params");
     };
     let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
-    if mode != "form" {
-        return Err("Only form elicitation mode is supported");
-    }
     let message = params
         .get("message")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
+    if mode == "url" {
+        let url = params
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && (s.starts_with("https://") || s.starts_with("http://"))
+                    && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
+            .ok_or("Missing or invalid http(s) url in elicitation request")?;
+        return Ok(ElicitationRequest {
+            request_id,
+            message,
+            fields: Vec::new(),
+            url: Some(url.to_owned()),
+        });
+    }
+    if mode != "form" {
+        return Err("Only form and url elicitation modes are supported");
+    }
     let Some(schema) = params.get("requestedSchema") else {
         return Err("Missing requestedSchema");
     };
@@ -1347,7 +1366,7 @@ pub(in crate::acp) fn parse_elicitation_request(request_id: Value, params: Optio
         return Err("No selectable fields in requestedSchema");
     }
 
-    Ok(ElicitationRequest { request_id, message, fields })
+    Ok(ElicitationRequest { request_id, message, fields, url: None })
 }
 
 pub(in crate::acp) fn extract_content_text(content: Option<&Value>) -> Option<String> {

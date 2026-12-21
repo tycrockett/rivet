@@ -30,11 +30,16 @@ pub(super) enum QuestionRow {
     Submit,
 }
 
+const URL_ELICIT_OPEN: &str = "__open_url";
+const URL_ELICIT_ACCEPT: &str = "__accept_url";
+const URL_ELICIT_DECLINE: &str = "__decline_url";
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct QuestionPrompt {
     pub(super) key: u64,
     pub(super) source: QuestionSource,
     pub(super) message: Option<String>,
+    pub(super) url: Option<String>,
     pub(super) questions: Vec<QuestionItem>,
     pub(super) selected: Vec<Vec<usize>>,
     pub(super) cursor: usize,
@@ -47,12 +52,52 @@ impl QuestionPrompt {
 
     pub(super) fn with_message(source: QuestionSource, message: Option<String>, questions: Vec<QuestionItem>) -> Self {
         let len = questions.len();
-        Self { key: next_key(), source, message, questions, selected: vec![Vec::new(); len], cursor: 0 }
+        Self { key: next_key(), source, message, url: None, questions, selected: vec![Vec::new(); len], cursor: 0 }
     }
 
     pub(super) fn from_elicitation(req: ElicitationRequest) -> Option<Self> {
+        if let Some(url) = req.url.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()) {
+            let prompt_text = if req.message.trim().is_empty() {
+                "Authentication required".to_owned()
+            } else {
+                req.message.trim().to_owned()
+            };
+            let item = QuestionItem {
+                key: "url_auth".into(),
+                prompt: prompt_text,
+                description: None,
+                multi_select: false,
+                is_boolean: false,
+                required: true,
+                options: vec![
+                    QuestionChoice {
+                        value: URL_ELICIT_OPEN.into(),
+                        label: "Open in browser".into(),
+                        description: Some(url.clone()),
+                    },
+                    QuestionChoice {
+                        value: URL_ELICIT_ACCEPT.into(),
+                        label: "Continue".into(),
+                        description: Some("I completed authentication in the browser".into()),
+                    },
+                    QuestionChoice {
+                        value: URL_ELICIT_DECLINE.into(),
+                        label: "Cancel".into(),
+                        description: None,
+                    },
+                ],
+            };
+            return Some(Self {
+                key: next_key(),
+                source: QuestionSource::Elicitation { request_id: req.request_id },
+                message: None,
+                url: Some(url),
+                questions: vec![item],
+                selected: vec![Vec::new()],
+                cursor: 0,
+            });
+        }
         let mut card_message = Some(req.message.trim().to_owned()).filter(|s| !s.is_empty());
-
         let parsed: Vec<_> = req
             .fields
             .into_iter()
@@ -721,10 +766,51 @@ pub(super) fn submit_question_prompt(shell: Shell, id: u64, live: &LiveAgent) {
     let Some(prompt) = live.question.get_untracked() else {
         return;
     };
+    if let Some(url) = prompt.url.as_deref() {
+        let picked = prompt
+            .questions
+            .first()
+            .and_then(|q| prompt.selected.first().and_then(|s| s.first()).and_then(|&i| q.options.get(i)))
+            .map(|o| o.value.as_str());
+        if picked == Some(URL_ELICIT_OPEN) {
+            if let Err(err) = crate::mcp::oauth::open_browser(url) {
+                live.error.set(Some(err));
+            }
+            live.question.update(|q| {
+                if let Some(p) = q.as_mut() {
+                    if let Some(sel) = p.selected.first_mut() {
+                        sel.clear();
+                    }
+                    if p.row_count() > 1 {
+                        p.cursor = 1;
+                    }
+                }
+            });
+            return;
+        }
+        let action = if picked == Some(URL_ELICIT_ACCEPT) { "accept" } else { "decline" };
+        if let QuestionSource::Elicitation { request_id } = &prompt.source {
+            let next = {
+                let mut q = live.pending_elicitations.borrow_mut();
+                if let Some(pos) = q.iter().position(|p| elicitation_request_id(p) == Some(request_id)) {
+                    q.remove(pos);
+                }
+                q.front().cloned()
+            };
+            live.question.set(next);
+            live.turn_had_elicitation.set(true);
+            mark_active_ask_tools_answered(live);
+            if let Some(client) = live.client() {
+                client.respond_elicitation(request_id.clone(), action, None);
+            }
+            sync_interactive_status(shell, id, live);
+        }
+        return;
+    }
     live.turn_had_ask_tool.set(false);
     *live.pending_ask_input.borrow_mut() = None;
-    match prompt.source {
-        QuestionSource::Elicitation { ref request_id } => {
+    match &prompt.source {
+        QuestionSource::Elicitation { request_id } => {
             let next = {
                 let mut q = live.pending_elicitations.borrow_mut();
                 if let Some(pos) = q.iter().position(|p| elicitation_request_id(p) == Some(request_id)) {

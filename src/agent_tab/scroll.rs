@@ -1567,6 +1567,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                         .child(permission_bar(shell, id, live.clone()))
                         .child(question_bar(shell, id, live.clone()))
                         .child(mcp_drift_banner(shell, id, live.clone()))
+                        .child(mcp_auth_banner(shell, id, live.clone()))
                         .child(outage_bar(shell, id, live.clone()))
                         .child(error_bar(live.error, live.outage))
                         .child(queued_prompt_bar(shell, id, live.clone()))

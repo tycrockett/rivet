@@ -808,6 +808,7 @@ pub(super) fn reconcile_daemon_snapshot(
     };
     live.status.set(final_status);
     if let Some(err) = snapshot.last_error {
+        record_mcp_auth_from_text(live, &err);
         live.error.set(Some(err));
     }
     if let Some(sig) = snapshot.last_outage {
@@ -1434,13 +1435,27 @@ pub(super) fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reas
     let has_queued = !live.queued_prompts.with_untracked(Vec::is_empty);
     touch_model_activity(live, error.is_none());
     if let Some(msg) = error {
+        record_mcp_auth_from_text(live, &msg);
         if let Some(sig) = outage::classify_error_text(&msg) {
             record_session_outage(live, sig);
         }
         live.error.set(Some(msg));
-    } else if !cancelled && !has_queued && live.question.with_untracked(Option::is_none) {
-        if let Some(questions) = extract_turn_questions(live, raw_ask.as_ref(), had_ask) {
-            live.question.set(Some(QuestionPrompt::new(QuestionSource::ReplyPrompt, questions)));
+    } else if !cancelled {
+        let latest_assistant_text = live.entries.with_untracked(|list| {
+            for entry in list.iter().rev() {
+                match entry.kind {
+                    EntryKind::Assistant { text, .. } => return Some(text.get_untracked()),
+                    EntryKind::User { .. } => return None,
+                    _ => {}
+                }
+            }
+            None
+        });
+        settle_in_flight_mcp_auth(live, latest_assistant_text.as_deref());
+        if !has_queued && live.question.with_untracked(Option::is_none) {
+            if let Some(questions) = extract_turn_questions(live, raw_ask.as_ref(), had_ask) {
+                live.question.set(Some(QuestionPrompt::new(QuestionSource::ReplyPrompt, questions)));
+            }
         }
     }
     if !was_replaying {
@@ -1469,9 +1484,13 @@ pub(super) fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reas
 pub(super) fn finish_assistant(live: &LiveAgent) {
     let last_kind = live.entries.with_untracked(|list| list.last().map(|e| e.kind));
     match last_kind {
-        Some(EntryKind::Assistant { streaming, .. }) => {
+        Some(EntryKind::Assistant { text, streaming, .. }) => {
             if streaming.get_untracked() {
                 streaming.set(false);
+                let body = text.with_untracked(|s| might_contain_mcp_auth_notice(s).then(|| s.clone()));
+                if let Some(body) = body {
+                    record_mcp_auth_from_text(live, &body);
+                }
             }
         }
         Some(EntryKind::Thought {
@@ -1520,11 +1539,12 @@ pub(super) fn append_assistant(live: &LiveAgent, chunk: String) {
         Some(EntryKind::Assistant { text, streaming, .. }) => Some((text, streaming)),
         _ => None,
     });
-    if let Some((text, streaming)) = existing {
+    let text_sig = if let Some((text, streaming)) = existing {
         if !streaming.get_untracked() {
             streaming.set(true);
         }
         text.update(|s| s.push_str(&chunk));
+        text
     } else {
         finish_assistant(live);
         let (text, streaming, turn_meta) = live.owner.run(|| (signal(chunk), signal(true), signal(None)));
@@ -1534,6 +1554,13 @@ pub(super) fn append_assistant(live: &LiveAgent, chunk: String) {
                 kind: EntryKind::Assistant { text, streaming, turn_meta },
             });
         });
+        text
+    };
+    let scan = text_sig.with_untracked(|s| {
+        (s.len() <= 4096 && might_contain_mcp_auth_notice(s)).then(|| s.clone())
+    });
+    if let Some(body) = scan {
+        record_mcp_auth_from_text(live, &body);
     }
 }
 
@@ -1859,6 +1886,12 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 live.tool_calls.borrow_mut().insert(tc.id, tool);
                 reveal_tool(live, tool, None);
                 maybe_refresh_pr_for_tool(shell, live, &tc_id, tool);
+                if tc.status == ToolStatus::Failed {
+                    let out = tool.output.with_untracked(|s| might_contain_mcp_auth_notice(s).then(|| s.clone()));
+                    if let Some(out) = out {
+                        record_mcp_auth_from_text(live, &out);
+                    }
+                }
                 if !job_is_running(tc.status) {
                     prune_permissions_for_tool(shell, id, live, &tc_id);
                 }
@@ -1914,6 +1947,14 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             }
             if terminal_status {
                 prune_permissions_for_tool(shell, id, live, &patch.id);
+                if let Some(tool) = live.tool_calls.borrow().get(&patch.id).copied() {
+                    if tool.status.get_untracked() == ToolStatus::Failed {
+                        let out = tool.output.with_untracked(|s| might_contain_mcp_auth_notice(s).then(|| s.clone()));
+                        if let Some(out) = out {
+                            record_mcp_auth_from_text(live, &out);
+                        }
+                    }
+                }
                 if let Some(tool) = live.tool_calls.borrow().get(&patch.id).copied() {
                     if matches!(tool_icon_untracked(tool), ToolIcon::Edit | ToolIcon::Write) {
                         invalidate_workspace_paths(&live.cwd, live.path_cache_rev);
@@ -2019,6 +2060,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             record_session_outage(live, sig);
         }
         AcpEvent::Error(msg) => {
+            record_mcp_auth_from_text(live, &msg);
             if let Some(sig) = outage::classify_error_text(&msg) {
                 record_session_outage(live, sig);
             }
@@ -2199,6 +2241,7 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
     };
     live.spawned_mcp_servers.set(mcp_servers.clone());
     live.mcp_drift_dismissed_rev.set(0);
+    live.mcp_auth.clear();
     let mcp_count = mcp_servers.len();
     let resume_session = tab.session_id.filter(|s| !s.is_empty());
 

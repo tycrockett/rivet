@@ -58,6 +58,7 @@ mod attachments;
 mod autocomplete;
 mod composer;
 mod events;
+mod mcp_auth;
 mod outage_ui;
 mod permissions;
 mod questions;
@@ -74,6 +75,7 @@ use self::attachments::*;
 use self::autocomplete::*;
 use self::composer::*;
 use self::events::*;
+use self::mcp_auth::*;
 use self::outage_ui::*;
 use self::permissions::*;
 use self::questions::*;
@@ -376,6 +378,8 @@ struct LiveAgent {
     mcp_drift_dismissed_rev: Signal<u64>,
     /// Outage, retry, and unresponsive-model tracking signals for this ACP session.
     outage: OutageSignals,
+    /// Dynamically detected MCP authentication notices for this ACP session.
+    mcp_auth: McpAuthSignals,
 }
 
 impl LiveAgent {
@@ -456,6 +460,7 @@ impl LiveAgent {
             spawned_mcp_servers: signal(spawned_mcp_servers),
             mcp_drift_dismissed_rev: signal(0),
             outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
         })
     }
 
