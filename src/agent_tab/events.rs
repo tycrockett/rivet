@@ -250,8 +250,10 @@ impl StreamBatcher {
 
     pub(super) fn push_turn_done(&self, stop_reason: Option<String>, error: Option<String>) {
         if error.is_some() || is_cancelled_stop_reason(stop_reason.as_deref()) || self.queue.borrow().is_empty() {
-            self.flush_all();
-            apply_turn_done(self.shell, self.id, &self.live, stop_reason, error);
+            batch(|| {
+                self.flush_all();
+                apply_turn_done(self.shell, self.id, &self.live, stop_reason, error);
+            });
         } else {
             self.queue.borrow_mut().push_back(QueuedItem::TurnDone { stop_reason, error });
         }
@@ -262,27 +264,29 @@ impl StreamBatcher {
             self.queue.borrow_mut().clear();
             return;
         }
-        while let Some(item) = self.queue.borrow_mut().pop_front() {
-            match item {
-                QueuedItem::Thought(t) if !t.is_empty() => append_thought(&self.live, t),
-                QueuedItem::Text(t) if !t.is_empty() => append_assistant(&self.live, t),
-                QueuedItem::User(u) if !u.is_empty() => append_user(&self.live, u),
-                QueuedItem::Tool(tool) => reveal_tool(&self.live, tool, None),
-                QueuedItem::TurnDone { stop_reason, error } => {
-                    apply_turn_done(self.shell, self.id, &self.live, stop_reason, error);
+        batch(|| {
+            while let Some(item) = self.queue.borrow_mut().pop_front() {
+                match item {
+                    QueuedItem::Thought(t) if !t.is_empty() => append_thought(&self.live, t),
+                    QueuedItem::Text(t) if !t.is_empty() => append_assistant(&self.live, t),
+                    QueuedItem::User(u) if !u.is_empty() => append_user(&self.live, u),
+                    QueuedItem::Tool(tool) => reveal_tool(&self.live, tool, None),
+                    QueuedItem::TurnDone { stop_reason, error } => {
+                        apply_turn_done(self.shell, self.id, &self.live, stop_reason, error);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let now = nsh_core::time::unix_ms();
-        self.last_text_flush_ms.set(now);
-        self.last_tool_reveal_ms.set(now);
+            let now = nsh_core::time::unix_ms();
+            self.last_text_flush_ms.set(now);
+            self.last_tool_reveal_ms.set(now);
+        });
     }
 
     /// Advances the presentation queue at `now` and returns `Some(wait_ms)` if
     /// another tick is needed to finish streaming or staggering remaining items.
     pub(super) fn step(&self, now: f64) -> Option<u64> {
-        loop {
+        batch(|| loop {
             let front_kind = {
                 let q = self.queue.borrow();
                 match q.front() {
@@ -393,7 +397,7 @@ impl StreamBatcher {
                     apply_turn_done(self.shell, self.id, &self.live, stop_reason, error);
                 }
             }
-        }
+        })
     }
 
     pub(super) fn flush_or_schedule(self: &Rc<Self>) {
@@ -875,14 +879,23 @@ pub(super) fn spawn_event_loop(
                 if !batcher.is_current() {
                     break;
                 }
-                ingest_event(shell, id, &live, &batcher, first);
-                while let Ok(next) = rx.try_recv() {
-                    if !batcher.is_current() {
-                        return;
+                // Coalesce all signal writes from one drained burst into a single reactive
+                // flush so intermediate add -> keep -> remove transitions cannot queue
+                // stale `Kept` patches in `nsh-core`'s `each()` reconciler before drain.
+                let stale = batch(|| {
+                    ingest_event(shell, id, &live, &batcher, first);
+                    while let Ok(next) = rx.try_recv() {
+                        if !batcher.is_current() {
+                            return true;
+                        }
+                        ingest_event(shell, id, &live, &batcher, next);
                     }
-                    ingest_event(shell, id, &live, &batcher, next);
+                    batcher.flush_or_schedule();
+                    false
+                });
+                if stale {
+                    return;
                 }
-                batcher.flush_or_schedule();
             }
             if batcher.is_current() {
                 batcher.flush_all();
@@ -1126,8 +1139,10 @@ pub(super) fn ingest_event(shell: Shell, id: u64, live: &LiveAgent, batcher: &St
         | AcpEvent::DaemonDisconnected
         | AcpEvent::QueuedPromptDispatched { .. }
         | AcpEvent::SteerCompleted { .. }) => {
-            batcher.flush_all();
-            apply_event(shell, id, live, other);
+            batch(|| {
+                batcher.flush_all();
+                apply_event(shell, id, live, other);
+            });
         }
         other => apply_event(shell, id, live, other),
     }
@@ -2569,12 +2584,6 @@ pub(super) fn try_handle_unknown_rivet_command(live: &LiveAgent, has_attachments
     let Some(word) = plain.split_whitespace().next().filter(|w| strip_rivet_prefix(w).is_some()) else {
         return false;
     };
-    if word.eq_ignore_ascii_case("@rivet/mcp") {
-        live.parked_overlay.set(Some(ParkedOverlay::Notice(
-            "Usage: @rivet/mcp [add <name> <url|cmd> [--oauth] | auth <name> | remove <name> | enable <name> | disable <name> | signout <name> | reconnect <name>]".into(),
-        )));
-        return true;
-    }
     let known = rivet_commands(live.parked_walk.with_untracked(Option::is_some))
         .iter()
         .map(|c| format!("{RIVET_COMMAND_PREFIX}{}", c.name))

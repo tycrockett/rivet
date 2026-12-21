@@ -800,9 +800,13 @@ pub(super) fn mcp_auth_banner(shell: Shell, id: u64, live: LiveAgent) -> impl In
     })
 }
 
-/// Subcommands supported via `@rivet/mcp <subcmd> ...` directly from ACP chat.
+/// Subcommands supported via `@rivet/mcp <request>` directly from ACP chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum McpChatCommand {
+    /// Natural-language MCP request routed to the active agent using Rivet's
+    /// built-in `installMcpServer` / `listMcpServers` / `removeMcpServer` /
+    /// `authenticateMcpServer` tools (e.g. `@rivet/mcp add the x mcp`).
+    AskAgent { request: String },
     Add {
         name: String,
         target: String,
@@ -839,10 +843,44 @@ pub(super) fn infer_mcp_name_from_url(url: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Parses `@rivet/mcp <subcmd> ...` arguments (everything after `@rivet/mcp`).
+fn is_direct_stdio_executable(token: &str) -> bool {
+    token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("~/")
+        || matches!(
+            token.to_ascii_lowercase().as_str(),
+            "npx"
+                | "bunx"
+                | "uvx"
+                | "pnpm"
+                | "yarn"
+                | "npm"
+                | "node"
+                | "python"
+                | "python3"
+                | "docker"
+                | "deno"
+                | "go"
+                | "cargo"
+                | "mcp-remote"
+        )
+}
+
+/// Parses `@rivet/mcp <args>` (everything after `@rivet/mcp`).
+///
+/// Exact single-server shortcuts (`auth <name>`, `remove <name>`, `enable`,
+/// `disable`, `signout`, `reconnect`) and explicit URL/command installs run
+/// immediately without an LLM round-trip; any natural-language request (like
+/// `@rivet/mcp add the x mcp` or `@rivet/mcp install sentry`) is routed to the
+/// active agent to resolve and install via Rivet's built-in MCP tools.
 pub(super) fn parse_mcp_chat_command(rest: &str) -> Option<McpChatCommand> {
-    let tokens = crate::mcp::config::split_command(rest.trim());
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens = crate::mcp::config::split_command(trimmed);
     let (sub, args) = tokens.split_first()?;
+    let fallback = || Some(McpChatCommand::AskAgent { request: trimmed.to_owned() });
     match sub.to_ascii_lowercase().as_str() {
         "add" | "install" => {
             let mut opts = crate::mcp::config::AddMcpServerOptions::default();
@@ -901,63 +939,105 @@ pub(super) fn parse_mcp_chat_command(rest: &str) -> Option<McpChatCommand> {
                 positional.push(tok.clone());
                 i += 1;
             }
-            if positional.is_empty() {
-                return None;
-            }
-            let (name, target) = if positional.len() == 1
+            if positional.len() == 1
                 && (positional[0].starts_with("http://") || positional[0].starts_with("https://"))
             {
-                let inferred = infer_mcp_name_from_url(&positional[0])?;
-                (inferred, positional.remove(0))
-            } else if positional.len() >= 2 {
-                let name = positional.remove(0);
-                let target = if positional.len() == 1 {
-                    positional.remove(0)
-                } else {
-                    positional
-                        .into_iter()
-                        .map(|t| {
-                            if t.chars().any(char::is_whitespace) {
-                                format!("\"{}\"", t.replace('"', "\\\""))
-                            } else {
-                                t
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ")
+                let Some(inferred) = infer_mcp_name_from_url(&positional[0]) else {
+                    return fallback();
                 };
-                (name, target)
+                return Some(McpChatCommand::Add {
+                    name: inferred,
+                    target: positional.remove(0),
+                    options: opts,
+                });
+            }
+            if positional.len() >= 2 {
+                let target_head = &positional[1];
+                let is_url = target_head.starts_with("http://") || target_head.starts_with("https://");
+                let is_concrete_target =
+                    (is_url && positional.len() == 2) || is_direct_stdio_executable(target_head);
+                if is_concrete_target {
+                    let name = positional.remove(0);
+                    let target = if positional.len() == 1 {
+                        positional.remove(0)
+                    } else {
+                        positional
+                            .into_iter()
+                            .map(|t| {
+                                if t.chars().any(char::is_whitespace) {
+                                    format!("\"{}\"", t.replace('"', "\\\""))
+                                } else {
+                                    t
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    return Some(McpChatCommand::Add { name, target, options: opts });
+                }
+            }
+            fallback()
+        }
+        "remove" | "rm" | "delete" | "uninstall" if args.len() == 1 => {
+            let name = args[0].trim();
+            if !name.is_empty() && name.chars().all(is_server_name_char) {
+                Some(McpChatCommand::Remove { name: name.to_owned() })
             } else {
-                return None;
-            };
-            Some(McpChatCommand::Add { name, target, options: opts })
+                fallback()
+            }
         }
-        "remove" | "rm" | "delete" | "uninstall" => {
-            let name = args.first()?.trim();
-            (!name.is_empty()).then(|| McpChatCommand::Remove { name: name.to_owned() })
+        "enable" if args.len() == 1 => {
+            let name = args[0].trim();
+            if !name.is_empty() && name.chars().all(is_server_name_char) {
+                Some(McpChatCommand::SetEnabled { name: name.to_owned(), enabled: true })
+            } else {
+                fallback()
+            }
         }
-        "enable" => {
-            let name = args.first()?.trim();
-            (!name.is_empty()).then(|| McpChatCommand::SetEnabled { name: name.to_owned(), enabled: true })
+        "disable" if args.len() == 1 => {
+            let name = args[0].trim();
+            if !name.is_empty() && name.chars().all(is_server_name_char) {
+                Some(McpChatCommand::SetEnabled { name: name.to_owned(), enabled: false })
+            } else {
+                fallback()
+            }
         }
-        "disable" => {
-            let name = args.first()?.trim();
-            (!name.is_empty()).then(|| McpChatCommand::SetEnabled { name: name.to_owned(), enabled: false })
+        "auth" | "login" | "reauth" | "authenticate" if args.len() == 1 => {
+            let name = args[0].trim();
+            if !name.is_empty() && name.chars().all(is_server_name_char) {
+                Some(McpChatCommand::Auth { name: name.to_owned() })
+            } else {
+                fallback()
+            }
         }
-        "auth" | "login" | "reauth" | "authenticate" => {
-            let name = args.first()?.trim();
-            (!name.is_empty()).then(|| McpChatCommand::Auth { name: name.to_owned() })
+        "signout" | "logout" if args.len() == 1 => {
+            let name = args[0].trim();
+            if !name.is_empty() && name.chars().all(is_server_name_char) {
+                Some(McpChatCommand::SignOut { name: name.to_owned() })
+            } else {
+                fallback()
+            }
         }
-        "signout" | "logout" => {
-            let name = args.first()?.trim();
-            (!name.is_empty()).then(|| McpChatCommand::SignOut { name: name.to_owned() })
+        "reconnect" if args.len() == 1 => {
+            let name = args[0].trim();
+            if !name.is_empty() && name.chars().all(is_server_name_char) {
+                Some(McpChatCommand::Reconnect { name: name.to_owned() })
+            } else {
+                fallback()
+            }
         }
-        "reconnect" => {
-            let name = args.first()?.trim();
-            (!name.is_empty()).then(|| McpChatCommand::Reconnect { name: name.to_owned() })
-        }
-        _ => None,
+        _ => fallback(),
     }
+}
+
+pub(super) fn build_mcp_agent_prompt(request: &str) -> String {
+    format!(
+        "[Rivet MCP request] {request}\n\n\
+        Use Rivet's built-in `rivet` MCP tools (`listMcpServers`, `installMcpServer`, `removeMcpServer`, `authenticateMcpServer`) to fulfill this request.\n\
+        - If installing a server whose endpoint or package was not given, look up the official MCP server URL or stdio command first (prefer official remote HTTP/OAuth endpoints over local stdio when available), then call `installMcpServer`.\n\
+        - If the server requires an API key/secret that is not handled by OAuth, check `listSecrets` or ask the user briefly before installing.\n\
+        - After making changes, report concisely what was installed/updated and whether the user needs to finish browser sign-in or run `@rivet/reload`."
+    )
 }
 
 /// Installs an MCP server into Rivet's `mcp.json`, optionally starting OAuth
@@ -995,6 +1075,20 @@ pub(super) fn install_mcp_from_chat(
 /// Executes a `@rivet/mcp <subcmd> ...` command entered in the ACP composer.
 pub(super) fn execute_mcp_chat_command(shell: Shell, id: u64, live: &LiveAgent, cmd: McpChatCommand) {
     match cmd {
+        McpChatCommand::AskAgent { request } => {
+            let prompt = build_mcp_agent_prompt(&request);
+            let res = match live.status.get_untracked() {
+                AgentStatus::Idle => send_prompt_with_attachments(shell, id, &prompt, Vec::new()),
+                AgentStatus::Starting | AgentStatus::Running | AgentStatus::Permission => {
+                    enqueue_prompt(live, prompt, Vec::new());
+                    Ok(())
+                }
+                AgentStatus::Exited => Err("Agent session has exited".into()),
+            };
+            if let Err(err) = res {
+                live.parked_overlay.set(Some(ParkedOverlay::Notice(err)));
+            }
+        }
         McpChatCommand::Add { name, target, options } => {
             match install_mcp_from_chat(live, &name, &target, &options) {
                 Ok(_) => {
@@ -1358,6 +1452,23 @@ mod tests {
                 name: "linear".into(),
             }))
         );
-        assert_eq!(parse_session_command("@rivet/mcp now"), None);
+        assert_eq!(
+            parse_session_command("@rivet/mcp add the x mcp"),
+            Some(SessionCommand::McpAction(McpChatCommand::AskAgent {
+                request: "add the x mcp".into(),
+            }))
+        );
+        assert_eq!(
+            parse_session_command("@rivet/mcp install sentry"),
+            Some(SessionCommand::McpAction(McpChatCommand::AskAgent {
+                request: "install sentry".into(),
+            }))
+        );
+        assert_eq!(
+            parse_session_command("@rivet/mcp remove the linear mcp"),
+            Some(SessionCommand::McpAction(McpChatCommand::AskAgent {
+                request: "remove the linear mcp".into(),
+            }))
+        );
     }
 }

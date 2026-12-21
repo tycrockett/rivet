@@ -26,6 +26,7 @@ mod notes;
 pub mod oauth;
 mod remote;
 mod secrets;
+mod servers;
 mod terminals;
 mod web;
 mod workspace;
@@ -116,6 +117,9 @@ async fn dispatch(shell: Shell, caller: Caller, name: &str, args: &Value) -> Too
         return r;
     }
     if let Some(r) = secrets::call(shell, caller, name, args).await {
+        return r;
+    }
+    if let Some(r) = servers::call(name, args).await {
         return r;
     }
     if let Some(r) = remote::call(shell, name, args).await {

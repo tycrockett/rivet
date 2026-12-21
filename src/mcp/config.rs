@@ -461,6 +461,7 @@ pub fn split_command(input: &str) -> Vec<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddMcpServerOptions {
     pub oauth: bool,
+    pub oauth_config: Option<Value>,
     pub sse: bool,
     pub headers: Vec<(String, String)>,
     pub env: Vec<(String, String)>,
@@ -506,7 +507,9 @@ pub(crate) fn add_server_at(
                 obj.insert("headers".into(), Value::Object(hmap));
             }
         }
-        if opts.oauth {
+        if let Some(cfg) = &opts.oauth_config {
+            obj.insert("oauth".into(), cfg.clone());
+        } else if opts.oauth {
             obj.insert("oauth".into(), Value::Bool(true));
         }
     } else {
@@ -649,7 +652,7 @@ pub fn remove(name: &str) -> Result<(), String> {
     remove_at(&path(), name)
 }
 
-fn remove_at(config_path: &Path, name: &str) -> Result<(), String> {
+pub(crate) fn remove_at(config_path: &Path, name: &str) -> Result<(), String> {
     update_servers(config_path, |map| {
         map.remove(name);
         Ok(())
@@ -892,6 +895,7 @@ mod tests {
             "https://benefits-internal-mcp.example.com/mcp",
             &AddMcpServerOptions {
                 oauth: true,
+                oauth_config: None,
                 sse: false,
                 headers: vec![("X-Team".into(), "core".into())],
                 env: Vec::new(),

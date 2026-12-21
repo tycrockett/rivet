@@ -732,5 +732,112 @@
         "accept"
       ]
     }
+  },
+  {
+    "name": "listMcpServers",
+    "description": "List all MCP servers configured in Rivet's mcp.json, including their transport, enabled state, OAuth auth status, and header/env key names (secret values are never returned).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "installMcpServer",
+    "description": "Install or update an MCP server in Rivet's mcp.json so it is available across Rivet ACP harnesses (omp, agy, claude). For remote HTTP/SSE servers, Rivet auto-probes OAuth if `oauth` is omitted and no static Authorization header is supplied, and automatically launches browser authentication when OAuth is required.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Short unique identifier for the server (e.g. 'linear', 'x', 'sentry', 'context7'). Cannot be 'rivet'."
+        },
+        "url": {
+          "type": "string",
+          "description": "HTTP/HTTPS endpoint URL for a remote MCP server (provide either `url` or `command`)."
+        },
+        "command": {
+          "type": "string",
+          "description": "Executable or full command line for a local stdio MCP server (e.g. 'npx' with `args`, or 'npx -y @upstash/context7-mcp')."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional arguments array when `command` is the executable name."
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "http",
+            "sse"
+          ],
+          "description": "Transport for remote `url` servers. Defaults to 'http' (Streamable HTTP)."
+        },
+        "oauth": {
+          "description": "Optional OAuth setting for remote HTTP/SSE servers: `true` for standard PKCE/DCR, `false` to disable auto-probing, or an object with `{ clientId, clientSecret, callbackPort, callbackPath, redirectUri, scopes, authorizationServer, skipResourceParameter }`."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional HTTP headers for remote servers (e.g. static API key headers)."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional environment variables for stdio servers."
+        },
+        "harnesses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional harness allowlist (e.g. ['omp', 'claude']). Omit to share across all harnesses."
+        },
+        "startAuth": {
+          "type": "boolean",
+          "description": "When true (default), opens the browser OAuth flow immediately if the server requires authentication."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "removeMcpServer",
+    "description": "Sign out and remove an MCP server from Rivet's mcp.json.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Name of the configured MCP server to remove."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "authenticateMcpServer",
+    "description": "Start Rivet's browser OAuth flow for a configured MCP server in mcp.json (enabling OAuth on HTTP/SSE entries if not yet marked).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Name of the configured MCP server to authenticate."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
   }
 ]

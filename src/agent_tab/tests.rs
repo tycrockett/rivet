@@ -5378,7 +5378,12 @@ fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
     assert_eq!(parse_session_command("@rivet/reload"), Some(SessionCommand::Reload));
     assert_eq!(parse_session_command("  @RIVET/Resume \n"), Some(SessionCommand::Resume));
     assert_eq!(parse_session_command("@rivet/continue"), Some(SessionCommand::Continue));
-    assert_eq!(parse_session_command("@rivet/mcp now"), None);
+    assert_eq!(
+        parse_session_command("@rivet/mcp add the x mcp"),
+        Some(SessionCommand::McpAction(McpChatCommand::AskAgent {
+            request: "add the x mcp".into(),
+        }))
+    );
     assert_eq!(parse_session_command("@rivet/reload now"), None);
     assert_eq!(parse_session_command("/reload"), None);
     assert_eq!(parse_session_command("please @rivet/reload"), None);
@@ -10251,4 +10256,340 @@ fn paste_many_semantic_blocks_displays_all_cards_in_composer_ui() {
             Ok(Box::new(()) as Box<dyn ToJs>)
         })),
     }));
+}
+
+#[test]
+fn stream_batcher_and_event_loop_coalesce_burst_updates() {
+    use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    const TAB_ID: u64 = 99_424;
+
+    thread_local! {
+        static TEST_STATE: RefCell<Option<(Owner, LiveAgent, Shell, Rc<StreamBatcher>, Rc<Cell<usize>>)>> =
+            const { RefCell::new(None) };
+        static TEST_RX: RefCell<Option<crate::acp::EventReceiver>> = const { RefCell::new(None) };
+    }
+
+    let make_todo = |id: &str, status: ToolStatus, content: &str| ToolCallData {
+        id: id.into(),
+        title: "TodoWrite".into(),
+        name: Some("TodoWrite".into()),
+        kind: None,
+        status,
+        output: "Todos have been modified successfully.".into(),
+        raw_input: Some(serde_json::json!({
+            "todos": [{ "content": content, "status": "in_progress" }]
+        })),
+        diffs: Vec::new(),
+        locations: Vec::new(),
+    };
+    let make_read = |id: &str| ToolCallData {
+        id: id.into(),
+        title: "Read Cargo.toml".into(),
+        name: Some("read".into()),
+        kind: Some("read".into()),
+        status: ToolStatus::Completed,
+        output: "ok".into(),
+        raw_input: None,
+        diffs: Vec::new(),
+        locations: Vec::new(),
+    };
+
+    #[component]
+    fn BurstEachHost() -> impl IntoElement {
+        let (owner, (shell, live)) = Owner::detached().run(|| {
+            create_root(|| {
+                let shell = Shell {
+                    settings: signal(Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(vec![AgentTab {
+                        id: TAB_ID,
+                        cwd: "/tmp".into(),
+                        program: "omp".into(),
+                        args: vec!["acp".into()],
+                        label: "omp".into(),
+                        command: "omp acp".into(),
+                        status: AgentStatus::Running,
+                        session_id: None,
+                        daemon_session_id: None,
+                        model: None,
+                        prompt: None,
+                    }]),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    file_refresh: signal(HashMap::new()),
+                    changes_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                };
+                let live = LiveAgent {
+                    owner: Owner::current(),
+                    agent_name: signal("Agent".into()),
+                    harness: "omp".into(),
+                    cwd: "/tmp".into(),
+                    client: Rc::new(RefCell::new(None)),
+                    generation: Rc::new(Cell::new(1)),
+                    entries: signal(Vec::new()),
+                    tool_calls: Rc::new(RefCell::new(HashMap::new())),
+                    permission: signal(None),
+                    permission_queue_len: signal(0),
+                    permission_queue: signal(Vec::new()),
+                    permission_cursor: signal(0),
+                    pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+                    question: signal(None),
+                    pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+                    pending_ask_input: Rc::new(RefCell::new(None)),
+                    turn_had_ask_tool: Rc::new(Cell::new(false)),
+                    turn_had_elicitation: Rc::new(Cell::new(false)),
+                    answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+                    pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+                    turn_pr_refreshed: Rc::new(Cell::new(false)),
+                    last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+                    error: signal(None),
+                    composer_segments: signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    attachments: signal(Vec::new()),
+                    queued_prompts: signal(Vec::new()),
+                    prompt_nav: signal(None),
+                    supports_steering: signal(false),
+                    force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+                    local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+                    submit_pulse: signal((0, false)),
+                    pending_focus: signal(None),
+                    next_image_num: Rc::new(Cell::new(1)),
+                    status: signal(AgentStatus::Running),
+                    model: signal(None),
+                    models: signal(None),
+                    modes: signal(None),
+                    config_options: signal(Vec::new()),
+                    plan: signal(Vec::new()),
+                    activity_status: signal(None),
+                    last_turn_usage: Rc::new(RefCell::new(None)),
+                    turn_started_at_ms: Rc::new(Cell::new(None)),
+                    turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+                    path_cache_rev: signal(0),
+                    usage: signal(None),
+                    applied_default_mode: Rc::new(Cell::new(false)),
+                    commands: signal(Vec::new()),
+                    follow_tail: Rc::new(Cell::new(true)),
+                    started_at_ms: 0.0,
+                    wave_played: Rc::new(Cell::new(true)),
+                    active_todo: signal(None),
+                    active_todo_expanded: signal(false),
+                    superseded_todos: signal(HashSet::new()),
+                    parked_walk: signal(None),
+                    paused_walk_badge: signal(None),
+                    parked_overlay: signal(None),
+                    parked_count: signal(0),
+                    pending_queue_clear: Rc::new(RefCell::new(None)),
+                    pending_reload: Rc::new(RefCell::new(None)),
+                    spawned_mcp_servers: signal(Vec::new()),
+                    mcp_drift_dismissed_rev: signal(0),
+                    outage: OutageSignals::in_current_owner(),
+                    mcp_auth: McpAuthSignals::in_current_owner(),
+                };
+                (shell, live)
+            })
+        });
+
+        let batcher = StreamBatcher::new(shell, TAB_ID, live.clone(), 1);
+        let each_runs = Rc::new(Cell::new(0_usize));
+        let each_runs_view = each_runs.clone();
+        let entries_sig = live.entries;
+        let active_todo = live.active_todo;
+        let superseded_todos = live.superseded_todos;
+
+        SESSIONS.with(|s| s.borrow_mut().insert(TAB_ID, live.clone()));
+        TEST_STATE.with(|s| {
+            *s.borrow_mut() = Some((owner, live, shell, batcher, each_runs));
+        });
+
+        // Mirrors the `each()` regions in `scroll.rs` and `tools.rs`: every unbatched
+        // signal write re-runs this `each()`'s `render_effect` immediately and queues a
+        // `Patch::Region`.
+        view().child(each(
+            move || {
+                each_runs_view.set(each_runs_view.get() + 1);
+                let active = active_todo.get();
+                entries_sig.with(|list| {
+                    let mut out = Vec::new();
+                    for entry in list {
+                        out.push(entry.key);
+                        if let EntryKind::ToolGroup(group) = &entry.kind {
+                            group.tools.with(|tools| {
+                                for t in tools {
+                                    if !is_todo_hidden_inline(*t, active, superseded_todos) {
+                                        out.push(t.key);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    out
+                })
+            },
+            |k| *k,
+            move |k, _| text(move || format!("{}", k.get())),
+        ))
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    TEST_RX.with(|slot| *slot.borrow_mut() = Some(rx));
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.mount_root(&nsh_core::element::Root::new::<BurstEachHost>(|| ()));
+    let _ = core.commit();
+
+    // 1. `StreamBatcher::flush_all` coalesces a 5-item burst (including TodoWrite #1 -> Read ->
+    //    TodoWrite #2 superseding TodoWrite #1 inline) into a single `each()` update.
+    let step1 = Rc::new(RefCell::new(None::<(usize, usize, bool, bool)>));
+    let step1_out = step1.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            TEST_STATE.with(|s| {
+                let guard = s.borrow();
+                let (_, live, _, batcher, each_runs) = guard.as_ref().expect("state");
+                each_runs.set(0);
+
+                batcher.push_user("Run plan".into());
+                batcher.push_tool(make_todo("todo_1", ToolStatus::Completed, "Step 1"));
+                batcher.push_tool(make_read("read_1"));
+                batcher.push_tool(make_todo("todo_2", ToolStatus::Completed, "Step 2"));
+                batcher.push_text("All done.".into());
+                batcher.flush_all();
+
+                let todo1_key = live.tool_calls.borrow().get("todo_1").expect("todo_1").key;
+                let todo2_key = live.tool_calls.borrow().get("todo_2").expect("todo_2").key;
+                *step1_out.borrow_mut() = Some((
+                    each_runs.get(),
+                    live.entries.with_untracked(Vec::len),
+                    live.superseded_todos.with_untracked(|set| set.contains(&todo1_key)),
+                    live.active_todo.get_untracked().map(|t| t.key) == Some(todo2_key),
+                ));
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .unwrap();
+    let _ = core.commit();
+    let (runs1, entries1, todo1_superseded, todo2_active) =
+        step1.borrow_mut().take().expect("step 1 ran");
+    assert_eq!(
+        runs1, 1,
+        "StreamBatcher::flush_all should coalesce a multi-item burst into one each() update"
+    );
+    assert_eq!(entries1, 3);
+    assert!(todo1_superseded);
+    assert!(todo2_active);
+
+    // 2. `StreamBatcher::step` coalesces consecutive immediate items (`User` + `Text` + `TurnDone`).
+    let step2 = Rc::new(RefCell::new(None::<(Option<u64>, usize, AgentStatus, usize)>));
+    let step2_out = step2.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 2,
+        run: RustCall::Op(Box::new(move |_| {
+            TEST_STATE.with(|s| {
+                let guard = s.borrow();
+                let (_, live, shell, batcher, each_runs) = guard.as_ref().expect("state");
+                each_runs.set(0);
+
+                batcher.push_user("Next".into());
+                batcher.push_text("Reply".into());
+                batcher.push_turn_done(Some("end_turn".into()), None);
+                let wait = batcher.step(nsh_core::time::unix_ms() + 10_000.0);
+                *step2_out.borrow_mut() = Some((
+                    wait,
+                    each_runs.get(),
+                    live.status.get_untracked(),
+                    live.entries.with_untracked(Vec::len),
+                ));
+
+                // Arm `spawn_event_loop` for step 3.
+                each_runs.set(0);
+                let rx = TEST_RX.with(|slot| slot.borrow_mut().take().expect("rx"));
+                spawn_event_loop(*shell, TAB_ID, live.clone(), 1, rx);
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .unwrap();
+    let _ = core.commit();
+    let (wait2, runs2, status2, entries2) = step2.borrow_mut().take().expect("step 2 ran");
+    assert_eq!(wait2, None);
+    assert_eq!(
+        runs2, 1,
+        "StreamBatcher::step should coalesce consecutive items into one each() update"
+    );
+    assert_eq!(status2, AgentStatus::Idle);
+    assert_eq!(entries2, 5);
+
+    // 3. `spawn_event_loop` coalesces a burst drained via `try_recv()` (add -> keep -> supersede
+    //    + `Ready` flush) into a single `each()` update before `drain_views()`.
+    tx.try_send(AcpEvent::ToolCall(make_todo("todo_3", ToolStatus::Completed, "Step 3"))).unwrap();
+    tx.try_send(AcpEvent::ToolCall(make_read("read_2"))).unwrap();
+    tx.try_send(AcpEvent::ToolCall(make_todo("todo_4", ToolStatus::Completed, "Step 4"))).unwrap();
+    tx.try_send(AcpEvent::Ready {
+        agent_name: Some("Agent".into()),
+        session_id: "sess_1".into(),
+        model: None,
+        models: None,
+        modes: None,
+    })
+    .unwrap();
+    drop(tx);
+    core.run_component_tasks();
+    let _ = core.commit();
+
+    let step3 = Rc::new(RefCell::new(None::<(usize, bool, bool)>));
+    let step3_out = step3.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 3,
+        run: RustCall::Op(Box::new(move |_| {
+            TEST_STATE.with(|s| {
+                let (owner, live, _, _, each_runs) = s.borrow_mut().take().expect("state");
+                let todo3_key = live.tool_calls.borrow().get("todo_3").expect("todo_3").key;
+                let todo4_key = live.tool_calls.borrow().get("todo_4").expect("todo_4").key;
+                *step3_out.borrow_mut() = Some((
+                    each_runs.get(),
+                    live.superseded_todos.with_untracked(|set| set.contains(&todo3_key)),
+                    live.active_todo.get_untracked().map(|t| t.key) == Some(todo4_key),
+                ));
+                close(TAB_ID);
+                owner.dispose();
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .unwrap();
+    let (runs3, todo3_superseded, todo4_active) =
+        step3.borrow_mut().take().expect("step 3 ran");
+    assert_eq!(
+        runs3, 1,
+        "spawn_event_loop should coalesce a drained try_recv() burst into one each() update"
+    );
+    assert!(todo3_superseded);
+    assert!(todo4_active);
 }
