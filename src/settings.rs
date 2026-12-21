@@ -165,6 +165,15 @@ impl Settings {
         self.group_ids.remove(name);
     }
 
+    /// Removes group `name` and drops any tabs in `drop_paths` belonging to it
+    /// (e.g. its worktrees); remaining tabs stay, ungrouped, and its home
+    /// leaves the strip.
+    pub fn remove_group_dropping(&mut self, name: &str, drop_paths: &[String]) {
+        self.tabs.retain(|t| !(t.group.as_deref() == Some(name) && drop_paths.contains(&t.path)));
+        self.pinned.retain(|t| !(t.group.as_deref() == Some(name) && drop_paths.contains(&t.path)));
+        self.remove_group(name);
+    }
+
     /// Configured remote machines saved under `settings.extra["remotes"]`.
     pub fn remotes(&self) -> Vec<RemoteMachine> {
         self.extra
@@ -356,6 +365,26 @@ mod tests {
         assert!(!s.assign_group_ids());
         assert_eq!(s.group_ids.keys().collect::<Vec<_>>(), ["h"]);
         assert_eq!(s.group_ids["h"], h);
+    }
+
+    #[test]
+    fn removing_a_group_dropping_worktrees_drops_only_matching_group_tabs() {
+        let json = r#"{"groups":["g","h"],"tabs":[
+            {"name":"home","path":"/w/home","group":"g","hidden":true,"home":true},
+            {"name":"wt1","path":"/w/wt1","group":"g"},
+            {"name":"main","path":"/w/main","group":"g"},
+            {"name":"other","path":"/w/other","group":"h"}],
+            "pinned":[
+                {"name":"pwt","path":"/w/pwt","group":"g"},
+                {"name":"pmain","path":"/w/pmain","group":"g"}]}"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        s.assign_group_ids();
+        s.remove_group_dropping("g", &["/w/wt1".into(), "/w/pwt".into(), "/w/other".into()]);
+        assert_eq!(s.groups, ["h"]);
+        let tabs: Vec<(&str, Option<&str>)> =
+            s.tabs.iter().chain(&s.pinned).map(|t| (t.path.as_str(), t.group.as_deref())).collect();
+        assert_eq!(tabs, [("/w/main", None), ("/w/other", Some("h")), ("/w/pmain", None)]);
+        assert_eq!(s.group_ids.keys().collect::<Vec<_>>(), ["h"]);
     }
 
     #[test]

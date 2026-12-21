@@ -1370,36 +1370,199 @@ fn remove_group_hint(tabs: usize, has_home: bool, memories: usize, notes: usize)
     if parts.is_empty() { "It has no tabs, notes or memories".to_owned() } else { format!("Remove it, {}", parts.join(", ")) }
 }
 
-/// Asks, then removes group `name`: its tabs stay, ungrouped; its home
-/// leaves the strip with the group session's prompt (its worktree stays on
-/// disk); its memories and group notes are deleted.
+fn remove_group_worktrees_hint(
+    worktree_tabs: usize,
+    other_tabs: usize,
+    home_is_worktree: bool,
+    has_non_worktree_home: bool,
+    memories: usize,
+    notes: usize,
+) -> String {
+    let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let mut parts = Vec::new();
+    let total_worktrees = worktree_tabs + usize::from(home_is_worktree);
+    if worktree_tabs == 0 && home_is_worktree {
+        parts.push("close & delete its home worktree & branch".to_owned());
+    } else if total_worktrees == 1 {
+        parts.push("close & delete its 1 worktree & branch".to_owned());
+    } else if total_worktrees > 1 {
+        parts.push(format!("close & delete its {total_worktrees} worktrees & branches"));
+    }
+    if other_tabs > 0 {
+        parts.push(format!("ungroup its {}", count(other_tabs, "other tab", "other tabs")));
+    }
+    if has_non_worktree_home {
+        parts.push("close its home".to_owned());
+    }
+    match (memories > 0, notes > 0) {
+        (true, true) => parts.push(format!("delete its {} and {}", count(memories, "memory", "memories"), count(notes, "note", "notes"))),
+        (true, false) => parts.push(format!("delete its {}", count(memories, "memory", "memories"))),
+        (false, true) => parts.push(format!("delete its {}", count(notes, "note", "notes"))),
+        (false, false) => {}
+    }
+    format!("Remove it, {}", parts.join(", "))
+}
+
+#[derive(Clone)]
+struct WorktreeTarget {
+    tab: Tab,
+    pinned: bool,
+}
+
+fn is_worktree_hint(statuses: &HashMap<String, git::BranchStatus>, path: &str) -> bool {
+    statuses.get(path).map(|s| s.worktree).unwrap_or_else(|| Path::new(path).join(".git").is_file())
+}
+
+fn is_same_or_inside(dir: &str, root: &str) -> bool {
+    let dir = crate::settings::normalize_tab_path(dir);
+    let root = crate::settings::normalize_tab_path(root);
+    dir == root || dir.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Removes a linked git worktree and its checked-out branch (if any).
+/// Returns `Ok(true)` if the worktree was deleted (or already absent),
+/// `Ok(false)` if `path` is not a linked worktree, or `Err` on git failure.
+fn delete_worktree(path: &str) -> git::Result<bool> {
+    if !Path::new(path).exists() {
+        return Ok(true);
+    }
+    let Ok(ctx) = git::worktree_context(path) else {
+        return Ok(false);
+    };
+    if !ctx.is_worktree {
+        return Ok(false);
+    }
+    let branch = git::show_current_branch(path)?;
+    if branch.is_empty() {
+        if git::git(&["worktree", "remove", "--force", path], &ctx.main_repo_path).is_err() {
+            git::git(&["worktree", "prune"], &ctx.main_repo_path)?;
+        }
+        Ok(true)
+    } else {
+        git::delete_worktree_and_branch(&ctx.main_repo_path, path, &branch)?;
+        Ok(true)
+    }
+}
+
+/// Asks, then removes group `name`: optionally closing its worktree tabs and
+/// deleting all worktrees (including its home) and branches within the group,
+/// or only removing the group so its tabs stay ungrouped and worktrees stay on
+/// disk. Its memories and group notes are deleted either way.
 fn request_remove_group(hub: Hub, name: String) {
     let shell = hub.shell;
-    let (home, mem_dir, notes_dir, tabs) = shell.settings.with_untracked(|s| {
-        let tabs = s.tabs.iter().chain(&s.pinned).filter(|t| !t.home && t.group.as_deref() == Some(name.as_str())).count();
-        (group_home(s, &name).map(|t| t.path.clone()), notes::memories_dir(s, &name), notes::group_notes_dir(s, &name), tabs)
+    let statuses = shell.statuses.get_untracked();
+    let (home, mem_dir, notes_dir, tabs, worktree_targets, worktree_tabs, home_is_worktree) = shell.settings.with_untracked(|s| {
+        let home_tab = group_home(s, &name).cloned();
+        let home_is_worktree = home_tab.as_ref().is_some_and(|h| is_worktree_hint(&statuses, &h.path));
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        let mut tabs = 0usize;
+        let mut worktree_tabs = 0usize;
+        for (tab, pinned) in s.tabs.iter().map(|t| (t, false)).chain(s.pinned.iter().map(|t| (t, true))) {
+            if tab.home || tab.group.as_deref() != Some(name.as_str()) {
+                continue;
+            }
+            tabs += 1;
+            if is_worktree_hint(&statuses, &tab.path) {
+                worktree_tabs += 1;
+                if seen.insert(tab.path.clone()) {
+                    targets.push(WorktreeTarget { tab: tab.clone(), pinned });
+                }
+            }
+        }
+        if let Some(h) = &home_tab
+            && home_is_worktree
+            && seen.insert(h.path.clone())
+        {
+            targets.push(WorktreeTarget { tab: h.clone(), pinned: false });
+        }
+        (
+            home_tab.map(|t| t.path),
+            notes::memories_dir(s, &name),
+            notes::group_notes_dir(s, &name),
+            tabs,
+            targets,
+            worktree_tabs,
+            home_is_worktree,
+        )
     });
     let memories = mem_dir.as_deref().map_or(0, |d| notes::md_files(d).len());
     let group_notes = notes_dir.as_deref().map_or(0, |d| notes::md_files(d).len());
     let hint = remove_group_hint(tabs, home.is_some(), memories, group_notes);
+    let has_worktrees = !worktree_targets.is_empty();
     let option = |key: &str, label: &str, hint: &str, tone: &str| ChoiceOption {
         key: key.into(),
         label: label.into(),
         hint: Some(hint.into()),
         tone: Some(tone.into()),
     };
-    hub.ask_choice(
-        "Remove group".into(),
-        Some(name.clone()),
+    let options = if has_worktrees {
+        let worktrees_hint = remove_group_worktrees_hint(
+            worktree_tabs,
+            tabs.saturating_sub(worktree_tabs),
+            home_is_worktree,
+            home.is_some() && !home_is_worktree,
+            memories,
+            group_notes,
+        );
+        vec![
+            option("a", "Remove group & worktrees", &worktrees_hint, "var(--theme-error)"),
+            option("s", "Remove group", &hint, "var(--theme-accent)"),
+            option("d", "Cancel", "Keep the group", "var(--theme-fg-muted)"),
+        ]
+    } else {
         vec![
             option("a", "Remove group", &hint, "var(--theme-error)"),
             option("d", "Cancel", "Keep the group", "var(--theme-fg-muted)"),
-        ],
+        ]
+    };
+    hub.ask_choice(
+        "Remove group".into(),
+        Some(name.clone()),
+        options,
         move |key| {
-            if key.as_deref() != Some("a") {
-                return;
+            let delete_worktrees = match (has_worktrees, key.as_deref()) {
+                (true, Some("a")) => true,
+                (true, Some("s")) | (false, Some("a")) => false,
+                _ => return,
+            };
+            let mut to_delete = Vec::new();
+            if delete_worktrees {
+                let mut new_dir = None;
+                shell.update_settings(|s| {
+                    to_delete = worktree_targets
+                        .iter()
+                        .filter(|wt| {
+                            let list = if wt.pinned { &s.pinned } else { &s.tabs };
+                            list.iter().any(|t| t.path == wt.tab.path && t.group.as_deref() == Some(name.as_str()))
+                        })
+                        .cloned()
+                        .collect();
+                    let drop_paths: Vec<String> = to_delete.iter().map(|wt| wt.tab.path.clone()).collect();
+                    s.remove_group_dropping(&name, &drop_paths);
+                    if drop_paths.iter().any(|p| is_same_or_inside(&s.directory, p)) {
+                        let fallback = workspace::flat_visible(s)
+                            .first()
+                            .map(|t| t.path.clone())
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or_else(|| s.home.clone());
+                        if !fallback.is_empty() && fallback != s.directory {
+                            s.directory = fallback.clone();
+                            new_dir = Some(fallback);
+                        }
+                    }
+                });
+                if let Some(dir) = new_dir {
+                    shell.refresh_status(dir);
+                }
+                for wt in &to_delete {
+                    for id in shell.tabs_of(&wt.tab.path) {
+                        shell.close_tab(id);
+                    }
+                }
+            } else {
+                shell.update_settings(|s| s.remove_group(&name));
             }
-            shell.update_settings(|s| s.remove_group(&name));
             if let Some(home) = home {
                 group_memory::clear_home(&home);
             }
@@ -1410,6 +1573,48 @@ fn request_remove_group(hub: Hub, name: String) {
                 eprintln!("rivet: group {name}: notes and memories not deleted: {e}");
             }
             notes::refresh();
+            if !to_delete.is_empty() {
+                let group_name = name.clone();
+                spawn(async move {
+                    let paths: Vec<String> = to_delete.iter().map(|wt| wt.tab.path.clone()).collect();
+                    let outcomes = git::off_thread(move || {
+                        paths.into_iter().map(|p| {
+                            let res = delete_worktree(&p);
+                            (p, res)
+                        }).collect::<Vec<_>>()
+                    })
+                    .await;
+                    let mut restore = Vec::new();
+                    for (wt, (path, outcome)) in to_delete.into_iter().zip(outcomes) {
+                        match outcome {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                if !wt.tab.home {
+                                    restore.push(wt);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("rivet: remove group {group_name}: worktree delete failed for {path}: {e}");
+                                if !wt.tab.home {
+                                    restore.push(wt);
+                                }
+                            }
+                        }
+                        shell.refresh_status(path);
+                    }
+                    if !restore.is_empty() {
+                        shell.update_settings(|s| {
+                            for mut wt in restore {
+                                wt.tab.group = None;
+                                let list = if wt.pinned { &mut s.pinned } else { &mut s.tabs };
+                                if !list.iter().any(|t| t.path == wt.tab.path) {
+                                    list.push(wt.tab);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
         },
     );
 }
@@ -1706,6 +1911,74 @@ mod tests {
         assert_eq!(remove_group_hint(2, false, 1, 0), "Remove it, ungroup its 2 tabs, delete its 1 memory");
         assert_eq!(remove_group_hint(0, true, 0, 2), "Remove it, close its home (the worktree stays), delete its 2 notes");
         assert_eq!(remove_group_hint(1, false, 3, 1), "Remove it, ungroup its 1 tab, delete its 3 memories and 1 note");
+    }
+
+    #[test]
+    fn remove_group_worktrees_hint_covers_worktrees_home_other_tabs_and_notes() {
+        assert_eq!(
+            remove_group_worktrees_hint(1, 0, false, false, 0, 0),
+            "Remove it, close & delete its 1 worktree & branch"
+        );
+        assert_eq!(
+            remove_group_worktrees_hint(0, 0, true, false, 0, 2),
+            "Remove it, close & delete its home worktree & branch, delete its 2 notes"
+        );
+        assert_eq!(
+            remove_group_worktrees_hint(2, 1, true, false, 1, 2),
+            "Remove it, close & delete its 3 worktrees & branches, ungroup its 1 other tab, delete its 1 memory and 2 notes"
+        );
+        assert_eq!(
+            remove_group_worktrees_hint(2, 2, false, true, 0, 0),
+            "Remove it, close & delete its 2 worktrees & branches, ungroup its 2 other tabs, close its home"
+        );
+    }
+
+    #[test]
+    fn is_same_or_inside_checks_path_boundaries() {
+        assert!(is_same_or_inside("/w/wt", "/w/wt"));
+        assert!(is_same_or_inside("/w/wt/", "/w/wt"));
+        assert!(is_same_or_inside("/w/wt/src/lib.rs", "/w/wt"));
+        assert!(!is_same_or_inside("/w/wt2", "/w/wt"));
+        assert!(!is_same_or_inside("/w", "/w/wt"));
+    }
+
+    #[test]
+    fn delete_worktree_removes_linked_worktrees_and_preserves_main_repo() {
+        let base = std::env::temp_dir().join(format!("rivet-remove-group-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main_repo = base.join("repo");
+        let wt_branch = base.join("wt-feat");
+        let wt_detached = base.join("wt-detached");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        let main = main_repo.to_str().unwrap();
+
+        git::git(&["init", "-b", "main"], main).unwrap();
+        git::git(&["config", "user.email", "test@example.com"], main).unwrap();
+        git::git(&["config", "user.name", "Test"], main).unwrap();
+        std::fs::write(main_repo.join("README.md"), "hi\n").unwrap();
+        git::git(&["add", "README.md"], main).unwrap();
+        git::git(&["commit", "-m", "init"], main).unwrap();
+
+        git::git(&["worktree", "add", "-b", "feat", wt_branch.to_str().unwrap()], main).unwrap();
+        git::git(&["worktree", "add", "--detach", wt_detached.to_str().unwrap()], main).unwrap();
+
+        // Main checkout must never be deleted.
+        assert_eq!(delete_worktree(main), Ok(false));
+        assert!(main_repo.is_dir());
+
+        // Branch worktree is removed along with its branch.
+        assert_eq!(delete_worktree(wt_branch.to_str().unwrap()), Ok(true));
+        assert!(!wt_branch.exists());
+        assert!(!git::branches(main).unwrap().iter().any(|b| b == "feat"));
+
+        // Detached-HEAD worktree is also removed cleanly.
+        assert_eq!(delete_worktree(wt_detached.to_str().unwrap()), Ok(true));
+        assert!(!wt_detached.exists());
+
+        // Already-missing path returns Ok(true).
+        assert_eq!(delete_worktree(wt_branch.to_str().unwrap()), Ok(true));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
