@@ -1510,8 +1510,6 @@ pub(super) fn finish_assistant(live: &LiveAgent) {
         }
         Some(EntryKind::Thought {
             streaming,
-            expanded,
-            user_toggled,
             started_at_ms,
             duration_ms,
             ..
@@ -1524,9 +1522,6 @@ pub(super) fn finish_assistant(live: &LiveAgent) {
                 if elapsed >= 100 {
                     duration_ms.set(Some(elapsed));
                 }
-            }
-            if !user_toggled.get_untracked() && expanded.get_untracked() {
-                expanded.set(false);
             }
         }
         _ => {}
@@ -1592,9 +1587,9 @@ pub(super) fn append_thought(live: &LiveAgent, chunk: String) {
     } else {
         finish_assistant(live);
         let started_at_ms = nsh_core::time::unix_ms();
-        let (text, streaming, expanded, user_toggled, duration_ms) = live
+        let (text, streaming, expanded, duration_ms) = live
             .owner
-            .run(|| (signal(chunk), signal(true), signal(true), signal(false), signal(None)));
+            .run(|| (signal(chunk), signal(true), signal(true), signal(None)));
         live.entries.update(|list| {
             list.push(ThreadEntry {
                 key: next_key(),
@@ -1602,7 +1597,6 @@ pub(super) fn append_thought(live: &LiveAgent, chunk: String) {
                     text,
                     streaming,
                     expanded,
-                    user_toggled,
                     started_at_ms,
                     duration_ms,
                 },

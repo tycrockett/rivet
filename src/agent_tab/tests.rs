@@ -1508,7 +1508,7 @@ fn thread_entries_survive_view_unmount_and_remount_across_workspace_switches() {
                     EntryKind::Thought { text, streaming, expanded, .. } => {
                         assert_eq!(text.get(), "thinking...");
                         assert!(!streaming.get());
-                        assert!(!expanded.get(), "settled thought should auto-collapse by default");
+                        assert!(expanded.get(), "settled thought should remain open by default");
                     }
                     _ => panic!("expected second entry to be thought"),
                 }
@@ -8431,7 +8431,6 @@ fn transcript_search_matches_all_entry_kinds_builds_tick_outline_and_expands_tho
         run: RustCall::Op(Box::new(|_| {
             let (owner, entries_sig) = create_root(|| {
                 let thought_expanded = signal(false);
-                let thought_toggled = signal(false);
                 let tool = ToolSignals {
                     key: 99,
                     title: signal("Edit src/search.rs".into()),
@@ -8460,7 +8459,6 @@ fn transcript_search_matches_all_entry_kinds_builds_tick_outline_and_expands_tho
                             text: signal("Hidden NEEDLE inside thought".into()),
                             streaming: signal(false),
                             expanded: thought_expanded,
-                            user_toggled: thought_toggled,
                             started_at_ms: 0.0,
                             duration_ms: signal(Some(1200)),
                         },
@@ -8511,9 +8509,8 @@ fn transcript_search_matches_all_entry_kinds_builds_tick_outline_and_expands_tho
             // Jumping to a collapsed thought match auto-expands it.
             expand_thought_if_matched(entries_sig, 11);
             entries_sig.with_untracked(|list| match list[1].kind {
-                EntryKind::Thought { expanded, user_toggled, .. } => {
+                EntryKind::Thought { expanded, .. } => {
                     assert!(expanded.get_untracked());
-                    assert!(user_toggled.get_untracked());
                 }
                 _ => panic!("expected Thought"),
             });

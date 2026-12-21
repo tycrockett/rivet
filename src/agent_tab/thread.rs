@@ -1049,14 +1049,13 @@ pub(super) fn entry_row(
                 .into_element()
         }
 
-        // Thinking card: dark borderless card that collapses automatically once
-        // streaming settles (`▸ Thought · 4.2s`) and toggles on click with no
+        // Thinking card: dark borderless card that remains open by default once
+        // streaming settles (`▾ Thought · 4.2s`) and toggles on click with no
         // extra UI chrome outside the card itself.
         EntryKind::Thought {
             text: body,
             streaming,
             expanded,
-            user_toggled,
             duration_ms,
             ..
         } => {
@@ -1079,7 +1078,6 @@ pub(super) fn entry_row(
                         .items_center()
                         .cursor_pointer()
                         .on_press(move || {
-                            user_toggled.set(true);
                             expanded.update(|v| *v = !*v);
                         })
                         .child(

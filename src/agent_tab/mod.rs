@@ -234,7 +234,6 @@ enum EntryKind {
         text: Signal<String>,
         streaming: Signal<bool>,
         expanded: Signal<bool>,
-        user_toggled: Signal<bool>,
         started_at_ms: f64,
         duration_ms: Signal<Option<u64>>,
     },

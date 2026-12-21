@@ -159,9 +159,8 @@ pub(super) fn build_turn_outline(entries: &[ThreadEntry], matches: &[SearchMatch
 pub(super) fn expand_thought_if_matched(entries: Signal<Vec<ThreadEntry>>, entry_key: u64) {
     entries.with_untracked(|list| {
         if let Some(entry) = list.iter().find(|e| e.key == entry_key) {
-            if let EntryKind::Thought { expanded, user_toggled, .. } = entry.kind {
+            if let EntryKind::Thought { expanded, .. } = entry.kind {
                 if !expanded.get_untracked() {
-                    user_toggled.set(true);
                     expanded.set(true);
                 }
             }
