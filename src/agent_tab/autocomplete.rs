@@ -17,7 +17,7 @@ pub(super) fn rivet_commands(in_walk: bool) -> Vec<SlashCommand> {
             "Park an item for later, or walk a list one item at a time",
             Some("[description | list | plan | clear | resume]"),
         ),
-        cmd("mcp", "Manage, authenticate, and reconnect MCP servers", None),
+        cmd("mcp", "Install, authenticate, toggle, and reconnect MCP servers", None),
         cmd("reload", "Restart session to reload MCP servers and agent config", None),
         cmd("resume", "Pick a saved session in this directory to resume", None),
         cmd("continue", "Resume the most recent other session in this directory", None),

@@ -695,10 +695,14 @@ pub(crate) fn run_native_oauth_flow(
     let (listener, callback_path, redirect_uri) = bind_callback_listener(oauth)?;
 
     let existing = read_stored_state(&token_path_in(dir, server_url, oauth));
+    let static_redirect = oauth.callback_port.is_some() || oauth.redirect_uri.is_some();
     let (client_id, client_secret) = if let Some(id) = oauth.client_id.clone() {
         (id, oauth.client_secret.clone())
-    } else if let Some(stored) = existing.as_ref().and_then(|s| s.client_id.clone()) {
-        (stored, existing.and_then(|s| s.client_secret))
+    } else if (static_redirect || discovered.registration_endpoint.is_none())
+        && existing.as_ref().and_then(|s| s.client_id.as_ref()).is_some()
+    {
+        let stored = existing.unwrap();
+        (stored.client_id.unwrap(), stored.client_secret)
     } else if let Some(reg_ep) = discovered.registration_endpoint.as_deref() {
         register_dynamic_client(reg_ep, &redirect_uri)?
     } else {
@@ -932,6 +936,58 @@ fn discover_oauth(server_url: &str, oauth: &McpOAuthConfig) -> Result<Discovered
         resource: resource_indicator.or_else(|| Some(server_url.to_owned())),
         scopes_supported,
     })
+}
+
+/// Lightweight non-interactive check (run off-thread) that returns `true` when
+/// an HTTP/SSE MCP server advertises OAuth via Protected Resource Metadata
+/// (RFC 9728) or an HTTP 401 `WWW-Authenticate: Bearer` challenge.
+pub fn probe_requires_oauth(server_url: &str) -> bool {
+    let Some((origin, path)) = split_origin_and_path(server_url) else {
+        return false;
+    };
+    let timeout = Duration::from_secs(3);
+    let trimmed_path = path.trim_end_matches('/');
+    let mut prm_urls = Vec::new();
+    if !trimmed_path.is_empty() && trimmed_path != "/" {
+        prm_urls.push(format!("{origin}/.well-known/oauth-protected-resource{trimmed_path}"));
+    }
+    prm_urls.push(format!("{origin}/.well-known/oauth-protected-resource"));
+    for prm_url in prm_urls {
+        if let Ok(resp) = http_request("GET", &prm_url, &[("Accept", "application/json")], None, timeout) {
+            if (200..300).contains(&resp.status) {
+                if let Ok(meta) = serde_json::from_slice::<Value>(&resp.body) {
+                    if meta
+                        .get("authorization_servers")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let probe_body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"rivet-probe","version":"0.1.0"}}}"#;
+    if let Ok(resp) = http_request(
+        "POST",
+        server_url,
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+        ],
+        Some(probe_body),
+        timeout,
+    ) {
+        if resp.status == 401 {
+            if resp
+                .header("www-authenticate")
+                .is_some_and(|h| h.to_ascii_lowercase().contains("bearer"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn register_dynamic_client(registration_endpoint: &str, redirect_uri: &str) -> Result<(String, Option<String>), String> {

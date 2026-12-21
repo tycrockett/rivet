@@ -14,7 +14,7 @@ use std::{
 };
 
 use nsh_core::prelude::*;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::{
     acp::{McpServerConfig, harness_key},
@@ -457,13 +457,28 @@ pub fn split_command(input: &str) -> Vec<String> {
     out
 }
 
-/// Quick-adds or replaces a server in `mcp.json` from a name and either an
-/// HTTP/HTTPS URL or a stdio command line (e.g. `npx -y @upstash/context7-mcp`).
-pub fn add_quick(name: &str, target: &str) -> Result<(), String> {
-    add_quick_at(&path(), name, target)
+/// Options when installing or updating an MCP server in `mcp.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddMcpServerOptions {
+    pub oauth: bool,
+    pub sse: bool,
+    pub headers: Vec<(String, String)>,
+    pub env: Vec<(String, String)>,
+    pub harnesses: Vec<String>,
 }
 
-fn add_quick_at(config_path: &Path, name: &str, target: &str) -> Result<(), String> {
+/// Installs or replaces an MCP server in `mcp.json` with optional OAuth, SSE,
+/// headers, env vars, and harness restrictions, returning the parsed entry.
+pub fn add_server(name: &str, target: &str, opts: &AddMcpServerOptions) -> Result<ConfiguredMcpServer, String> {
+    add_server_at(&path(), name, target, opts)
+}
+
+pub(crate) fn add_server_at(
+    config_path: &Path,
+    name: &str,
+    target: &str,
+    opts: &AddMcpServerOptions,
+) -> Result<ConfiguredMcpServer, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Server name is required".into());
@@ -475,26 +490,137 @@ fn add_quick_at(config_path: &Path, name: &str, target: &str) -> Result<(), Stri
     if target.is_empty() {
         return Err("Command or URL is required".into());
     }
-    let entry = if target.starts_with("http://") || target.starts_with("https://") {
-        json!({
-            "type": "http",
-            "url": target,
-        })
+    let mut obj = Map::new();
+    if target.starts_with("http://") || target.starts_with("https://") {
+        obj.insert("type".into(), Value::String(if opts.sse { "sse" } else { "http" }.into()));
+        obj.insert("url".into(), Value::String(target.to_owned()));
+        if !opts.headers.is_empty() {
+            let mut hmap = Map::new();
+            for (k, v) in &opts.headers {
+                let key = k.trim();
+                if !key.is_empty() {
+                    hmap.insert(key.to_owned(), Value::String(v.clone()));
+                }
+            }
+            if !hmap.is_empty() {
+                obj.insert("headers".into(), Value::Object(hmap));
+            }
+        }
+        if opts.oauth {
+            obj.insert("oauth".into(), Value::Bool(true));
+        }
     } else {
         let parts = split_command(target);
         let Some((cmd, args)) = parts.split_first() else {
             return Err("Command is empty".into());
         };
-        if args.is_empty() {
-            json!({ "command": cmd })
-        } else {
-            json!({ "command": cmd, "args": args })
+        obj.insert("command".into(), Value::String(cmd.clone()));
+        if !args.is_empty() {
+            obj.insert(
+                "args".into(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
         }
-    };
+        if !opts.env.is_empty() {
+            let mut emap = Map::new();
+            for (k, v) in &opts.env {
+                let key = k.trim();
+                if !key.is_empty() {
+                    emap.insert(key.to_owned(), Value::String(v.clone()));
+                }
+            }
+            if !emap.is_empty() {
+                obj.insert("env".into(), Value::Object(emap));
+            }
+        }
+    }
+    let harnesses: Vec<Value> = opts
+        .harnesses
+        .iter()
+        .map(|h| harness_key(h))
+        .filter(|h| !h.is_empty())
+        .map(Value::String)
+        .collect();
+    if !harnesses.is_empty() {
+        obj.insert("harnesses".into(), Value::Array(harnesses));
+    }
+
+    let val = Value::Object(obj);
+    let parsed = parse_entry(name, &val).ok_or_else(|| "Invalid MCP server configuration".to_owned())?;
     update_servers(config_path, |map| {
-        map.insert(name.to_owned(), entry);
+        map.insert(name.to_owned(), val);
+        Ok(())
+    })?;
+    Ok(parsed)
+}
+
+/// Quick-adds or replaces a server in `mcp.json` from a name and either an
+/// HTTP/HTTPS URL or a stdio command line (e.g. `npx -y @upstash/context7-mcp`).
+pub fn add_quick(name: &str, target: &str) -> Result<(), String> {
+    add_quick_at(&path(), name, target)
+}
+
+fn add_quick_at(config_path: &Path, name: &str, target: &str) -> Result<(), String> {
+    add_server_at(config_path, name, target, &AddMcpServerOptions::default()).map(|_| ())
+}
+
+/// Enables or disables Rivet-managed OAuth (`"oauth": true`) on an HTTP/SSE
+/// server in `mcp.json` without discarding its other fields.
+pub fn set_oauth(name: &str, enabled: bool) -> Result<(), String> {
+    set_oauth_at(&path(), name, enabled)
+}
+
+pub(crate) fn set_oauth_at(config_path: &Path, name: &str, enabled: bool) -> Result<(), String> {
+    update_servers(config_path, |map| {
+        let Some(obj) = map.get_mut(name).and_then(Value::as_object_mut) else {
+            return Ok(());
+        };
+        if obj.get("url").and_then(Value::as_str).is_none() {
+            return Ok(());
+        }
+        if enabled {
+            // Preserve an explicit `"oauth": false` or object config if already set.
+            if !obj.contains_key("oauth") {
+                obj.insert("oauth".into(), Value::Bool(true));
+            }
+        } else {
+            obj.remove("oauth");
+        }
         Ok(())
     })
+}
+
+/// Silently refreshes the `Authorization: Bearer` header of a Rivet-managed
+/// HTTP/SSE OAuth server before passing it to an ACP agent on a background
+/// thread. Returns `None` if the token expired and silent refresh failed.
+pub(crate) fn refresh_http_bearer_if_oauth(mut server: McpServerConfig) -> Option<McpServerConfig> {
+    let (name, url, has_bearer) = match &server {
+        McpServerConfig::Http { name, url, headers } | McpServerConfig::Sse { name, url, headers } => (
+            name.clone(),
+            url.clone(),
+            headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+        ),
+        McpServerConfig::Stdio { .. } => return Some(server),
+    };
+    if name == "rivet" || !has_bearer {
+        return Some(server);
+    }
+    let Some(entry) = load_by_name_from(&path(), &name) else {
+        return Some(server);
+    };
+    if entry.oauth.is_none() {
+        return Some(server);
+    }
+    let entry_url = match &entry.config {
+        McpServerConfig::Http { url, .. } | McpServerConfig::Sse { url, .. } => url.as_str(),
+        McpServerConfig::Stdio { .. } => return Some(server),
+    };
+    if entry_url != url {
+        return Some(server);
+    }
+    let fresh = oauth::resolve_access_token_in(&oauth::auth_dir(), &entry)?;
+    inject_bearer_header(&mut server, &fresh);
+    Some(server)
 }
 
 /// Enables or disables a configured server in `mcp.json` without losing its
@@ -533,6 +659,7 @@ fn remove_at(config_path: &Path, name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn temp_config(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rivet-mcp-cfg-{label}-{}", std::process::id()));
@@ -754,5 +881,54 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root_dir);
+    }
+
+    #[test]
+    fn add_server_and_set_oauth_persist_options_and_preserve_explicit_false() {
+        let p = temp_config("add-server-opts");
+        let entry = add_server_at(
+            &p,
+            "benefits_internal",
+            "https://benefits-internal-mcp.example.com/mcp",
+            &AddMcpServerOptions {
+                oauth: true,
+                sse: false,
+                headers: vec![("X-Team".into(), "core".into())],
+                env: Vec::new(),
+                harnesses: vec!["omp".into(), "claude".into()],
+            },
+        )
+        .expect("add http oauth server");
+        assert!(entry.oauth.is_some());
+        assert_eq!(entry.harnesses, vec!["omp".to_owned(), "claude".to_owned()]);
+
+        let stdio = add_server_at(
+            &p,
+            "context7",
+            "npx -y @upstash/context7-mcp",
+            &AddMcpServerOptions {
+                env: vec![("API_KEY".into(), "abc".into())],
+                ..Default::default()
+            },
+        )
+        .expect("add stdio server");
+        assert!(stdio.oauth.is_none());
+
+        add_server_at(
+            &p,
+            "plain_http",
+            "https://docs.example.com/mcp",
+            &AddMcpServerOptions::default(),
+        )
+        .expect("add plain http");
+        set_oauth_at(&p, "plain_http", true).expect("enable oauth");
+        let reloaded = load_by_name_from(&p, "plain_http").expect("reloaded");
+        assert!(reloaded.oauth.is_some());
+
+        set_oauth_at(&p, "plain_http", false).expect("disable oauth");
+        let reloaded = load_by_name_from(&p, "plain_http").expect("reloaded");
+        assert!(reloaded.oauth.is_none());
+
+        let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 }

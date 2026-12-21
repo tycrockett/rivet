@@ -2152,9 +2152,10 @@ pub(super) const RELOADING_NOTICE: &str = "Reloading session…";
 pub(super) const RESUMING_NOTICE: &str = "Resuming session…";
 pub(super) const LOADING_SESSIONS_NOTICE: &str = "Loading sessions…";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SessionCommand {
     Mcp,
+    McpAction(McpChatCommand),
     Reload,
     Resume,
     Continue,
@@ -2167,17 +2168,28 @@ pub(super) fn strip_rivet_prefix(text: &str) -> Option<&str> {
     text.get(n..)
 }
 
-/// `@rivet/mcp`, `@rivet/reload`, `@rivet/resume`, or `@rivet/continue` alone on the line.
+/// `@rivet/mcp` (or `@rivet/mcp <add|remove|enable|disable|auth|signout|reconnect> ...`),
+/// `@rivet/reload`, `@rivet/resume`, or `@rivet/continue`.
 pub(super) fn parse_session_command(text: &str) -> Option<SessionCommand> {
-    let name = strip_rivet_prefix(text.trim())?;
+    let rest = strip_rivet_prefix(text.trim())?;
+    if rest.eq_ignore_ascii_case("mcp") {
+        return Some(SessionCommand::Mcp);
+    }
+    if let Some(after_mcp) = rest
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("mcp"))
+        .and_then(|_| rest.get(3..))
+        .filter(|tail| tail.starts_with(char::is_whitespace))
+    {
+        return parse_mcp_chat_command(after_mcp).map(SessionCommand::McpAction);
+    }
     [
-        ("mcp", SessionCommand::Mcp),
         ("reload", SessionCommand::Reload),
         ("resume", SessionCommand::Resume),
         ("continue", SessionCommand::Continue),
     ]
     .into_iter()
-    .find_map(|(n, cmd)| name.eq_ignore_ascii_case(n).then_some(cmd))
+    .find_map(|(n, cmd)| rest.eq_ignore_ascii_case(n).then_some(cmd))
 }
 
 pub(super) fn clear_transcript_for_reload(live: &LiveAgent) {
@@ -2536,6 +2548,9 @@ pub(super) fn try_handle_session_command(shell: Shell, id: u64, live: &LiveAgent
         SessionCommand::Mcp => {
             live.parked_overlay.set(Some(ParkedOverlay::Mcp));
         }
+        SessionCommand::McpAction(action) => {
+            execute_mcp_chat_command(shell, id, live, action);
+        }
         SessionCommand::Reload => reload_session(shell, id, live, None),
         SessionCommand::Resume => pick_session(shell, id, live, false),
         SessionCommand::Continue => pick_session(shell, id, live, true),
@@ -2554,6 +2569,12 @@ pub(super) fn try_handle_unknown_rivet_command(live: &LiveAgent, has_attachments
     let Some(word) = plain.split_whitespace().next().filter(|w| strip_rivet_prefix(w).is_some()) else {
         return false;
     };
+    if word.eq_ignore_ascii_case("@rivet/mcp") {
+        live.parked_overlay.set(Some(ParkedOverlay::Notice(
+            "Usage: @rivet/mcp [add <name> <url|cmd> [--oauth] | auth <name> | remove <name> | enable <name> | disable <name> | signout <name> | reconnect <name>]".into(),
+        )));
+        return true;
+    }
     let known = rivet_commands(live.parked_walk.with_untracked(Option::is_some))
         .iter()
         .map(|c| format!("{RIVET_COMMAND_PREFIX}{}", c.name))

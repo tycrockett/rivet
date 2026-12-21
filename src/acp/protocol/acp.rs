@@ -538,12 +538,18 @@ impl ReadState {
                 McpServerConfig::Stdio { .. } => Some(s.clone()),
                 McpServerConfig::Http { .. } => {
                     if self.supports_http_mcp {
-                        Some(s.clone())
+                        crate::mcp::config::refresh_http_bearer_if_oauth(s.clone())
                     } else {
                         crate::mcp::bridge::stdio_bridge_config(s)
                     }
                 }
-                McpServerConfig::Sse { .. } => self.supports_sse_mcp.then(|| s.clone()),
+                McpServerConfig::Sse { .. } => {
+                    if self.supports_sse_mcp {
+                        crate::mcp::config::refresh_http_bearer_if_oauth(s.clone())
+                    } else {
+                        None
+                    }
+                }
             })
             .collect()
     }

@@ -2104,6 +2104,13 @@ pub(super) fn parked_queue_header(
                     let filter_q = signal(String::new());
                     let cursor = signal(0_usize);
                     let reconnect_states: Signal<HashMap<String, McpReconnectState>> = signal(HashMap::new());
+                    let add_open = signal(false);
+                    let add_name = signal(String::new());
+                    let add_target = signal(String::new());
+                    let add_oauth = signal(false);
+                    let add_sse = signal(false);
+                    let add_err: Signal<Option<String>> = signal(None);
+                    let add_name_ref = element_ref();
                     let view_owner = Owner::current();
                     let iref = element_ref();
                     let cwd_focus = cwd.clone();
@@ -2171,6 +2178,9 @@ pub(super) fn parked_queue_header(
                         }
                         let load_d = load_down.clone();
                         on_key_with("down", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                            if add_open.get_untracked() {
+                                return;
+                            }
                             let q = filter_q.get_untracked();
                             let items = load_d();
                             let n = filter_mcp_items(&items, &q).len();
@@ -2180,6 +2190,9 @@ pub(super) fn parked_queue_header(
                         });
                         let load_u = load_up.clone();
                         on_key_with("up", KeyOptions { when: When::Always, repeat: true, ..Default::default() }, move |_| {
+                            if add_open.get_untracked() {
+                                return;
+                            }
                             let q = filter_q.get_untracked();
                             let items = load_u();
                             let n = filter_mcp_items(&items, &q).len();
@@ -2188,7 +2201,12 @@ pub(super) fn parked_queue_header(
                             }
                         });
                         on_key_with("escape", KeyOptions { when: When::Always, ..Default::default() }, move |_| {
-                            overlay_sig.set(None);
+                            if add_open.get_untracked() {
+                                add_open.set(false);
+                                add_err.set(None);
+                            } else {
+                                overlay_sig.set(None);
+                            }
                         });
                     });
 
@@ -2237,6 +2255,38 @@ pub(super) fn parked_queue_header(
                                                     .px(px(7.0))
                                                     .py(px(2.0))
                                                     .rounded(px(4.0))
+                                                    .bg(move || {
+                                                        if add_open.get() {
+                                                            rgba(0xffffff24)
+                                                        } else {
+                                                            rgba(0xffffff12)
+                                                        }
+                                                    })
+                                                    .hover(|s| s.bg(rgba(0xffffff2c)))
+                                                    .cursor_pointer()
+                                                    .on_press(move || {
+                                                        let next = !add_open.get_untracked();
+                                                        add_open.set(next);
+                                                        add_err.set(None);
+                                                        if next {
+                                                            spawn(async move {
+                                                                next_frame().await;
+                                                                add_name_ref.focus();
+                                                            });
+                                                        }
+                                                    })
+                                                    .child(
+                                                        text("+ Add")
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(FG)),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
                                                     .bg(if has_drift { rgba(0xffffff22) } else { rgba(0xffffff10) })
                                                     .hover(|s| s.bg(rgba(0xffffff2c)))
                                                     .cursor_pointer()
@@ -2275,6 +2325,217 @@ pub(super) fn parked_queue_header(
                                     ),
                             )
                         }))
+                        .child({
+                            let live_add = live.clone();
+                            let submit_add: Rc<dyn Fn()> = Rc::new(move || {
+                                let raw_target = add_target.get_untracked();
+                                let target = raw_target.trim();
+                                if target.is_empty() {
+                                    add_err.set(Some("Enter an HTTP/SSE URL or stdio command.".into()));
+                                    return;
+                                }
+                                let raw_name = add_name.get_untracked();
+                                let name = raw_name.trim();
+                                let resolved_name = if !name.is_empty() {
+                                    name.to_owned()
+                                } else if target.starts_with("http://") || target.starts_with("https://") {
+                                    match infer_mcp_name_from_url(target) {
+                                        Some(inferred) => inferred,
+                                        None => {
+                                            add_err.set(Some("Enter a server name.".into()));
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    add_err.set(Some("Enter a server name.".into()));
+                                    return;
+                                };
+                                let opts = crate::mcp::config::AddMcpServerOptions {
+                                    oauth: add_oauth.get_untracked(),
+                                    sse: add_sse.get_untracked(),
+                                    ..Default::default()
+                                };
+                                match install_mcp_from_chat(&live_add, &resolved_name, target, &opts) {
+                                    Ok(_) => {
+                                        add_name.set(String::new());
+                                        add_target.set(String::new());
+                                        add_oauth.set(false);
+                                        add_sse.set(false);
+                                        add_err.set(None);
+                                        add_open.set(false);
+                                        filter_q.set(String::new());
+                                    }
+                                    Err(err) => {
+                                        add_err.set(Some(err));
+                                    }
+                                }
+                            });
+                            dynamic(move || {
+                                if !add_open.get() {
+                                    return None;
+                                }
+                                let sub_name = submit_add.clone();
+                                let sub_target = submit_add.clone();
+                                let sub_btn = submit_add.clone();
+                                let is_http = add_target.with(|t| {
+                                    let s = t.trim();
+                                    s.is_empty() || s.starts_with("http://") || s.starts_with("https://")
+                                });
+                                let mut card = view()
+                                    .w_full()
+                                    .rounded(px(7.0))
+                                    .bg(rgba(0x00000044))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff1a))
+                                    .p(px(8.0))
+                                    .gap(px(6.0))
+                                    .child(
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                view()
+                                                    .w(px(145.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0x00000038))
+                                                    .border_1()
+                                                    .border_color(rgba(0xffffff14))
+                                                    .px(px(7.0))
+                                                    .py(px(4.0))
+                                                    .child(
+                                                        nsh_base::input()
+                                                            .element_ref(&add_name_ref)
+                                                            .w_full()
+                                                            .value(move || add_name.get())
+                                                            .placeholder("Name (auto for URL)")
+                                                            .font_family(terminals::font_family())
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(FG))
+                                                            .on_change(move |next: &str| {
+                                                                add_name.set(next.to_owned());
+                                                                add_err.set(None);
+                                                            })
+                                                            .on_submit(move |_: &str| sub_name()),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0x00000038))
+                                                    .border_1()
+                                                    .border_color(rgba(0xffffff14))
+                                                    .px(px(7.0))
+                                                    .py(px(4.0))
+                                                    .child(
+                                                        nsh_base::input()
+                                                            .w_full()
+                                                            .value(move || add_target.get())
+                                                            .placeholder("https://... or npx -y @pkg/mcp")
+                                                            .font_family(terminals::font_family())
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(FG))
+                                                            .on_change(move |next: &str| {
+                                                                add_target.set(next.to_owned());
+                                                                add_err.set(None);
+                                                            })
+                                                            .on_submit(move |_: &str| sub_target()),
+                                                    ),
+                                            ),
+                                    );
+
+                                let mut opts_left = view().flex_row().items_center().gap(px(6.0));
+                                if is_http {
+                                    let oauth_on = add_oauth.get();
+                                    let sse_on = add_sse.get();
+                                    opts_left = opts_left
+                                        .child(
+                                            view()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(if oauth_on { rgba(0xffffff24) } else { rgba(0xffffff0d) })
+                                                .hover(|s| s.bg(rgba(0xffffff28)))
+                                                .cursor_pointer()
+                                                .on_press(move || add_oauth.update(|v| *v = !*v))
+                                                .child(
+                                                    text(if oauth_on { "✓ OAuth" } else { "OAuth" })
+                                                        .text_size(px(10.0))
+                                                        .text_color(if oauth_on { rgb(FG) } else { muted() }),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(if sse_on { rgba(0xffffff24) } else { rgba(0xffffff0d) })
+                                                .hover(|s| s.bg(rgba(0xffffff28)))
+                                                .cursor_pointer()
+                                                .on_press(move || add_sse.update(|v| *v = !*v))
+                                                .child(
+                                                    text(if sse_on { "✓ SSE" } else { "SSE" })
+                                                        .text_size(px(10.0))
+                                                        .text_color(if sse_on { rgb(FG) } else { muted() }),
+                                                ),
+                                        );
+                                }
+
+                                let bar = view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(opts_left)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                text("Cancel")
+                                                    .text_size(px(10.0))
+                                                    .text_color(faint())
+                                                    .hover(|s| s.text_color(rgb(FG)))
+                                                    .cursor_pointer()
+                                                    .on_press(move || {
+                                                        add_open.set(false);
+                                                        add_err.set(None);
+                                                    }),
+                                            )
+                                            .child(
+                                                view()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(rgba(0xffffff20))
+                                                    .hover(|s| s.bg(rgba(0xffffff30)))
+                                                    .cursor_pointer()
+                                                    .on_press(move || sub_btn())
+                                                    .child(
+                                                        text("Install")
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(FG)),
+                                                    ),
+                                            ),
+                                    );
+                                card = card.child(bar);
+                                if let Some(err) = add_err.get() {
+                                    card = card.child(
+                                        text(err)
+                                            .text_size(px(10.0))
+                                            .text_color(error_tone()),
+                                    );
+                                }
+                                Some(card)
+                            })
+                        })
                         .child(
                             view()
                                 .w_full()
@@ -2363,6 +2624,8 @@ pub(super) fn parked_queue_header(
                                     let name_reconnect = item.name.clone();
                                     let entry_for_auth = item.entry.clone();
                                     let entry_for_signout = item.entry.clone();
+                                    let entry_for_remove = item.entry.clone();
+                                    let name_remove = item.name.clone();
                                     let builtin = item.builtin;
                                     let enabled = item.enabled;
                                     let matches_harness = item.matches_harness;
@@ -2654,6 +2917,22 @@ pub(super) fn parked_queue_header(
                                             );
                                         }
                                     }
+                                    if !builtin {
+                                        actions = actions.child(
+                                            text("×")
+                                                .px(px(3.0))
+                                                .text_size(px(11.5))
+                                                .text_color(faint())
+                                                .hover(|s| s.text_color(error_tone()))
+                                                .cursor_pointer()
+                                                .on_press_down(move || {
+                                                    if let Some(entry) = &entry_for_remove {
+                                                        crate::mcp::oauth::sign_out(entry);
+                                                    }
+                                                    let _ = crate::mcp::config::remove(&name_remove);
+                                                }),
+                                        );
+                                    }
 
                                     let row = view()
                                         .w_full()
@@ -2676,6 +2955,142 @@ pub(super) fn parked_queue_header(
                                         .child(actions);
                                     col = col.child(row);
                                 }
+                                // Also surface any harness-owned MCP servers currently failing auth
+                                // in this session so they can be reauthorized from `@rivet/mcp`.
+                                let is_remote_list = crate::acpd::is_remote_workspace_key(&live_list.cwd);
+                                let pending_harness_auth = live_list.mcp_auth.pending.get();
+                                let in_flight_auth = live_list.mcp_auth.in_flight.get();
+                                let awaiting_reload_auth = live_list.mcp_auth.awaiting_reload.get();
+                                let cmds_list = live_list.commands.get();
+                                let harness_prog = shell
+                                    .agent(id)
+                                    .map(|a| a.program)
+                                    .filter(|p| !p.trim().is_empty())
+                                    .unwrap_or_else(|| harness_list.clone());
+                                let configured_names: HashSet<String> = items
+                                    .iter()
+                                    .map(|i| i.name.to_ascii_lowercase())
+                                    .collect();
+                                let q_lower = q.trim().to_ascii_lowercase();
+                                for det in pending_harness_auth {
+                                    if configured_names.contains(&det.key) {
+                                        continue;
+                                    }
+                                    if !q_lower.is_empty()
+                                        && !det.server_name.to_ascii_lowercase().contains(&q_lower)
+                                        && !det.reason.to_ascii_lowercase().contains(&q_lower)
+                                    {
+                                        continue;
+                                    }
+                                    let rec = resolve_mcp_auth_recovery(
+                                        &det,
+                                        &[],
+                                        &crate::mcp::oauth::auth_dir(),
+                                        &cmds_list,
+                                        &harness_prog,
+                                        is_remote_list,
+                                    );
+                                    let running = in_flight_auth.contains(&det.key);
+                                    let needs_rel = awaiting_reload_auth.contains(&det.key);
+                                    let mut act_row = view().flex_row().items_center().gap(px(6.0)).flex_shrink_0();
+                                    if running {
+                                        act_row = act_row.child(
+                                            text("Authenticating…")
+                                                .text_size(px(9.5))
+                                                .text_color(warning()),
+                                        );
+                                    } else if needs_rel {
+                                        let live_r = live_list.clone();
+                                        act_row = act_row.child(
+                                            view()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(0xffffff18))
+                                                .hover(|s| s.bg(rgba(0xffffff2c)))
+                                                .cursor_pointer()
+                                                .on_press_down(move || reload_session(shell, id, &live_r, None))
+                                                .child(
+                                                    text("Reload")
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(FG)),
+                                                ),
+                                        );
+                                    } else if let Some(recovery) = rec {
+                                        let label = match &recovery {
+                                            McpAuthRecovery::RivetOAuth(_) => "Authenticate".to_owned(),
+                                            McpAuthRecovery::InSessionCommand { .. } => "Reauthorize".to_owned(),
+                                            McpAuthRecovery::OpenUrl { .. } => "Open Auth".to_owned(),
+                                            McpAuthRecovery::OpenHarnessTerminal { program_label, .. } => {
+                                                format!("Auth in {program_label}")
+                                            }
+                                        };
+                                        let live_a = live_list.clone();
+                                        let k = det.key.clone();
+                                        act_row = act_row.child(
+                                            view()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(0xffffff18))
+                                                .hover(|s| s.bg(rgba(0xffffff2c)))
+                                                .cursor_pointer()
+                                                .on_press_down(move || {
+                                                    overlay_sig.set(None);
+                                                    trigger_mcp_auth_recovery(shell, id, &live_a, &k, recovery.clone());
+                                                })
+                                                .child(
+                                                    text(label)
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(FG)),
+                                                ),
+                                        );
+                                    }
+                                    col = col.child(
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .px(px(8.0))
+                                            .py(px(6.0))
+                                            .rounded(px(7.0))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(warning()).flex_shrink_0())
+                                                            .child(
+                                                                text(det.server_name)
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(rgb(FG)),
+                                                            )
+                                                            .child(
+                                                                text("harness · needs auth")
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(warning()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        text(det.reason)
+                                                            .text_size(px(10.0))
+                                                            .text_color(faint())
+                                                            .number_of_lines(1),
+                                                    ),
+                                            )
+                                            .child(act_row),
+                                    );
+                                }
                                 col
                             })),
                         )
@@ -2694,8 +3109,8 @@ pub(super) fn parked_queue_header(
                                 .get(cur.min(filtered.len().saturating_sub(1)))
                                 .map(|item| primary_mcp_action(item, supports_live).label());
                             let hint = match action_hint {
-                                Some(act) => format!("↑↓ navigate · Enter: {act} · click row to toggle · Esc close"),
-                                None => "Esc close".into(),
+                                Some(act) => format!("↑↓ navigate · Enter: {act} · + Add or @rivet/mcp add <name> <url|cmd> · Esc close"),
+                                None => "+ Add or @rivet/mcp add <name> <url|cmd> · Esc close".into(),
                             };
                             Some(
                                 text(hint)

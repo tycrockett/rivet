@@ -800,6 +800,342 @@ pub(super) fn mcp_auth_banner(shell: Shell, id: u64, live: LiveAgent) -> impl In
     })
 }
 
+/// Subcommands supported via `@rivet/mcp <subcmd> ...` directly from ACP chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum McpChatCommand {
+    Add {
+        name: String,
+        target: String,
+        options: crate::mcp::config::AddMcpServerOptions,
+    },
+    Remove { name: String },
+    SetEnabled { name: String, enabled: bool },
+    Auth { name: String },
+    SignOut { name: String },
+    Reconnect { name: String },
+}
+
+pub(super) fn infer_mcp_name_from_url(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let after = &url[scheme_end + 3..];
+    let host_port = after.split(['/', '?', '#']).next()?;
+    let host = host_port.split(':').next()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    let picked = if labels.len() >= 3 && labels[0].eq_ignore_ascii_case("mcp") {
+        labels[1]
+    } else if !labels.is_empty() {
+        labels[0]
+    } else {
+        return None;
+    };
+    let cleaned: String = picked
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '-' })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Parses `@rivet/mcp <subcmd> ...` arguments (everything after `@rivet/mcp`).
+pub(super) fn parse_mcp_chat_command(rest: &str) -> Option<McpChatCommand> {
+    let tokens = crate::mcp::config::split_command(rest.trim());
+    let (sub, args) = tokens.split_first()?;
+    match sub.to_ascii_lowercase().as_str() {
+        "add" | "install" => {
+            let mut opts = crate::mcp::config::AddMcpServerOptions::default();
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 0;
+            let mut passthrough = false;
+            while i < args.len() {
+                let tok = &args[i];
+                if !passthrough {
+                    match tok.as_str() {
+                        "--" => {
+                            passthrough = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--oauth" => {
+                            opts.oauth = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--sse" => {
+                            opts.sse = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--header" | "-H" => {
+                            if let Some(val) = args.get(i + 1) {
+                                if let Some((k, v)) = val.split_once(':') {
+                                    opts.headers.push((k.trim().to_owned(), v.trim().to_owned()));
+                                }
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        "--env" | "-e" => {
+                            if let Some(val) = args.get(i + 1) {
+                                if let Some((k, v)) = val.split_once('=') {
+                                    opts.env.push((k.trim().to_owned(), v.to_owned()));
+                                }
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        "--harness" | "--harnesses" => {
+                            if let Some(val) = args.get(i + 1) {
+                                for h in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                    opts.harnesses.push(h.to_owned());
+                                }
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                positional.push(tok.clone());
+                i += 1;
+            }
+            if positional.is_empty() {
+                return None;
+            }
+            let (name, target) = if positional.len() == 1
+                && (positional[0].starts_with("http://") || positional[0].starts_with("https://"))
+            {
+                let inferred = infer_mcp_name_from_url(&positional[0])?;
+                (inferred, positional.remove(0))
+            } else if positional.len() >= 2 {
+                let name = positional.remove(0);
+                let target = if positional.len() == 1 {
+                    positional.remove(0)
+                } else {
+                    positional
+                        .into_iter()
+                        .map(|t| {
+                            if t.chars().any(char::is_whitespace) {
+                                format!("\"{}\"", t.replace('"', "\\\""))
+                            } else {
+                                t
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                (name, target)
+            } else {
+                return None;
+            };
+            Some(McpChatCommand::Add { name, target, options: opts })
+        }
+        "remove" | "rm" | "delete" | "uninstall" => {
+            let name = args.first()?.trim();
+            (!name.is_empty()).then(|| McpChatCommand::Remove { name: name.to_owned() })
+        }
+        "enable" => {
+            let name = args.first()?.trim();
+            (!name.is_empty()).then(|| McpChatCommand::SetEnabled { name: name.to_owned(), enabled: true })
+        }
+        "disable" => {
+            let name = args.first()?.trim();
+            (!name.is_empty()).then(|| McpChatCommand::SetEnabled { name: name.to_owned(), enabled: false })
+        }
+        "auth" | "login" | "reauth" | "authenticate" => {
+            let name = args.first()?.trim();
+            (!name.is_empty()).then(|| McpChatCommand::Auth { name: name.to_owned() })
+        }
+        "signout" | "logout" => {
+            let name = args.first()?.trim();
+            (!name.is_empty()).then(|| McpChatCommand::SignOut { name: name.to_owned() })
+        }
+        "reconnect" => {
+            let name = args.first()?.trim();
+            (!name.is_empty()).then(|| McpChatCommand::Reconnect { name: name.to_owned() })
+        }
+        _ => None,
+    }
+}
+
+/// Installs an MCP server into Rivet's `mcp.json`, optionally starting OAuth
+/// right away or probing an HTTP/SSE URL in the background to auto-enable OAuth.
+pub(super) fn install_mcp_from_chat(
+    live: &LiveAgent,
+    name: &str,
+    target: &str,
+    options: &crate::mcp::config::AddMcpServerOptions,
+) -> Result<crate::mcp::config::ConfiguredMcpServer, String> {
+    let entry = crate::mcp::config::add_server(name, target, options)?;
+    if entry.oauth.is_some() {
+        crate::mcp::oauth::start_auth(entry.clone());
+    } else if let crate::acp::McpServerConfig::Http { url, headers, .. }
+    | crate::acp::McpServerConfig::Sse { url, headers, .. } = &entry.config
+    {
+        let has_static_auth = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        if !has_static_auth {
+            let probe_url = url.clone();
+            let probe_name = entry.name.clone();
+            live.owner.run(|| {
+                spawn(async move {
+                    let needs_oauth =
+                        git::off_thread(move || crate::mcp::oauth::probe_requires_oauth(&probe_url)).await;
+                    if needs_oauth {
+                        let _ = crate::mcp::config::set_oauth(&probe_name, true);
+                    }
+                });
+            });
+        }
+    }
+    Ok(entry)
+}
+
+/// Executes a `@rivet/mcp <subcmd> ...` command entered in the ACP composer.
+pub(super) fn execute_mcp_chat_command(shell: Shell, id: u64, live: &LiveAgent, cmd: McpChatCommand) {
+    match cmd {
+        McpChatCommand::Add { name, target, options } => {
+            match install_mcp_from_chat(live, &name, &target, &options) {
+                Ok(_) => {
+                    live.parked_overlay.set(Some(ParkedOverlay::Mcp));
+                }
+                Err(err) => {
+                    live.parked_overlay.set(Some(ParkedOverlay::Notice(format!(
+                        "Could not install MCP \"{name}\": {err}"
+                    ))));
+                }
+            }
+        }
+        McpChatCommand::Remove { name } => {
+            let found = crate::mcp::config::load()
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&name));
+            if let Some(entry) = found {
+                crate::mcp::oauth::sign_out(&entry);
+                match crate::mcp::config::remove(&entry.name) {
+                    Ok(()) => live.parked_overlay.set(Some(ParkedOverlay::Mcp)),
+                    Err(err) => live.parked_overlay.set(Some(ParkedOverlay::Notice(err))),
+                }
+            } else {
+                live.parked_overlay.set(Some(ParkedOverlay::Notice(format!(
+                    "MCP \"{name}\" is not configured in mcp.json."
+                ))));
+            }
+        }
+        McpChatCommand::SetEnabled { name, enabled } => {
+            let found = crate::mcp::config::load()
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&name));
+            if let Some(entry) = found {
+                match crate::mcp::config::set_enabled(&entry.name, enabled) {
+                    Ok(()) => live.parked_overlay.set(Some(ParkedOverlay::Mcp)),
+                    Err(err) => live.parked_overlay.set(Some(ParkedOverlay::Notice(err))),
+                }
+            } else {
+                live.parked_overlay.set(Some(ParkedOverlay::Notice(format!(
+                    "MCP \"{name}\" is not configured in mcp.json."
+                ))));
+            }
+        }
+        McpChatCommand::Auth { name } => {
+            let found = crate::mcp::config::load()
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&name));
+            if let Some(mut entry) = found {
+                if entry.oauth.is_none()
+                    && matches!(
+                        entry.config,
+                        crate::acp::McpServerConfig::Http { .. } | crate::acp::McpServerConfig::Sse { .. }
+                    )
+                {
+                    let _ = crate::mcp::config::set_oauth(&entry.name, true);
+                    entry.oauth = Some(crate::mcp::oauth::McpOAuthConfig::default());
+                }
+                if crate::mcp::oauth::status_for(&entry) == crate::mcp::oauth::McpAuthStatus::NotRequired {
+                    live.parked_overlay.set(Some(ParkedOverlay::Notice(format!(
+                        "MCP \"{}\" does not use OAuth.",
+                        entry.name
+                    ))));
+                } else {
+                    crate::mcp::oauth::mark_expired_in(&crate::mcp::oauth::auth_dir(), &entry);
+                    crate::mcp::oauth::start_auth(entry);
+                    live.parked_overlay.set(Some(ParkedOverlay::Mcp));
+                }
+                return;
+            }
+            // Fall back to any harness-owned MCP auth failure detected in this session.
+            let detected = live
+                .mcp_auth
+                .pending
+                .with_untracked(|list| list.iter().find(|d| d.server_name.eq_ignore_ascii_case(&name)).cloned());
+            if let Some(item) = detected {
+                let is_remote = crate::acpd::is_remote_workspace_key(&live.cwd);
+                let commands = live.commands.get_untracked();
+                let harness_program = shell
+                    .agent(id)
+                    .map(|a| a.program)
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| live.harness.clone());
+                if let Some(rec) = resolve_mcp_auth_recovery(
+                    &item,
+                    &[],
+                    &crate::mcp::oauth::auth_dir(),
+                    &commands,
+                    &harness_program,
+                    is_remote,
+                ) {
+                    trigger_mcp_auth_recovery(shell, id, live, &item.key, rec);
+                    return;
+                }
+            }
+            live.parked_overlay.set(Some(ParkedOverlay::Notice(format!(
+                "MCP \"{name}\" not found. Install it with @rivet/mcp add {name} <url|cmd>."
+            ))));
+        }
+        McpChatCommand::SignOut { name } => {
+            let found = crate::mcp::config::load()
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&name));
+            if let Some(entry) = found {
+                crate::mcp::oauth::sign_out(&entry);
+                live.parked_overlay.set(Some(ParkedOverlay::Mcp));
+            } else {
+                live.parked_overlay.set(Some(ParkedOverlay::Notice(format!(
+                    "MCP \"{name}\" is not configured in mcp.json."
+                ))));
+            }
+        }
+        McpChatCommand::Reconnect { name } => {
+            if let Some(client) = live.client() {
+                let task_live = live.clone();
+                let target = name.clone();
+                live.owner.run(|| {
+                    spawn(async move {
+                        let can_live = git::off_thread({
+                            let c = client.clone();
+                            move || c.capabilities().mcp_reconnect
+                        })
+                        .await;
+                        if can_live {
+                            let res = git::off_thread(move || client.reconnect_mcp(&target)).await;
+                            let notice = match res {
+                                Ok(()) => format!("Reconnected MCP \"{name}\"."),
+                                Err(err) => format!("Could not reconnect MCP \"{name}\": {err}"),
+                            };
+                            task_live.parked_overlay.set(Some(ParkedOverlay::Notice(notice)));
+                        } else {
+                            reload_session(shell, id, &task_live, None);
+                        }
+                    });
+                });
+            } else {
+                reload_session(shell, id, live, None);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,5 +1258,106 @@ mod tests {
         assert_eq!(prompt.questions[0].options[0].label, "Open in browser");
         assert_eq!(prompt.questions[0].options[1].label, "Continue");
         assert_eq!(prompt.questions[0].options[2].label, "Cancel");
+    }
+
+    #[test]
+    fn parses_rivet_mcp_chat_subcommands_for_http_stdio_and_lifecycle() {
+        assert_eq!(
+            parse_session_command(
+                "@rivet/mcp add benefits_internal https://benefits-internal-mcp-952583895036.us-west3.run.app/mcp --oauth"
+            ),
+            Some(SessionCommand::McpAction(McpChatCommand::Add {
+                name: "benefits_internal".into(),
+                target: "https://benefits-internal-mcp-952583895036.us-west3.run.app/mcp".into(),
+                options: crate::mcp::config::AddMcpServerOptions {
+                    oauth: true,
+                    ..Default::default()
+                },
+            }))
+        );
+
+        // Auto-infers name when only a URL is passed.
+        assert_eq!(
+            parse_session_command("@rivet/mcp add https://mcp.linear.app/mcp --oauth"),
+            Some(SessionCommand::McpAction(McpChatCommand::Add {
+                name: "linear".into(),
+                target: "https://mcp.linear.app/mcp".into(),
+                options: crate::mcp::config::AddMcpServerOptions {
+                    oauth: true,
+                    ..Default::default()
+                },
+            }))
+        );
+
+        // Preserves stdio command flags like `-y` while parsing Rivet flags `--env` and `--harness`.
+        assert_eq!(
+            parse_session_command(
+                "@rivet/mcp add context7 npx -y @upstash/context7-mcp --env API_KEY=secret --harness omp,claude"
+            ),
+            Some(SessionCommand::McpAction(McpChatCommand::Add {
+                name: "context7".into(),
+                target: "npx -y @upstash/context7-mcp".into(),
+                options: crate::mcp::config::AddMcpServerOptions {
+                    env: vec![("API_KEY".into(), "secret".into())],
+                    harnesses: vec!["omp".into(), "claude".into()],
+                    ..Default::default()
+                },
+            }))
+        );
+
+        assert_eq!(
+            parse_session_command(
+                "@rivet/mcp add sentry https://mcp.sentry.dev/sse --sse --header \"Authorization: Bearer tok\""
+            ),
+            Some(SessionCommand::McpAction(McpChatCommand::Add {
+                name: "sentry".into(),
+                target: "https://mcp.sentry.dev/sse".into(),
+                options: crate::mcp::config::AddMcpServerOptions {
+                    sse: true,
+                    headers: vec![("Authorization".into(), "Bearer tok".into())],
+                    ..Default::default()
+                },
+            }))
+        );
+
+        assert_eq!(
+            parse_session_command("@rivet/mcp rm benefits_internal"),
+            Some(SessionCommand::McpAction(McpChatCommand::Remove {
+                name: "benefits_internal".into(),
+            }))
+        );
+        assert_eq!(
+            parse_session_command("@rivet/mcp disable linear"),
+            Some(SessionCommand::McpAction(McpChatCommand::SetEnabled {
+                name: "linear".into(),
+                enabled: false,
+            }))
+        );
+        assert_eq!(
+            parse_session_command("@rivet/mcp enable linear"),
+            Some(SessionCommand::McpAction(McpChatCommand::SetEnabled {
+                name: "linear".into(),
+                enabled: true,
+            }))
+        );
+        assert_eq!(
+            parse_session_command("@rivet/mcp auth benefits_internal"),
+            Some(SessionCommand::McpAction(McpChatCommand::Auth {
+                name: "benefits_internal".into(),
+            }))
+        );
+        assert_eq!(
+            parse_session_command("@rivet/mcp signout benefits_internal"),
+            Some(SessionCommand::McpAction(McpChatCommand::SignOut {
+                name: "benefits_internal".into(),
+            }))
+        );
+        assert_eq!(
+            parse_session_command("@rivet/mcp reconnect linear"),
+            Some(SessionCommand::McpAction(McpChatCommand::Reconnect {
+                name: "linear".into(),
+            }))
+        );
+        assert_eq!(parse_session_command("@rivet/mcp now"), None);
     }
 }
