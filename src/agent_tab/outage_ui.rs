@@ -40,14 +40,12 @@ impl OutageSignals {
 pub(super) struct OutageBanner {
     pub(super) key: String,
     pub(super) severity: OutageSeverity,
-    pub(super) badge: String,
     pub(super) title: String,
+    pub(super) inline_status: Option<String>,
     pub(super) detail: Option<String>,
     pub(super) status_url: Option<String>,
-    pub(super) refresh_provider: Option<Provider>,
     pub(super) can_stop: bool,
     pub(super) can_reload: bool,
-    pub(super) checking: bool,
 }
 
 pub(super) fn format_stall_duration(secs: u64) -> String {
@@ -115,30 +113,17 @@ pub(super) fn resolve_outage_banner(
             Some(sig) => inc.severity.max(sig.kind.severity()),
             None => inc.severity,
         };
-        let badge = match severity {
-            OutageSeverity::Major => "OUTAGE",
-            OutageSeverity::Degraded => "DEGRADED",
-        };
         OutageBanner {
             key: format!("incident:{}:{}", inc.provider.label(), inc.id),
             severity,
-            badge: badge.to_owned(),
             title: format!("{}: {}", inc.provider.label(), inc.title),
+            inline_status: None,
             detail: (!details.is_empty()).then(|| details.join(" · ")),
             status_url: Some(inc.url.clone()),
-            refresh_provider: Some(inc.provider),
             can_stop: can_stop && (unresponsive_secs.is_some() || session_notice.is_some()),
             can_reload: can_reload && (unresponsive_secs.is_some() || session_notice.is_some()),
-            checking: checking_status,
         }
     } else if let Some(sig) = session_notice {
-        let badge = if sig.retrying {
-            "RETRYING"
-        } else if sig.kind.severity() == OutageSeverity::Major {
-            "OUTAGE"
-        } else {
-            "DEGRADED"
-        };
         let mut detail = sig.detail.clone();
         if let Some(secs) = unresponsive_secs {
             let dur = format_stall_duration(secs);
@@ -151,14 +136,12 @@ pub(super) fn resolve_outage_banner(
         OutageBanner {
             key: format!("session:{:?}:{}", sig.kind, sig.title),
             severity: sig.kind.severity(),
-            badge: badge.to_owned(),
             title: sig.title.clone(),
+            inline_status: None,
             detail: (!detail.is_empty()).then_some(detail),
             status_url: provider.map(|p| p.status_url().to_owned()),
-            refresh_provider: provider,
             can_stop,
             can_reload,
-            checking: checking_status,
         }
     } else if let Some(secs) = unresponsive_secs {
         let dur = format_stall_duration(secs);
@@ -172,31 +155,28 @@ pub(super) fn resolve_outage_banner(
         } else {
             ("stall:running".to_owned(), format!("Model not responding ({dur})"))
         };
-        let detail = if checking_status {
-            match provider {
+        let is_operational = matches!(provider_state, ProviderCheckState::Operational);
+        let inline_status = if checking_status {
+            Some(match provider {
                 Some(p) => format!("Checking {} status…", p.label()),
-                None => "Checking provider status…".to_owned(),
-            }
-        } else if let Some(p) = provider {
-            if matches!(provider_state, ProviderCheckState::Operational) {
-                format!("{} status reports operational — request may be stuck or silently retrying.", p.label())
-            } else {
-                format!("No output received yet — check {} status or stop and retry.", p.label())
-            }
+                None => "Checking status…".to_owned(),
+            })
+        } else if is_operational {
+            provider.map(|p| format!("{} operational", p.label()))
         } else {
-            "No output received yet — the model may be overloaded, rate-limited, or stuck.".to_owned()
+            None
         };
         OutageBanner {
             key,
             severity,
-            badge: "UNRESPONSIVE".to_owned(),
             title,
-            detail: Some(detail),
-            status_url: provider.map(|p| p.status_url().to_owned()),
-            refresh_provider: provider,
+            inline_status,
+            detail: None,
+            status_url: (!is_operational)
+                .then(|| provider.map(|p| p.status_url().to_owned()))
+                .flatten(),
             can_stop,
             can_reload,
-            checking: checking_status,
         }
     } else {
         return None;
@@ -268,22 +248,22 @@ pub(super) fn record_session_outage(live: &LiveAgent, sig: SessionOutageSignal) 
 }
 
 
-pub(super) fn outage_action_button(label: impl Into<SharedString>, tone: Rgba, on_press: impl Fn() + 'static) -> View {
+pub(super) fn outage_action_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> View {
     view()
         .flex_row()
         .items_center()
-        .rounded_full()
+        .rounded(px(6.0))
         .px(px(8.0))
         .py(px(3.0))
-        .bg(rgba(0xffffff1a))
-        .hover(|s| s.bg(rgba(0xffffff2e)))
+        .bg(rgba(0xffffff14))
+        .hover(|s| s.bg(rgba(0xffffff24)))
         .cursor_pointer()
         .on_press(on_press)
         .child(
             text(label.into())
-                .text_size(px(10.0))
+                .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(tone),
+                .text_color(rgb(FG)),
         )
 }
 
@@ -319,102 +299,119 @@ pub(super) fn outage_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoEle
             dismissed.as_deref(),
         )?;
 
-        let (bg_color, accent_color) = match banner.severity {
-            OutageSeverity::Major => (mix(0xf87171, 0x27272a, 0.24), error_tone()),
-            OutageSeverity::Degraded => (mix(0xf59e0b, 0x27272a, 0.22), warning()),
+        let dot_color = match banner.severity {
+            OutageSeverity::Major => error_tone(),
+            OutageSeverity::Degraded => warning(),
         };
 
-        let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+        let mut actions = view().flex_row().items_center().gap(px(6.0)).flex_shrink_0();
+        if let Some(url) = banner.status_url.clone() {
+            actions = actions.child(
+                text("Status ↗")
+                    .px(px(4.0))
+                    .text_size(px(10.5))
+                    .text_color(muted())
+                    .hover(|s| s.text_color(rgb(FG)))
+                    .cursor_pointer()
+                    .on_press(move || {
+                        let _ = open_url(url.clone());
+                    }),
+            );
+        }
         if banner.can_stop {
             let stop_live = live.clone();
-            actions = actions.child(outage_action_button("Stop", rgb(FG), move || {
+            actions = actions.child(outage_action_button("Stop", move || {
                 cancel_turn(shell, id, &stop_live);
             }));
         }
         if banner.can_reload {
             let reload_live = live.clone();
-            actions = actions.child(outage_action_button("Reload", rgb(FG), move || {
+            actions = actions.child(outage_action_button("Reload", move || {
                 reload_session(shell, id, &reload_live, None);
             }));
         }
-        if let Some(url) = banner.status_url.clone() {
-            actions = actions.child(outage_action_button("Status ↗", accent_color, move || {
-                let _ = open_url(url.clone());
-            }));
-        }
-        let refresh_provider = banner.refresh_provider;
-        let refresh_label = if banner.checking { "Checking…" } else { "↻" };
-        actions = actions.child(outage_action_button(refresh_label, muted(), move || {
-            outage::trigger_refresh(refresh_provider, true);
-        }));
         let dismiss_key = banner.key.clone();
         let dismiss_sig = live.outage.dismissed_key;
-        actions = actions.child(outage_action_button("×", muted(), move || {
-            dismiss_sig.set(Some(dismiss_key.clone()));
-        }));
+        actions = actions.child(
+            text("×")
+                .px_1()
+                .text_size(px(12.0))
+                .text_color(faint())
+                .hover(|s| s.text_color(rgb(FG)))
+                .cursor_pointer()
+                .on_press(move || {
+                    dismiss_sig.set(Some(dismiss_key.clone()));
+                }),
+        );
 
-        let header = view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
+        let mut body = view().flex_1().min_w(px(0.0)).gap(px(1.0));
+        if let Some(inline_status) = banner.inline_status {
+            body = body.child(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .flex_1()
+                    .gap(px(5.0))
                     .min_w(px(0.0))
                     .child(
-                        view()
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .bg(Hsla::from(accent_color).opacity(0.22))
-                            .child(
-                                text(banner.badge)
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(accent_color),
-                            ),
-                    )
-                    .child(
                         text(banner.title)
-                            .min_w(px(0.0))
+                            .flex_shrink_0()
                             .number_of_lines(1)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(FG)),
+                    )
+                    .child(
+                        text(format!("· {inline_status}"))
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_size(px(11.0))
+                            .text_color(muted()),
                     ),
-            )
-            .child(actions);
-
-        let mut card = view()
-            .w_full()
-            .flex_col()
-            .gap_1()
-            .rounded(px(RADIUS))
-            .border_1()
-            .border_color(Hsla::from(accent_color).opacity(0.45))
-            .px_3()
-            .py_2()
-            .bg(bg_color)
-            .child(header);
-
-        if let Some(detail) = banner.detail {
-            card = card.child(
-                text(detail)
-                    .font_family(terminals::font_family())
-                    .number_of_lines(2)
-                    .text_size(px(10.5))
-                    .line_height(px(16.0))
-                    .text_color(Hsla::from(rgb(FG)).opacity(0.8)),
+            );
+        } else {
+            body = body.child(
+                text(banner.title)
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(FG)),
             );
         }
 
-        Some(card)
+        if let Some(detail) = banner.detail {
+            body = body.child(
+                text(detail)
+                    .min_w(px(0.0))
+                    .number_of_lines(2)
+                    .text_size(px(10.5))
+                    .text_color(muted()),
+            );
+        }
+
+        Some(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(RADIUS))
+                .bg(rgba(0x00000059))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color).flex_shrink_0())
+                        .child(body),
+                )
+                .child(actions),
+        )
     })
 }
 

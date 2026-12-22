@@ -6485,9 +6485,9 @@ fn outage_banner_merges_provider_incidents_session_errors_stalls_and_dismissals(
         None,
     )
     .expect("merged banner");
-    assert_eq!(merged.badge, "OUTAGE");
     assert_eq!(merged.severity, OutageSeverity::Major);
     assert_eq!(merged.title, "Anthropic: Elevated errors on Claude API");
+    assert_eq!(merged.inline_status, None);
     assert!(merged.detail.as_deref().unwrap().contains("Model unresponsive for 35s"));
     assert!(merged.detail.as_deref().unwrap().contains("Investigating 529 errors."));
     assert!(merged.can_stop);
@@ -6521,7 +6521,7 @@ fn outage_banner_merges_provider_incidents_session_errors_stalls_and_dismissals(
         None,
     )
     .expect("retrying banner");
-    assert_eq!(retrying.badge, "RETRYING");
+    assert_eq!(retrying.severity, OutageSeverity::Major);
     assert!(retrying.can_stop);
     assert_eq!(retrying.status_url.as_deref(), Some("https://status.claude.com"));
 
@@ -6537,10 +6537,11 @@ fn outage_banner_merges_provider_incidents_session_errors_stalls_and_dismissals(
         None,
     )
     .expect("stall 30s");
-    assert_eq!(stall_30.badge, "UNRESPONSIVE");
     assert_eq!(stall_30.severity, OutageSeverity::Degraded);
     assert_eq!(stall_30.title, "Model not responding (30s)");
-    assert!(stall_30.detail.as_deref().unwrap().contains("OpenAI status reports operational"));
+    assert_eq!(stall_30.inline_status.as_deref(), Some("OpenAI operational"));
+    assert_eq!(stall_30.detail, None);
+    assert_eq!(stall_30.status_url, None);
     assert!(stall_30.can_stop);
     assert!(!stall_30.can_reload);
 
@@ -6557,7 +6558,9 @@ fn outage_banner_merges_provider_incidents_session_errors_stalls_and_dismissals(
     .expect("stall 65s");
     assert_eq!(stall_65.severity, OutageSeverity::Major);
     assert_eq!(stall_65.title, "Session not responding (1m 5s)");
-    assert_eq!(stall_65.detail.as_deref(), Some("Checking Google status…"));
+    assert_eq!(stall_65.inline_status.as_deref(), Some("Checking Google status…"));
+    assert_eq!(stall_65.detail, None);
+    assert_eq!(stall_65.status_url.as_deref(), Some("https://status.cloud.google.com"));
     assert!(stall_65.can_reload);
     assert!(!stall_65.can_stop);
 }
