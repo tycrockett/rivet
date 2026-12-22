@@ -300,6 +300,15 @@ pub fn loc_stats(dir: &str) -> Loc {
     Loc { committed, uncommitted: (tracked_adds + untracked_lines(dir), dels), base }
 }
 
+/// Commits on `HEAD` not yet on any remote ref (`git rev-list --count HEAD
+/// --not --remotes`). Zero when `HEAD` is unborn or git fails.
+pub fn unpushed_commits(dir: &str) -> u32 {
+    git(&["rev-list", "--count", "HEAD", "--not", "--remotes"], dir)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// The ref a PR against `default` diffs from: `origin/<default>`, else the
 /// local `<default>`; none when neither names a commit.
 fn default_ref(dir: &str, default: &str) -> Option<String> {
@@ -466,5 +475,52 @@ mod tests {
     #[test]
     fn quotes_single_quotes() {
         assert_eq!(shell_quote("a'b"), r"'a'\''b'");
+    }
+
+    #[test]
+    fn unpushed_commits_tracks_commits_not_on_any_remote() {
+        let base = std::env::temp_dir().join(format!("rivet-unpushed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote = base.join("origin.git");
+        let work = base.join("work");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let (remote_s, work_s) = (remote.to_str().unwrap(), work.to_str().unwrap());
+
+        git(&["init", "--bare", "-b", "main"], remote_s).unwrap();
+        git(&["init", "-b", "main"], work_s).unwrap();
+        git(&["config", "user.email", "test@example.com"], work_s).unwrap();
+        git(&["config", "user.name", "Test"], work_s).unwrap();
+        git(&["remote", "add", "origin", remote_s], work_s).unwrap();
+
+        // Unborn HEAD has no unpushed commits.
+        assert_eq!(unpushed_commits(work_s), 0);
+
+        // One local commit before push.
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"], work_s).unwrap();
+        git(&["commit", "-m", "init"], work_s).unwrap();
+        assert_eq!(unpushed_commits(work_s), 1);
+
+        // Pushing clears the count.
+        git(&["push", "-u", "origin", "main"], work_s).unwrap();
+        assert_eq!(unpushed_commits(work_s), 0);
+
+        // New feature branch without an upstream still reports unpushed commits.
+        git(&["checkout", "-b", "feat"], work_s).unwrap();
+        assert_eq!(unpushed_commits(work_s), 0);
+        std::fs::write(work.join("b.txt"), "two\n").unwrap();
+        git(&["add", "b.txt"], work_s).unwrap();
+        git(&["commit", "-m", "feat 1"], work_s).unwrap();
+        std::fs::write(work.join("c.txt"), "three\n").unwrap();
+        git(&["add", "c.txt"], work_s).unwrap();
+        git(&["commit", "-m", "feat 2"], work_s).unwrap();
+        assert_eq!(unpushed_commits(work_s), 2);
+
+        // Pushing the branch clears it again.
+        git(&["push", "-u", "origin", "feat"], work_s).unwrap();
+        assert_eq!(unpushed_commits(work_s), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1736,20 +1736,28 @@ fn footer(shell: Shell) -> impl IntoElement {
 const LOC_TICK: Duration = Duration::from_millis(250);
 const LOC_POLL: Duration = Duration::from_secs(2);
 
-/// The current directory's line counts (`useGitStatus`' `locStats`), with
-/// the directory they were counted for. Counted again when the directory
-/// or its branch changes, and when its working tree or HEAD does: a file
-/// watcher ([`watch`]) flags each change, looked at every [`LOC_TICK`]; a
-/// directory it can't watch is looked at every [`LOC_POLL`] instead. A
-/// directory that isn't a repo is never counted. The counts of the
-/// directory left stay until the new one's land, which the footer shows as
-/// counting.
-fn loc_counts(shell: Shell) -> Signal<Option<(String, git::Loc)>> {
-    let counts = signal(None::<(String, git::Loc)>);
+/// The current directory's footer git metrics: changed lines and unpushed
+/// commit count.
+#[derive(Debug, Clone, PartialEq)]
+struct FooterStats {
+    loc: git::Loc,
+    unpushed: u32,
+}
+
+/// The current directory's line counts (`useGitStatus`' `locStats`) and
+/// unpushed commit count, with the directory they were counted for. Counted
+/// again when the directory or its branch changes, and when its working tree,
+/// HEAD, or refs do: a file watcher ([`watch`]) flags each change, looked at
+/// every [`LOC_TICK`]; a directory it can't watch is looked at every
+/// [`LOC_POLL`] instead. A directory that isn't a repo is never counted. The
+/// counts of the directory left stay until the new one's land, which the
+/// footer shows as counting.
+fn loc_counts(shell: Shell) -> Signal<Option<(String, FooterStats)>> {
+    let counts = signal(None::<(String, FooterStats)>);
     let task = spawn(async move {
-        // The directory, its branch and what its tree and HEAD looked like
-        // at the last count.
-        let mut seen: Option<(String, String, String)> = None;
+        // The directory, its branch, what its tree and HEAD looked like, and
+        // how many commits were unpushed at the last count.
+        let mut seen: Option<(String, String, String, u32)> = None;
         let mut looked: Option<Instant> = None;
         // The directory watched, and its watcher (none when watching failed).
         let mut watching: Option<(String, Option<notify::RecommendedWatcher>)> = None;
@@ -1763,22 +1771,23 @@ fn loc_counts(shell: Shell) -> Signal<Option<(String, git::Loc)>> {
                     watching = Some((dir.clone(), git::off_thread(move || watch(&at, flag)).await));
                 }
                 let watched = watching.as_ref().is_some_and(|(_, w)| w.is_some());
-                let moved = seen.as_ref().is_none_or(|(d, b, _)| *d != dir || *b != branch);
+                let moved = seen.as_ref().is_none_or(|(d, b, _, _)| *d != dir || *b != branch);
                 let touched = changed.swap(false, Ordering::Relaxed);
                 if moved || touched || (!watched && looked.is_none_or(|t| t.elapsed() >= LOC_POLL)) {
                     looked = Some(Instant::now());
                     let at = dir.clone();
-                    let print = git::off_thread(move || {
+                    let (print, unpushed) = git::off_thread(move || {
                         let head = git::git(&["rev-parse", "HEAD"], &at).unwrap_or_default();
-                        changes::fingerprint(&at) + &head
+                        let unpushed = git::unpushed_commits(&at);
+                        (changes::fingerprint(&at) + &head, unpushed)
                     })
                     .await;
-                    let now = Some((dir.clone(), branch, print));
+                    let now = Some((dir.clone(), branch, print, unpushed));
                     if now != seen {
                         seen = now;
                         let at = dir.clone();
                         let loc = git::off_thread(move || git::loc_stats(&at)).await;
-                        counts.set(Some((dir, loc)));
+                        counts.set(Some((dir, FooterStats { loc, unpushed })));
                     }
                 }
             }
@@ -1822,34 +1831,60 @@ fn watch(dir: &str, changed: Arc<AtomicBool>) -> Option<notify::RecommendedWatch
     Some(watcher)
 }
 
-/// `SidebarFooter`'s line count: `+added / -deleted` since the branch's
-/// base, the uncommitted in parentheses after each when there are both,
-/// else only the uncommitted; nothing when no line changed, a spinner
-/// (`None`) while counting.
-fn loc_badge(loc: Option<git::Loc>) -> Option<AnyElement> {
+fn loc_tooltip(loc: &git::Loc, unpushed: u32) -> String {
+    let mut parts = Vec::new();
+    if !loc.is_empty() {
+        let (_, both) = loc.lead();
+        let (c, u) = (loc.committed, loc.uncommitted);
+        let base = loc.base.as_deref().unwrap_or_default();
+        parts.push(match (both, c != (0, 0)) {
+            (true, _) => format!("Since {base}: +{} / -{} · Uncommitted: +{} / -{}", c.0, c.1, u.0, u.1),
+            (false, true) => format!("+{} / -{} since {base}", c.0, c.1),
+            (false, false) => format!("Uncommitted: +{} / -{}", u.0, u.1),
+        });
+    }
+    match unpushed {
+        0 => {}
+        1 => parts.push("1 unpushed commit".into()),
+        n => parts.push(format!("{n} unpushed commits")),
+    }
+    parts.join(" · ")
+}
+
+/// `SidebarFooter`'s line count: an optional red dot when there are unpushed
+/// commits, followed by `+added / -deleted` since the branch's base, the
+/// uncommitted in parentheses after each when there are both, else only the
+/// uncommitted; nothing when no line changed and nothing is unpushed, a
+/// spinner (`None`) while counting.
+fn loc_badge(stats: Option<FooterStats>) -> Option<AnyElement> {
     let v = crate::theme::current().vars;
-    let Some(loc) = loc else {
+    let Some(FooterStats { loc, unpushed }) = stats else {
         return Some(spinner(v.fg_faint, v.fg_muted).tooltip(crate::pr_bar::tip("Counting changed lines…")).into_element());
     };
-    if loc.is_empty() {
+    if loc.is_empty() && unpushed == 0 {
         return None;
     }
-    let ((main_add, main_del), both) = loc.lead();
-    let (c, u) = (loc.committed, loc.uncommitted);
-    let base = loc.base.as_deref().unwrap_or_default();
-    let tip = match (both, c != (0, 0)) {
-        (true, _) => format!("Since {base}: +{} / -{} · Uncommitted: +{} / -{}", c.0, c.1, u.0, u.1),
-        (false, true) => format!("+{} / -{} since {base}", c.0, c.1),
-        (false, false) => format!("Uncommitted: +{} / -{}", u.0, u.1),
-    };
-    let num = |t: String, c: u32| text(t).font_family("ui-monospace").text_size(px(12.0)).tabular_nums().text_color(rgb(c));
-    let mut row = view().flex_row().items_center().gap_1().flex_shrink(0.0).child(num(format!("+{main_add}"), v.success));
-    if both {
-        row = row.child(num(format!("(+{})", u.0), v.fg_faint));
+    let tip = loc_tooltip(&loc, unpushed);
+    let mut row = view().flex_row().items_center().gap_1().flex_shrink(0.0);
+    if unpushed > 0 {
+        let mut dot = view().w(px(6.0)).h(px(6.0)).rounded_full().flex_shrink(0.0).bg(rgb(v.error));
+        if !loc.is_empty() {
+            dot = dot.mr(px(2.0));
+        }
+        row = row.child(dot);
     }
-    row = row.child(num("/".into(), v.fg_faint)).child(num(format!("-{main_del}"), v.error));
-    if both {
-        row = row.child(num(format!("(-{})", u.1), v.fg_faint));
+    if !loc.is_empty() {
+        let ((main_add, main_del), both) = loc.lead();
+        let u = loc.uncommitted;
+        let num = |t: String, c: u32| text(t).font_family("ui-monospace").text_size(px(12.0)).tabular_nums().text_color(rgb(c));
+        row = row.child(num(format!("+{main_add}"), v.success));
+        if both {
+            row = row.child(num(format!("(+{})", u.0), v.fg_faint));
+        }
+        row = row.child(num("/".into(), v.fg_faint)).child(num(format!("-{main_del}"), v.error));
+        if both {
+            row = row.child(num(format!("(-{})", u.1), v.fg_faint));
+        }
     }
     Some(row.tooltip(crate::pr_bar::tip(&tip)).into_element())
 }
@@ -2017,5 +2052,30 @@ mod tests {
         a.prompt = None;
         assert_eq!(agent_chip_label(&a), "Oh My Pi · exited");
         assert_eq!(agent_pulse_color(a.status), None);
+    }
+
+    #[test]
+    fn loc_tooltip_includes_unpushed_commit_counts() {
+        let empty = git::Loc::default();
+        assert_eq!(loc_tooltip(&empty, 1), "1 unpushed commit");
+        assert_eq!(loc_tooltip(&empty, 3), "3 unpushed commits");
+
+        let committed = git::Loc {
+            committed: (12, 4),
+            uncommitted: (0, 0),
+            base: Some("origin/main".into()),
+        };
+        assert_eq!(loc_tooltip(&committed, 0), "+12 / -4 since origin/main");
+        assert_eq!(loc_tooltip(&committed, 2), "+12 / -4 since origin/main · 2 unpushed commits");
+
+        let both = git::Loc {
+            committed: (12, 4),
+            uncommitted: (3, 1),
+            base: Some("origin/main".into()),
+        };
+        assert_eq!(
+            loc_tooltip(&both, 1),
+            "Since origin/main: +12 / -4 · Uncommitted: +3 / -1 · 1 unpushed commit"
+        );
     }
 }
