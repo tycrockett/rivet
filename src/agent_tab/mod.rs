@@ -349,6 +349,9 @@ struct LiveAgent {
     /// True while auto-scroll should track content growth: set when a turn
     /// starts or the user scrolls back to the bottom, cleared on scrolling up.
     follow_tail: Rc<Cell<bool>>,
+    /// Persisted scroll offset, viewport anchor, and measured entry heights
+    /// across tab/worktree switches and column moves.
+    scroll_memory: Rc<RefCell<ScrollMemory>>,
     /// Wall-clock timestamp (`unix_ms`) when this session started loading.
     started_at_ms: f64,
     /// True once the one-shot `/r` load dot-wave animation has been triggered.
@@ -445,6 +448,7 @@ impl LiveAgent {
             applied_default_mode: Rc::new(Cell::new(applied_default_mode)),
             commands: signal(Vec::new()),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms,
             wave_played: Rc::new(Cell::new(wave_played)),
             active_todo: signal(None),

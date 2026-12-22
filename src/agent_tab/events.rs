@@ -718,6 +718,8 @@ pub(super) fn reconcile_daemon_snapshot(
 ) {
     if clear_existing {
         live.entries.set(Vec::new());
+        live.follow_tail.set(true);
+        live.scroll_memory.borrow_mut().reset_transcript();
         live.tool_calls.borrow_mut().clear();
         live.answered_ask_tools.borrow_mut().clear();
         live.active_todo.set(None);
@@ -2036,6 +2038,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             *live.last_turn_usage.borrow_mut() = None;
             *live.pending_ask_input.borrow_mut() = None;
             live.follow_tail.set(true);
+            live.scroll_memory.borrow_mut().saved = None;
             finish_assistant(live);
             let preview = prompt_preview(&text);
             let parsed_attachments = deserialize_attachments(attachments);
@@ -2203,6 +2206,8 @@ pub(super) fn parse_session_command(text: &str) -> Option<SessionCommand> {
 
 pub(super) fn clear_transcript_for_reload(live: &LiveAgent) {
     live.entries.set(Vec::new());
+    live.follow_tail.set(true);
+    live.scroll_memory.borrow_mut().reset_transcript();
     live.tool_calls.borrow_mut().clear();
     live.answered_ask_tools.borrow_mut().clear();
     live.pr_refreshed_tools.borrow_mut().clear();

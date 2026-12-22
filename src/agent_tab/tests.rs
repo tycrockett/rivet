@@ -2315,6 +2315,7 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: owner.run(|| signal(Vec::new())),
                 follow_tail: Rc::new(Cell::new(true)),
+                scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
                 active_todo: owner.run(|| signal(None)),
@@ -2819,6 +2820,7 @@ fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: 0.0,
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -3035,6 +3037,7 @@ fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: nsh_core::time::unix_ms(),
             wave_played,
             active_todo: owner.run(|| signal(None)),
@@ -3236,6 +3239,7 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: 0.0,
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -3636,6 +3640,7 @@ fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: owner.run(|| signal(Vec::new())),
                 follow_tail: Rc::new(Cell::new(true)),
+                scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
                 active_todo: owner.run(|| signal(None)),
@@ -3751,6 +3756,7 @@ fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() 
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: owner.run(|| signal(Vec::new())),
                 follow_tail: Rc::new(Cell::new(true)),
+                scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
                 active_todo: owner.run(|| signal(None)),
@@ -3930,6 +3936,7 @@ fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion(
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: owner.run(|| signal(Vec::new())),
                 follow_tail: Rc::new(Cell::new(true)),
+                scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
                 active_todo: owner.run(|| signal(None)),
@@ -4172,6 +4179,7 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
                     follow_tail: Rc::new(Cell::new(true)),
+                    scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),
@@ -4580,6 +4588,7 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
                     follow_tail: Rc::new(Cell::new(true)),
+                    scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),
@@ -4822,6 +4831,7 @@ fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
                     follow_tail: Rc::new(Cell::new(true)),
+                    scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),
@@ -5098,6 +5108,7 @@ fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: signal(Vec::new()),
                 follow_tail: Rc::new(Cell::new(true)),
+                scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
                 active_todo: signal(None),
@@ -5288,6 +5299,7 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
                 applied_default_mode: Rc::new(Cell::new(false)),
                 commands: signal(Vec::new()),
                 follow_tail: Rc::new(Cell::new(true)),
+                scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
                 active_todo: signal(None),
@@ -5932,6 +5944,7 @@ fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
                 applied_default_mode: Rc::new(Cell::new(true)),
                 commands: signal(Vec::new()),
                 follow_tail: Rc::new(Cell::new(true)),
+                scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                 started_at_ms: 0.0,
                 wave_played: Rc::new(Cell::new(true)),
                 active_todo: signal(None),
@@ -6299,6 +6312,7 @@ fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
                     follow_tail: Rc::new(Cell::new(true)),
+                    scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),
@@ -6804,6 +6818,7 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(follow_tail)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: 0.0,
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -7174,6 +7189,725 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
 }
 
 #[test]
+fn scroll_anchor_and_tail_seek_restore_handle_mid_top_culled_and_user_cancel() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let (_owner, entries) = Owner::detached().run(|| {
+                create_root(|| {
+                    (1_u64..=10)
+                        .map(|k| ThreadEntry {
+                            key: k,
+                            kind: EntryKind::Assistant {
+                                text: signal(format!("Entry {k}")),
+                                streaming: signal(false),
+                                turn_meta: signal(None),
+                            },
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
+
+            // Mounted entries 4..=7 around scroll_y = 630; even if offscreen estimates
+            // for 1..=3 differ wildly, compute_scroll_anchor picks mounted entry 5.
+            let mut mounted = HashMap::new();
+            mounted.insert(4, (450.0, 140.0)); // 450..602 (with 12px gap)
+            mounted.insert(5, (602.0, 150.0)); // 602..764
+            mounted.insert(6, (764.0, 120.0));
+            let mut measured = HashMap::new();
+            for k in 1_u64..=10 {
+                measured.insert(k, 140.0);
+            }
+
+            let anchor = compute_scroll_anchor(&entries, &mounted, &measured, 630.0).expect("anchor");
+            assert_eq!(anchor, ScrollAnchor { key: 5, offset: 28.0 });
+
+            // Direct hit when entry 5 is mounted at a shifted origin (e.g. culled entries
+            // above shrank on remount): resolves exact origin + offset.
+            let mut shifted_mounted = HashMap::new();
+            shifted_mounted.insert(5, (480.0, 150.0));
+            let saved = SavedScroll { y: 630.0, anchor: Some(anchor) };
+            assert_eq!(
+                resolve_restore_target(saved, &entries, &shifted_mounted, &measured),
+                (508.0, true)
+            );
+
+            // Extrapolation when entry 5 is not mounted yet, using nearest mounted entry 8:
+            let mut far_mounted = HashMap::new();
+            far_mounted.insert(8, (1100.0, 140.0));
+            let (extrap_y, exact) = resolve_restore_target(saved, &entries, &far_mounted, &measured);
+            assert!(!exact);
+            // 3 entries (5, 6, 7) * (140 + 12) = 456 above entry 8 -> 1100 - 456 + 28 = 672
+            assert!((extrap_y - 672.0).abs() < 0.5, "got {extrap_y}");
+
+            // Top-of-transcript saved scroll (y = 0.0, follow_tail = false) mounts Idle at y = 0.
+            let top_saved = SavedScroll { y: 0.0, anchor: Some(ScrollAnchor { key: 1, offset: -16.0 }) };
+            let mut top_state = TailSeekState::for_mount(false, Some(top_saved));
+            assert_eq!(top_state.seek, BottomSeek::Idle);
+            assert_eq!(top_state.on_viewport_layout(600.0, false, false).cmd, ScrollCmd::None);
+            assert_eq!(top_state.on_content_layout(4000.0, false, false).cmd, ScrollCmd::None);
+
+            // Mid-transcript restore clamps to initial estimated max_y, then advances when
+            // culled content grows, refines on exact anchor hit, and cancels on user wheel.
+            let mut s = TailSeekState::for_mount(false, Some(SavedScroll { y: 2400.0, anchor: Some(anchor) }));
+            assert!(s.is_restoring());
+            assert_eq!(s.on_viewport_layout(600.0, false, false).cmd, ScrollCmd::None);
+            // Initial estimated content height 2200 -> max_y = 1600, so SnapTo clamps to 1600.
+            let a1 = s.on_content_layout(2200.0, false, false);
+            assert_eq!(a1.cmd, ScrollCmd::SnapTo(1600.0));
+            let (follow, a2) = s.on_scroll(1600.0, 2200.0, 600.0, false);
+            assert!(!follow);
+            assert_eq!(a2.cmd, ScrollCmd::None);
+            // Culled content expands to 3600 -> max_y = 3000 -> advances to full 2400.
+            let a3 = s.on_content_layout(3600.0, false, false);
+            assert_eq!(a3.cmd, ScrollCmd::SnapTo(2400.0));
+            let (follow, _) = s.on_scroll(2400.0, 3600.0, 600.0, false);
+            assert!(!follow);
+            // Exact anchor hit refines to 2180.
+            let a4 = s.on_restore_target(2180.0, true);
+            assert_eq!(a4.cmd, ScrollCmd::SnapTo(2180.0));
+            let (follow, _) = s.on_scroll(2180.0, 3600.0, 600.0, false);
+            assert!(!follow);
+            // Manual wheel scroll while content height is stable cancels Restore immediately.
+            let (follow, a5) = s.on_scroll(2050.0, 3600.0, 600.0, false);
+            assert!(!follow);
+            assert_eq!(s.seek, BottomSeek::Idle);
+            assert!(a5.cancel_timer);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("test runs in core");
+}
+
+#[test]
+fn agent_view_preserves_scroll_position_across_tab_switches() {
+    use nsh_core::{
+        ApproxTextEngine, AttachmentAlignments, AttributedText, Command, Core, EventKind, EventPayload,
+        MountItem, Op, PayloadValue, TextEngine, TextLayout,
+        element::{JsEvent, Root, RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings, state::AgentTab};
+
+    #[derive(Clone, Copy)]
+    struct TallerMeasuredTextEngine;
+
+    impl TextEngine for TallerMeasuredTextEngine {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            ApproxTextEngine.prepare(text)
+        }
+
+        fn prepare_aligned(&self, text: &AttributedText, alignments: &AttachmentAlignments) -> Self::Prepared {
+            ApproxTextEngine.prepare_aligned(text, alignments)
+        }
+
+        fn first_baseline(&self, prepared: &Self::Prepared, max_width: Points) -> Option<Points> {
+            ApproxTextEngine.first_baseline(prepared, max_width).map(|b| Points(b.0 * 1.45))
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            let sz = ApproxTextEngine.measure(prepared, max_width);
+            Size::new(sz.width, Points((sz.height.0 * 1.45).ceil()))
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            ApproxTextEngine.layout(prepared, size)
+        }
+    }
+
+    const TAB_A: u64 = 999_911;
+    const TAB_B: u64 = 999_912;
+    const TAB_VIRTUAL: u64 = 999_913;
+
+    thread_local! {
+        static ACTIVE_TAB_PRESERVE: Cell<Option<Signal<u64>>> = const { Cell::new(None) };
+    }
+
+    fn make_live(tag: &str, turns: usize) -> LiveAgent {
+        let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+            create_root(|| {
+                let mut list = Vec::new();
+                for i in 0..turns {
+                    list.push(ThreadEntry {
+                        key: next_key(),
+                        kind: EntryKind::User {
+                            text: signal(format!("[{tag}] User turn {i}: inspect module {i}.")),
+                            attachments: signal(Vec::new()),
+                            animate_in: signal(None),
+                        },
+                    });
+                    list.push(ThreadEntry {
+                        key: next_key(),
+                        kind: EntryKind::Assistant {
+                            text: signal(format!(
+                                "[{tag}] Assistant reply {i}.\n\n[{tag}] Detailed paragraph for turn {i} that wraps across multiple lines so real measured height differs substantially from culled height estimates.\n\n[{tag}] Conclusion for turn {i}."
+                            )),
+                            streaming: signal(false),
+                            turn_meta: signal(None),
+                        },
+                    });
+                }
+                (
+                    signal(list),
+                    signal(vec![ComposerSegment::new_text_in_current_owner(String::new())]),
+                    signal(Vec::new()),
+                    signal(None),
+                )
+            })
+        });
+        LiveAgent {
+            owner,
+            agent_name: owner.run(|| signal("Agent".into())),
+            harness: "omp".into(),
+            cwd: "/tmp".into(),
+            client: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(1)),
+            entries,
+            tool_calls: Rc::new(RefCell::new(HashMap::new())),
+            permission: owner.run(|| signal(None)),
+            permission_queue_len: owner.run(|| signal(0)),
+            permission_queue: owner.run(|| signal(Vec::new())),
+            permission_cursor: owner.run(|| signal(0)),
+            pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+            question: owner.run(|| signal(None)),
+            pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+            pending_ask_input: Rc::new(RefCell::new(None)),
+            turn_had_ask_tool: Rc::new(Cell::new(false)),
+            turn_had_elicitation: Rc::new(Cell::new(false)),
+            answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+            pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+            turn_pr_refreshed: Rc::new(Cell::new(false)),
+            last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+            error: owner.run(|| signal(None)),
+            composer_segments,
+            attachments,
+            queued_prompts: owner.run(|| signal(Vec::new())),
+            prompt_nav: owner.run(|| signal(None)),
+            supports_steering: owner.run(|| signal(false)),
+            force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+            local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+            submit_pulse: owner.run(|| signal((0, false))),
+            pending_focus,
+            next_image_num: Rc::new(Cell::new(1)),
+            status: owner.run(|| signal(AgentStatus::Idle)),
+            model: owner.run(|| signal(None)),
+            models: owner.run(|| signal(None)),
+            modes: owner.run(|| signal(None)),
+            config_options: owner.run(|| signal(Vec::new())),
+            plan: owner.run(|| signal(Vec::new())),
+            activity_status: owner.run(|| signal(None)),
+            last_turn_usage: Rc::new(RefCell::new(None)),
+            turn_started_at_ms: Rc::new(Cell::new(None)),
+            turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+            path_cache_rev: owner.run(|| signal(0)),
+            usage: owner.run(|| signal(None)),
+            applied_default_mode: Rc::new(Cell::new(false)),
+            commands: owner.run(|| signal(Vec::new())),
+            follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
+            started_at_ms: 0.0,
+            wave_played: Rc::new(Cell::new(true)),
+            active_todo: owner.run(|| signal(None)),
+            active_todo_expanded: owner.run(|| signal(true)),
+            superseded_todos: owner.run(|| signal(HashSet::new())),
+            parked_walk: owner.run(|| signal(None)),
+            paused_walk_badge: owner.run(|| signal(None)),
+            parked_overlay: owner.run(|| signal(None)),
+            parked_count: owner.run(|| signal(0)),
+            pending_queue_clear: Rc::new(RefCell::new(None)),
+            pending_reload: Rc::new(RefCell::new(None)),
+            spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+            mcp_drift_dismissed_rev: owner.run(|| signal(0)),
+            outage: OutageSignals::new(owner),
+            mcp_auth: McpAuthSignals::new(owner),
+        }
+    }
+
+    #[component]
+    fn TestPreserveHost() -> impl IntoElement {
+        theme::provide();
+        let make_tab = |id: u64, label: &str| AgentTab {
+            id,
+            cwd: "/tmp".into(),
+            program: "omp".into(),
+            args: vec!["acp".into()],
+            label: label.into(),
+            command: "omp acp".into(),
+            status: AgentStatus::Idle,
+            session_id: None,
+            daemon_session_id: None,
+            model: None,
+            prompt: None,
+        };
+        let shell = Shell {
+            settings: signal(Settings {
+                directory: "/tmp".into(),
+                home: "/tmp".into(),
+                tabs: Vec::new(),
+                pinned: Vec::new(),
+                groups: Vec::new(),
+                group_ids: Default::default(),
+                bookmarks: Default::default(),
+                commands: Default::default(),
+                extra: Default::default(),
+            }),
+            terms: signal(Vec::new()),
+            docs: signal(Vec::new()),
+            webs: signal(Vec::new()),
+            agents: signal(vec![
+                make_tab(TAB_A, "tab-a"),
+                make_tab(TAB_B, "tab-b"),
+                make_tab(TAB_VIRTUAL, "tab-virtual"),
+            ]),
+            changes: signal(Vec::new()),
+            settings_tab: signal(None),
+            columns: signal(HashMap::new()),
+            statuses: signal(HashMap::new()),
+            pr_refresh: signal(HashMap::new()),
+            file_refresh: signal(HashMap::new()),
+            changes_refresh: signal(HashMap::new()),
+            sidebar_open: signal(true),
+            collapse: signal(Collapse::default()),
+            collapse_tick: signal(0),
+            panes_overlay: signal(false),
+            focus_pending: signal(false),
+            key_terminal: signal(None),
+            run_id: signal(0),
+        };
+        provide_context(shell);
+
+        SESSIONS.with(|s| {
+            s.borrow_mut().insert(TAB_A, make_live("a", 24));
+            s.borrow_mut().insert(TAB_B, make_live("b", 12));
+            s.borrow_mut().insert(TAB_VIRTUAL, make_live("virt", 40)); // 80 entries >= VIRTUALIZE_THRESHOLD
+        });
+
+        let active = signal(TAB_A);
+        ACTIVE_TAB_PRESERVE.with(|c| c.set(Some(active)));
+
+        view().flex_1().child(each(
+            move || vec![active.get()],
+            |id| *id,
+            move |id, _| agent_view().tab(id.get_untracked() as u32).group(0).flex_1().into_element(),
+        ))
+    }
+
+    struct SimScroll {
+        id: u32,
+        y: f32,
+        content_h: f32,
+        viewport_h: f32,
+        applied: u32,
+        anim_target: Option<f32>,
+        pressable_views: HashSet<u32>,
+        view_sizes: HashMap<u32, Size<Points>>,
+    }
+
+    impl SimScroll {
+        fn new() -> Self {
+            Self {
+                id: 0,
+                y: 0.0,
+                content_h: 0.0,
+                viewport_h: 0.0,
+                applied: 0,
+                anim_target: None,
+                pressable_views: HashSet::new(),
+                view_sizes: HashMap::new(),
+            }
+        }
+
+        fn down_arrow_btn(&self) -> Option<u32> {
+            self.pressable_views.iter().copied().find(|id| {
+                self.view_sizes.get(id).is_some_and(|sz| {
+                    (sz.width.0 - 30.0).abs() < 0.5 && (sz.height.0 - 30.0).abs() < 0.5
+                })
+            })
+        }
+
+        fn max_y(&self) -> f32 {
+            (self.content_h - self.viewport_h).max(0.0)
+        }
+
+        fn scroll_payload(&self) -> EventPayload {
+            EventPayload::Map(vec![
+                ("offset", PayloadValue::Point(point(px(0.0), px(self.y)))),
+                ("contentSize", PayloadValue::Size(Size::new(px(720.0), px(self.content_h)))),
+                ("size", PayloadValue::Size(Size::new(px(720.0), px(self.viewport_h)))),
+                ("zoomScale", PayloadValue::Number(1.0)),
+            ])
+        }
+
+        fn user_scroll_to(&mut self, core: &mut Core<TallerMeasuredTextEngine>, target_y: f32) {
+            // Simulate a user drag/wheel scroll so any active seek cancels cleanly.
+            let _ = core.component_event(
+                self.id,
+                EventKind::ScrollDragStart,
+                &EventPayload::Scroll(point(px(0.0), px(self.y))),
+            );
+            self.y = target_y.clamp(0.0, self.max_y());
+            core.set_scroll_offset(self.id, point(px(0.0), px(self.y)), self.applied);
+            let payload = self.scroll_payload();
+            let _ = core.component_event(self.id, EventKind::Scroll, &payload);
+            let _ = core.component_event(
+                self.id,
+                EventKind::ScrollDragEnd,
+                &EventPayload::Scroll(point(px(0.0), px(self.y))),
+            );
+            let _ = core.component_event(
+                self.id,
+                EventKind::ScrollEnd,
+                &EventPayload::Scroll(point(px(0.0), px(self.y))),
+            );
+            self.pump(core);
+        }
+
+        fn apply_batch(&mut self, batch: &nsh_core::MountBatch, core: &mut Core<TallerMeasuredTextEngine>) -> bool {
+            let mut moved = false;
+            for item in &batch.items {
+                match item {
+                    MountItem::Create { id, kind: nsh_core::ViewKind::Scroll } => {
+                        if self.id == 0 {
+                            self.id = *id;
+                        }
+                    }
+                    MountItem::Delete { id } => {
+                        if *id == self.id {
+                            self.id = 0;
+                            self.y = 0.0;
+                            self.content_h = 0.0;
+                            self.viewport_h = 0.0;
+                            self.applied = 0;
+                            self.anim_target = None;
+                        }
+                        self.pressable_views.remove(id);
+                        self.view_sizes.remove(id);
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            self.pressable_views.insert(*id);
+                        } else {
+                            self.pressable_views.remove(id);
+                        }
+                    }
+                    MountItem::Frame { id, frame } => {
+                        self.view_sizes.insert(*id, frame.size);
+                        if *id == self.id {
+                            self.viewport_h = frame.size.height.0;
+                        }
+                    }
+                    MountItem::ScrollContent { id, size } if *id == self.id => {
+                        self.content_h = size.height.0;
+                    }
+                    MountItem::ScrollBy { id, dy, .. } if *id == self.id => {
+                        self.applied += 1;
+                        let max_y = self.max_y();
+                        self.y = (self.y + dy.0).clamp(0.0, max_y);
+                        if let Some(t) = self.anim_target.as_mut() {
+                            *t = (*t + dy.0).clamp(0.0, max_y);
+                        }
+                        moved = true;
+                    }
+                    MountItem::Command { id, command: Command::ScrollTo { y, animated, .. } } if *id == self.id => {
+                        self.applied += 1;
+                        let target = y.0.clamp(0.0, self.max_y());
+                        if *animated {
+                            self.anim_target = Some(target);
+                        } else {
+                            self.anim_target = None;
+                            self.y = target;
+                            moved = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if moved && self.id != 0 {
+                core.set_scroll_offset(self.id, point(px(0.0), px(self.y)), self.applied);
+                let payload = self.scroll_payload();
+                let _ = core.component_event(self.id, EventKind::Scroll, &payload);
+            }
+            moved
+        }
+
+        fn pump(&mut self, core: &mut Core<TallerMeasuredTextEngine>) {
+            let mut events = Vec::new();
+            for _ in 0..50 {
+                core.begin_mount_turn();
+                let batch = core.commit();
+                let mut activity = false;
+                if let Some(ref b) = batch {
+                    activity |= self.apply_batch(b, core);
+                }
+                events.clear();
+                core.take_events(&mut events);
+                for ev in events.drain(..) {
+                    if let JsEvent::Event(id, kind, payload) = ev {
+                        let _ = core.component_event(id, kind, &payload);
+                        activity = true;
+                    }
+                }
+                if let Some(target) = self.anim_target {
+                    let next_y = if (target - self.y).abs() <= 1.0 {
+                        self.anim_target = None;
+                        target
+                    } else {
+                        self.y + (target - self.y) * 0.45
+                    };
+                    self.y = next_y;
+                    core.set_scroll_offset(self.id, point(px(0.0), px(self.y)), self.applied);
+                    let payload = self.scroll_payload();
+                    let _ = core.component_event(self.id, EventKind::Scroll, &payload);
+                    if self.anim_target.is_none() {
+                        let end_payload = EventPayload::Scroll(point(px(0.0), px(self.y)));
+                        let _ = core.component_event(self.id, EventKind::ScrollEnd, &end_payload);
+                    }
+                    activity = true;
+                }
+                if !activity && !core.has_paced_mounts() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let switch_to = |core: &mut Core<TallerMeasuredTextEngine>, sim: &mut SimScroll, tab_id: u64, call: u32| {
+        core.apply(Op::Rust(RustOp {
+            call,
+            run: RustCall::Op(Box::new(move |_| {
+                ACTIVE_TAB_PRESERVE.with(|c| c.get().expect("active signal").set(tab_id));
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .expect("switch tab");
+        if let Some(batch) = core.commit() {
+            sim.apply_batch(&batch, core);
+        }
+        sim.pump(core);
+    };
+
+    let mut core = Core::new(TallerMeasuredTextEngine, Size::new(px(800.0), px(600.0)));
+    core.mount_root(&Root::new::<TestPreserveHost>(|| ()));
+    let mut sim = SimScroll::new();
+    let initial_batch = core.commit().expect("initial mount");
+    sim.apply_batch(&initial_batch, &mut core);
+    sim.pump(&mut core);
+
+    // 1. Tab A initially lands at the bottom.
+    assert!((sim.max_y() - sim.y).abs() <= 1.0, "initial mount should land at bottom: y={} max_y={}", sim.y, sim.max_y());
+
+    // 2. Scroll Tab A up to the middle, switch to Tab B, and switch back to Tab A.
+    //    First scroll through the top so entries above our reading position are
+    //    measured for real (the hardest culling case on remount).
+    sim.user_scroll_to(&mut core, 0.0);
+    let mid_y = (sim.max_y() * 0.45).round();
+    sim.user_scroll_to(&mut core, mid_y);
+    let saved_before_switch = SESSIONS.with(|s| {
+        let live = s.borrow().get(&TAB_A).cloned().expect("tab A");
+        assert!(!live.follow_tail.get(), "scrolling up should clear follow_tail");
+        live.scroll_memory.borrow().saved.expect("saved scroll should be recorded")
+    });
+    assert!(
+        (saved_before_switch.y - sim.y).abs() <= 2.0,
+        "saved_before_switch.y={} vs sim.y={} (requested mid_y={})",
+        saved_before_switch.y,
+        sim.y,
+        mid_y
+    );
+    assert!(sim.down_arrow_btn().is_some(), "down-arrow should be visible when scrolled up");
+
+    switch_to(&mut core, &mut sim, TAB_B, 10);
+    assert!((sim.max_y() - sim.y).abs() <= 1.0, "Tab B should land at its bottom");
+
+    switch_to(&mut core, &mut sim, TAB_A, 11);
+    let follow_after = SESSIONS.with(|s| s.borrow().get(&TAB_A).unwrap().follow_tail.get());
+    assert!(!follow_after, "returning to scrolled-up Tab A must keep follow_tail=false");
+    assert!(
+        sim.y > 100.0 && sim.y < sim.max_y() - 100.0,
+        "returning to scrolled-up Tab A must not jump to top or bottom: y={}, max_y={}",
+        sim.y,
+        sim.max_y()
+    );
+    assert!(sim.down_arrow_btn().is_some(), "down-arrow must remain visible after restoring mid-transcript");
+    let restored_y_first = sim.y;
+    // Trigger an Idle save at the exact restored y without moving to verify the
+    // viewport is anchored to the exact same entry + pixel offset.
+    sim.user_scroll_to(&mut core, restored_y_first);
+    let saved_after_switch = SESSIONS.with(|s| {
+        s.borrow()
+            .get(&TAB_A)
+            .unwrap()
+            .scroll_memory
+            .borrow()
+            .saved
+            .expect("saved after switch")
+    });
+    let before_anchor = saved_before_switch.anchor.expect("anchor before switch");
+    let after_anchor = saved_after_switch.anchor.expect("anchor after switch");
+    assert_eq!(
+        after_anchor.key, before_anchor.key,
+        "returning to Tab A must land on the exact same anchor entry: before={:?} after={:?}",
+        before_anchor, after_anchor
+    );
+    assert!(
+        (after_anchor.offset - before_anchor.offset).abs() <= 2.0,
+        "returning to Tab A must land at the same offset within the anchor entry: before={:?} after={:?}",
+        before_anchor, after_anchor
+    );
+
+    // 2b. Mouse-wheel scroll up (EventKind::Scroll without ScrollDragStart) also
+    //     persists and restores cleanly across tab switches.
+    let wheel_y = (sim.y - 220.0).max(40.0);
+    sim.y = wheel_y;
+    core.set_scroll_offset(sim.id, point(px(0.0), px(sim.y)), sim.applied);
+    let wheel_payload = sim.scroll_payload();
+    let _ = core.component_event(sim.id, EventKind::Scroll, &wheel_payload);
+    sim.pump(&mut core);
+    let wheel_saved = SESSIONS.with(|s| {
+        s.borrow()
+            .get(&TAB_A)
+            .unwrap()
+            .scroll_memory
+            .borrow()
+            .saved
+            .expect("wheel saved scroll")
+    });
+    switch_to(&mut core, &mut sim, TAB_B, 24);
+    switch_to(&mut core, &mut sim, TAB_A, 25);
+    let restored_y_first = sim.y;
+    sim.user_scroll_to(&mut core, restored_y_first);
+    let wheel_after = SESSIONS.with(|s| {
+        s.borrow()
+            .get(&TAB_A)
+            .unwrap()
+            .scroll_memory
+            .borrow()
+            .saved
+            .expect("wheel saved after switch")
+    });
+    let wheel_before_anchor = wheel_saved.anchor.expect("wheel before anchor");
+    let wheel_after_anchor = wheel_after.anchor.expect("wheel after anchor");
+    assert_eq!(
+        wheel_after_anchor.key, wheel_before_anchor.key,
+        "wheel-scrolled position must restore exact anchor entry: before={:?} after={:?}",
+        wheel_before_anchor, wheel_after_anchor
+    );
+    assert!(
+        (wheel_after_anchor.offset - wheel_before_anchor.offset).abs() <= 2.0,
+        "wheel-scrolled position must restore exact offset within anchor entry: before={:?} after={:?}",
+        wheel_before_anchor, wheel_after_anchor
+    );
+
+    // 3. Switch away, stream new replies into Tab A while unmounted, and switch back:
+    //    must remain at the user's reading position instead of jumping to the new bottom.
+    switch_to(&mut core, &mut sim, TAB_B, 12);
+    core.apply(Op::Rust(RustOp {
+        call: 13,
+        run: RustCall::Op(Box::new(|_| {
+            let live = SESSIONS.with(|s| s.borrow().get(&TAB_A).cloned().unwrap());
+            for i in 200..208 {
+                append_assistant(
+                    &live,
+                    format!("Background reply {i}.\n\nMore prose for {i} so content grows significantly."),
+                );
+            }
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("append replies while unmounted");
+    switch_to(&mut core, &mut sim, TAB_A, 14);
+    assert!(
+        (sim.y - restored_y_first).abs() <= 2.0,
+        "background replies while away must not move scrolled-up reading position: before={}, after={}, max_y={}",
+        restored_y_first,
+        sim.y,
+        sim.max_y()
+    );
+    assert!(sim.down_arrow_btn().is_some());
+
+    // 4. Scroll Tab A all the way to the very top (y = 0), switch to Tab B and back:
+    //    must stay at y = 0 (not snap to bottom).
+    sim.user_scroll_to(&mut core, 0.0);
+    assert!(sim.y <= 0.5);
+    switch_to(&mut core, &mut sim, TAB_B, 15);
+    switch_to(&mut core, &mut sim, TAB_A, 16);
+    assert!(
+        sim.y <= 0.5,
+        "returning to Tab A scrolled to top must stay at y=0, got y={}, max_y={}",
+        sim.y,
+        sim.max_y()
+    );
+    assert!(sim.down_arrow_btn().is_some());
+
+    // 5. Click down-arrow once -> reaches bottom & re-enables follow_tail;
+    //    switch away, append more replies, switch back -> lands at new bottom.
+    let btn = sim.down_arrow_btn().expect("down-arrow button");
+    assert!(core.component_event(btn, EventKind::Press, &EventPayload::None));
+    sim.pump(&mut core);
+    assert!((sim.max_y() - sim.y).abs() <= 1.0, "down-arrow click must reach bottom");
+    assert!(SESSIONS.with(|s| s.borrow().get(&TAB_A).unwrap().follow_tail.get()));
+    switch_to(&mut core, &mut sim, TAB_B, 17);
+    core.apply(Op::Rust(RustOp {
+        call: 18,
+        run: RustCall::Op(Box::new(|_| {
+            let live = SESSIONS.with(|s| s.borrow().get(&TAB_A).cloned().unwrap());
+            for i in 300..306 {
+                append_assistant(&live, format!("Tail reply {i}.\n\nExtra tail content {i}."));
+            }
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("append tail replies");
+    switch_to(&mut core, &mut sim, TAB_A, 19);
+    assert!(
+        (sim.max_y() - sim.y).abs() <= 1.0,
+        "tab left at bottom must follow new replies to true bottom: y={}, max_y={}",
+        sim.y,
+        sim.max_y()
+    );
+    assert!(sim.down_arrow_btn().is_none());
+
+    // 6. Virtualized session (80 entries >= VIRTUALIZE_THRESHOLD): scroll to middle,
+    //    switch to Tab B and back -> must restore the exact mid-transcript offset.
+    switch_to(&mut core, &mut sim, TAB_VIRTUAL, 20);
+    assert!((sim.max_y() - sim.y).abs() <= 1.0, "virtualized tab initially lands at bottom");
+    let virt_mid = (sim.max_y() * 0.5).round();
+    sim.user_scroll_to(&mut core, virt_mid);
+    let virt_y_before = sim.y;
+    assert!(virt_y_before > 500.0 && virt_y_before < sim.max_y() - 500.0);
+    switch_to(&mut core, &mut sim, TAB_B, 21);
+    switch_to(&mut core, &mut sim, TAB_VIRTUAL, 22);
+    assert!(
+        (sim.y - virt_y_before).abs() <= 2.0,
+        "virtualized tab switch must restore exact scroll offset: before={}, after={}, max_y={}",
+        virt_y_before,
+        sim.y,
+        sim.max_y()
+    );
+    assert!(!SESSIONS.with(|s| s.borrow().get(&TAB_VIRTUAL).unwrap().follow_tail.get()));
+    assert!(sim.down_arrow_btn().is_some());
+
+    // Clean up session state.
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 23,
+        run: RustCall::Op(Box::new(|_| {
+            close(TAB_A);
+            close(TAB_B);
+            close(TAB_VIRTUAL);
+            ACTIVE_TAB_PRESERVE.with(|c| c.set(None));
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
+#[test]
 fn composer_submit_buttons_do_not_remount_while_typing() {
     use nsh_core::{
         ApproxTextEngine, Core, EventKind, MountItem, Op,
@@ -7280,6 +8014,7 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: 0.0,
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -7694,6 +8429,7 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: 0.0,
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -8326,6 +9062,7 @@ fn chat_spinner_mounts_text_shimmer_effect_and_tracks_label_bounds() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: nsh_core::time::unix_ms(),
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -8995,6 +9732,7 @@ fn multi_column_acp_tabs_never_steal_focus_from_each_other_or_palette() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: 0.0,
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -9492,6 +10230,7 @@ fn agent_view_sticky_prompt_tracks_real_layout_submission_and_scroll_up() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: 0.0,
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -9807,6 +10546,7 @@ fn paste_semantic_blocks_splits_preserves_links_protects_secrets_and_handles_edg
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
                     follow_tail: Rc::new(Cell::new(true)),
+                    scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),
@@ -10086,6 +10826,7 @@ fn paste_many_semantic_blocks_displays_all_cards_in_composer_ui() {
             applied_default_mode: Rc::new(Cell::new(false)),
             commands: owner.run(|| signal(Vec::new())),
             follow_tail: Rc::new(Cell::new(true)),
+            scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
             started_at_ms: 0.0,
             wave_played: Rc::new(Cell::new(true)),
             active_todo: owner.run(|| signal(None)),
@@ -10394,6 +11135,7 @@ fn stream_batcher_and_event_loop_coalesce_burst_updates() {
                     applied_default_mode: Rc::new(Cell::new(false)),
                     commands: signal(Vec::new()),
                     follow_tail: Rc::new(Cell::new(true)),
+                    scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
                     started_at_ms: 0.0,
                     wave_played: Rc::new(Cell::new(true)),
                     active_todo: signal(None),

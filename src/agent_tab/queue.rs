@@ -436,6 +436,7 @@ pub(super) fn force_dispatch_queued(shell: Shell, id: u64, live: &LiveAgent, que
             let blocks = build_prompt_blocks_for_cwd(&item.text, &item.attachments, Some(&live.cwd));
             live.error.set(None);
             live.follow_tail.set(true);
+            live.scroll_memory.borrow_mut().saved = None;
             finish_assistant(live);
             let preview = prompt_preview(&item.text);
             let (body, attached, animate_in) = live.owner.run(|| {
@@ -505,6 +506,7 @@ pub(super) fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, at
     *live.last_turn_usage.borrow_mut() = None;
     *live.pending_ask_input.borrow_mut() = None;
     live.follow_tail.set(true);
+    live.scroll_memory.borrow_mut().saved = None;
     finish_assistant(&live);
     let preview = prompt_preview(&display_text);
     let (body, attached, animate_in) = live.owner.run(|| {

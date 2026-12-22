@@ -871,23 +871,35 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
         });
     }
 
+    let (initial_follow, saved_scroll, initial_scroll_y, initial_viewport_h) = {
+        let follow = live.follow_tail.get();
+        let mem = live.scroll_memory.borrow();
+        let saved = if follow { None } else { mem.saved };
+        let effective_follow = follow || saved.is_none();
+        let init_y = match saved {
+            Some(s) => s.y.max(0.0),
+            None if effective_follow => mem.last_y.max(0.0),
+            None => 0.0,
+        };
+        (effective_follow, saved, init_y, mem.last_viewport_h)
+    };
+    live.follow_tail.set(initial_follow);
+
     let scroll_ref = element_ref();
-    let scroll_y = signal(0.0_f32);
+    let scroll_y = signal(initial_scroll_y);
     let content_h = signal(0.0_f32);
-    let viewport_h = signal(0.0_f32);
+    let viewport_h = signal(initial_viewport_h);
     let viewport_w = signal(0.0_f32);
-    let tail_state = Rc::new(RefCell::new(TailSeekState::new()));
+    let tail_state = Rc::new(RefCell::new(TailSeekState::for_mount(initial_follow, saved_scroll)));
     let seek_gen = Rc::new(Cell::new(0_u64));
     let view_alive = Rc::new(Cell::new(true));
-    // Mounting a fresh AgentView always starts its scroll view at y = 0; reset
-    // follow_tail so switching back from another worktree/tab lands at the bottom.
-    live.follow_tail.set(true);
     {
         let alive = view_alive.clone();
         cleanup(move || alive.set(false));
     }
     let user_bounds: Signal<HashMap<u64, (f32, f32)>> = signal(HashMap::new());
-    let measured_heights: Rc<RefCell<HashMap<u64, f32>>> = Rc::new(RefCell::new(HashMap::new()));
+    let entry_bounds: Rc<RefCell<HashMap<u64, (f32, f32)>>> = Rc::new(RefCell::new(HashMap::new()));
+    let scroll_memory = live.scroll_memory.clone();
 
     // In-transcript Cmd+F search & right-gutter turn outline tick rail (#3).
     let search_query = signal(String::new());
@@ -926,23 +938,37 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     });
     let jump_to_entry: Rc<dyn Fn(u64)> = {
         let entries = live.entries;
-        let heights = measured_heights.clone();
+        let mem = scroll_memory.clone();
+        let entry_bounds = entry_bounds.clone();
         let follow = live.follow_tail.clone();
         let tail_state = tail_state.clone();
         let seek_gen = seek_gen.clone();
         let alive = view_alive.clone();
         Rc::new(move |entry_key: u64| {
             expand_thought_if_matched(entries, entry_key);
-            let target = user_bounds
-                .with_untracked(|m| m.get(&entry_key).copied())
+            let target = entry_bounds
+                .borrow()
+                .get(&entry_key)
+                .copied()
+                .or_else(|| user_bounds.with_untracked(|m| m.get(&entry_key).copied()))
                 .or_else(|| {
-                    entries.with_untracked(|list| estimate_entry_offset(list, &heights.borrow(), entry_key))
+                    entries.with_untracked(|list| {
+                        estimate_entry_offset(list, &mem.borrow().measured_heights, entry_key)
+                    })
                 });
             if let Some((y, _h)) = target {
                 follow.set(false);
                 let action = tail_state.borrow_mut().cancel();
                 apply_tail_seek_action(action, scroll_ref, scroll_y, &tail_state, &seek_gen, &alive);
                 let dest = (y - 56.0).max(0.0);
+                {
+                    let mut m = mem.borrow_mut();
+                    m.last_y = dest;
+                    m.saved = Some(SavedScroll {
+                        y: dest,
+                        anchor: Some(ScrollAnchor { key: entry_key, offset: dest - y }),
+                    });
+                }
                 scroll_y.set(dest);
                 scroll_ref.scroll_to(point(px(0.0), px(dest)), true);
             }
@@ -998,7 +1024,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     let virtual_window = computed({
         let entries = live.entries;
         let status = live.status;
-        let heights = measured_heights.clone();
+        let mem = scroll_memory.clone();
         move || {
             let bucket = scroll_bucket.get();
             let vh = viewport_h.get();
@@ -1007,14 +1033,14 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                 AgentStatus::Starting | AgentStatus::Running | AgentStatus::Permission
             );
             entries.with(|list| {
-                compute_virtual_window(list, &heights.borrow(), bucket, vh, active)
+                compute_virtual_window(list, &mem.borrow().measured_heights, bucket, vh, active)
             })
         }
     });
     let sticky_overlay_h: Signal<Option<(u64, f32)>> = signal(None);
     let sticky_state = computed({
         let entries = live.entries;
-        let heights = measured_heights.clone();
+        let mem = scroll_memory.clone();
         move || {
             let sy = scroll_y.get();
             if sy <= 0.5 {
@@ -1023,12 +1049,13 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
             let win = virtual_window.get();
             let oh = sticky_overlay_h.get();
             let prompts: Vec<(u64, f32, f32)> = entries.with(|list| {
-                let measured = heights.borrow();
+                let mem_ref = mem.borrow();
+                let measured = &mem_ref.measured_heights;
                 let mut out = Vec::new();
                 let mut est_y = 16.0_f32;
                 user_bounds.with(|ub| {
                     for (idx, e) in list.iter().enumerate() {
-                        let row_h = entry_height_or_est(e, &measured);
+                        let row_h = entry_height_or_est(e, measured);
                         if matches!(e.kind, EntryKind::User { .. }) {
                             let mounted = idx >= win.start && idx < win.end;
                             let (row_y, actual_row_h) = if mounted {
@@ -1085,7 +1112,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     {
         let prompt_nav = live.prompt_nav;
         let entries_on_nav = live.entries;
-        let heights_on_nav = measured_heights.clone();
+        let mem_on_nav = scroll_memory.clone();
         let follow_on_nav = live.follow_tail.clone();
         let tail_on_nav = tail_state.clone();
         let gen_on_nav = seek_gen.clone();
@@ -1098,7 +1125,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                 .with_untracked(|m| m.get(&entry_key).copied())
                 .or_else(|| {
                     entries_on_nav.with_untracked(|list| {
-                        estimate_entry_offset(list, &heights_on_nav.borrow(), entry_key)
+                        estimate_entry_offset(list, &mem_on_nav.borrow().measured_heights, entry_key)
                     })
                 })
             else {
@@ -1117,6 +1144,14 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                 follow_on_nav.set(false);
                 let action = tail_on_nav.borrow_mut().cancel();
                 apply_tail_seek_action(action, scroll_ref, scroll_y, &tail_on_nav, &gen_on_nav, &alive_on_nav);
+                {
+                    let mut m = mem_on_nav.borrow_mut();
+                    m.last_y = target_y;
+                    m.saved = Some(SavedScroll {
+                        y: target_y,
+                        anchor: Some(ScrollAnchor { key: entry_key, offset: target_y - y }),
+                    });
+                }
                 scroll_ref.scroll_to(point(px(0.0), px(target_y)), true);
             }
         });
@@ -1198,8 +1233,12 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                     let tail_state = tail_state.clone();
                                     let seek_gen = seek_gen.clone();
                                     let alive = view_alive.clone();
+                                    let scroll_memory = scroll_memory.clone();
                                     move |b: &Bounds<Points>| {
                                         let vh = b.size.height.0;
+                                        if vh > 0.5 {
+                                            scroll_memory.borrow_mut().last_viewport_h = vh;
+                                        }
                                         if (viewport_h.get_untracked() - vh).abs() >= 0.5 {
                                             viewport_h.set(vh);
                                         }
@@ -1232,6 +1271,9 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                     let tail_state = tail_state.clone();
                                     let seek_gen = seek_gen.clone();
                                     let alive = view_alive.clone();
+                                    let scroll_memory = scroll_memory.clone();
+                                    let entry_bounds = entry_bounds.clone();
+                                    let entries = live.entries;
                                     move |ev: &ScrollEvent| {
                                         let y = ev.offset.y.0;
                                         let clamped = y.max(0.0);
@@ -1243,8 +1285,11 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                             content_h.set(ch);
                                         }
                                         let vh = ev.size.height.0;
-                                        if vh > 0.5 && (viewport_h.get_untracked() - vh).abs() >= 0.5 {
-                                            viewport_h.set(vh);
+                                        if vh > 0.5 {
+                                            scroll_memory.borrow_mut().last_viewport_h = vh;
+                                            if (viewport_h.get_untracked() - vh).abs() >= 0.5 {
+                                                viewport_h.set(vh);
+                                            }
                                         }
                                         let (next, action) = tail_state.borrow_mut().on_scroll(
                                             y,
@@ -1253,6 +1298,11 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                             follow_on_scroll.get(),
                                         );
                                         follow_on_scroll.set(next);
+                                        let seek_now = tail_state.borrow().seek;
+                                        if seek_now == BottomSeek::Idle {
+                                            record_scroll_memory(&scroll_memory, entries, &entry_bounds, clamped, next);
+                                        }
+                                        let action_is_none = action.cmd == ScrollCmd::None;
                                         apply_tail_seek_action(
                                             action,
                                             scroll_ref,
@@ -1261,17 +1311,34 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                             &seek_gen,
                                             &alive,
                                         );
+                                        if action_is_none && tail_state.borrow().is_restoring() {
+                                            refine_restore_target(
+                                                &scroll_memory,
+                                                entries,
+                                                &entry_bounds,
+                                                scroll_ref,
+                                                scroll_y,
+                                                &tail_state,
+                                                &seek_gen,
+                                                &alive,
+                                            );
+                                        }
                                     }
                                 })
                                 .on_scroll_drag_start({
                                     let tail_state = tail_state.clone();
                                     let seek_gen = seek_gen.clone();
                                     let alive = view_alive.clone();
+                                    let scroll_memory = scroll_memory.clone();
+                                    let entry_bounds = entry_bounds.clone();
+                                    let entries = live.entries;
                                     move |_: &Point<Points>| {
                                         let (next, action) = tail_state
                                             .borrow_mut()
                                             .on_scroll_drag_start(follow_on_drag.get());
                                         follow_on_drag.set(next);
+                                        let y = tail_state.borrow().actual_y.max(0.0);
+                                        record_scroll_memory(&scroll_memory, entries, &entry_bounds, y, next);
                                         apply_tail_seek_action(
                                             action,
                                             scroll_ref,
@@ -1292,8 +1359,21 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                     let tail_state = tail_state.clone();
                                     let seek_gen = seek_gen.clone();
                                     let alive = view_alive.clone();
+                                    let scroll_memory = scroll_memory.clone();
+                                    let entry_bounds = entry_bounds.clone();
+                                    let follow = live.follow_tail.clone();
+                                    let entries = live.entries;
                                     move |offset: &Point<Points>| {
                                         let action = tail_state.borrow_mut().on_scroll_end(offset.y.0);
+                                        if tail_state.borrow().seek == BottomSeek::Idle {
+                                            record_scroll_memory(
+                                                &scroll_memory,
+                                                entries,
+                                                &entry_bounds,
+                                                offset.y.0.max(0.0),
+                                                follow.get(),
+                                            );
+                                        }
                                         apply_tail_seek_action(
                                             action,
                                             scroll_ref,
@@ -1366,12 +1446,27 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                             |e| e.key,
                                             {
                                                 let live_entry = live.clone();
-                                                let heights = measured_heights.clone();
+                                                let scroll_memory = scroll_memory.clone();
+                                                let entry_bounds = entry_bounds.clone();
+                                                let tail_state = tail_state.clone();
+                                                let seek_gen = seek_gen.clone();
+                                                let alive = view_alive.clone();
                                                 move |entry, _| {
                                                     let item = entry.get_untracked();
                                                     let key = item.key;
                                                     let is_user = matches!(item.kind, EntryKind::User { .. });
-                                                    let heights = heights.clone();
+                                                    let scroll_memory = scroll_memory.clone();
+                                                    let entry_bounds = entry_bounds.clone();
+                                                    let tail_state = tail_state.clone();
+                                                    let seek_gen = seek_gen.clone();
+                                                    let alive = alive.clone();
+                                                    let entries = live_entry.entries;
+                                                    {
+                                                        let eb = entry_bounds.clone();
+                                                        cleanup(move || {
+                                                            eb.borrow_mut().remove(&key);
+                                                        });
+                                                    }
                                                     let is_search_hit = move || active_match_key.get() == Some(key);
                                                     view()
                                                         .w_full()
@@ -1388,16 +1483,28 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                             let h = b.size.height.0;
                                                             if h > 1.0 {
                                                                 {
-                                                                    let mut map = heights.borrow_mut();
-                                                                    let same = map
+                                                                    let mut mem = scroll_memory.borrow_mut();
+                                                                    let same = mem
+                                                                        .measured_heights
                                                                         .get(&key)
                                                                         .is_some_and(|prev| (*prev - h).abs() < 1.0);
                                                                     if !same {
-                                                                        map.insert(key, h);
+                                                                        mem.measured_heights.insert(key, h);
                                                                     }
                                                                 }
+                                                                let next = (b.origin.y.0, h);
+                                                                let bounds_changed = {
+                                                                    let mut map = entry_bounds.borrow_mut();
+                                                                    let same = map.get(&key).is_some_and(|&(py, ph)| {
+                                                                        (py - next.0).abs() < 0.5
+                                                                            && (ph - next.1).abs() < 0.5
+                                                                    });
+                                                                    if !same {
+                                                                        map.insert(key, next);
+                                                                    }
+                                                                    !same
+                                                                };
                                                                 if is_user {
-                                                                    let next = (b.origin.y.0, h);
                                                                     let same_ub = user_bounds.with_untracked(|m| {
                                                                         m.get(&key).is_some_and(|&(py, ph)| {
                                                                             (py - next.0).abs() < 0.5
@@ -1409,6 +1516,18 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                                             m.insert(key, next);
                                                                         });
                                                                     }
+                                                                }
+                                                                if bounds_changed && tail_state.borrow().is_restoring() {
+                                                                    refine_restore_target(
+                                                                        &scroll_memory,
+                                                                        entries,
+                                                                        &entry_bounds,
+                                                                        scroll_ref,
+                                                                        scroll_y,
+                                                                        &tail_state,
+                                                                        &seek_gen,
+                                                                        &alive,
+                                                                    );
                                                                 }
                                                             }
                                                         })
@@ -1501,7 +1620,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                             sticky_top,
                             sticky_overlay_h,
                             live.entries,
-                            measured_heights.clone(),
+                            scroll_memory.clone(),
                             user_bounds,
                             scroll_ref,
                             live.follow_tail.clone(),
@@ -1526,11 +1645,13 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                             show_scroll_down,
                             {
                                 let follow = live.follow_tail.clone();
+                                let scroll_memory = scroll_memory.clone();
                                 let tail_state = tail_state.clone();
                                 let seek_gen = seek_gen.clone();
                                 let alive = view_alive.clone();
                                 Rc::new(move || {
                                     follow.set(true);
+                                    scroll_memory.borrow_mut().saved = None;
                                     let action = tail_state.borrow_mut().start_animate_to_bottom();
                                     apply_tail_seek_action(
                                         action,
@@ -1638,40 +1759,248 @@ pub(super) fn next_follow_tail(follow: bool, y: f32, prev_y: f32, content_h: f32
 }
 
 /// Quiet duration (ms) with no further layout growth or snap re-issues before
-/// a `BottomSeek::Snap` concludes that culled content has finished measuring
-/// and the transcript has settled at the true bottom.
+/// a `BottomSeek::Snap` or `BottomSeek::Restore` concludes that culled content
+/// has finished measuring and the transcript has settled.
 pub(super) const BOTTOM_SEEK_SETTLE_MS: u64 = 220;
 /// Fallback deadline (ms) for an animated scroll-to-bottom (`nsh`'s native
 /// scroll animation is 300ms) in case `on_scroll_end` is delayed or omitted.
 pub(super) const BOTTOM_SEEK_ANIMATE_TIMEOUT_MS: u64 = 450;
-/// Safety cap on consecutive snap re-issues for an unchanged `max_y`.
+/// Safety cap on consecutive snap re-issues for an unchanged target.
 pub(super) const BOTTOM_SEEK_MAX_REISSUES: u8 = 8;
+/// Safety cap on approximate anchor-convergence hops while restoring a saved
+/// non-tail scroll position across culled/virtualized layouts.
+pub(super) const RESTORE_MAX_HOPS: u8 = 12;
 
-/// Programmatic scroll-to-bottom mode for an ACP transcript.
+/// Anchor capturing which transcript entry sat at the top of the scroll
+/// viewport and how many points below that entry's top edge the viewport began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ScrollAnchor {
+    pub(super) key: u64,
+    pub(super) offset: f32,
+}
+
+/// Persisted scroll position for an ACP session across view unmount/remount
+/// (tab switches, worktree switches, and column moves).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SavedScroll {
+    pub(super) y: f32,
+    pub(super) anchor: Option<ScrollAnchor>,
+}
+
+/// Per-session scroll memory held on [`LiveAgent`] so switching tabs or moving
+/// columns restores the exact scroll position and virtualized row heights.
+#[derive(Debug, Default)]
+pub(super) struct ScrollMemory {
+    /// Saved reading position when `follow_tail` is `false`.
+    pub(super) saved: Option<SavedScroll>,
+    /// Last known scroll offset (even when `follow_tail` is `true`) to seed
+    /// `virtual_window` on remount.
+    pub(super) last_y: f32,
+    /// Last known scroll viewport height to avoid flashing all virtualized
+    /// entries on tab remount.
+    pub(super) last_viewport_h: f32,
+    /// Measured entry heights (`ThreadEntry::key -> height`) persisted across
+    /// tab switches so virtualized spacers stay accurate on remount.
+    pub(super) measured_heights: HashMap<u64, f32>,
+}
+
+impl ScrollMemory {
+    pub(super) fn reset_transcript(&mut self) {
+        self.saved = None;
+        self.last_y = 0.0;
+        self.measured_heights.clear();
+    }
+}
+
+/// Identifies the transcript entry sitting at the top of the scroll viewport
+/// (`scroll_y`) and the offset `scroll_y - entry_top_y` within it.
+///
+/// Prefers currently mounted entries (`mounted_bounds`) so inaccurate height
+/// estimates for culled offscreen entries above the viewport cannot pick the
+/// wrong anchor, falling back to estimated offsets when no mounted entry
+/// covers `scroll_y`.
+pub(super) fn compute_scroll_anchor(
+    entries: &[ThreadEntry],
+    mounted_bounds: &HashMap<u64, (f32, f32)>,
+    measured_heights: &HashMap<u64, f32>,
+    scroll_y: f32,
+) -> Option<ScrollAnchor> {
+    if entries.is_empty() {
+        return None;
+    }
+    let y_target = scroll_y.max(0.0);
+
+    let mut prev_mounted_idx: Option<usize> = None;
+    let mut last_mounted: Option<(usize, u64, f32)> = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(&(ey, eh)) = mounted_bounds.get(&entry.key) else {
+            continue;
+        };
+        let row_end = ey + eh + VIRTUALIZE_ENTRY_GAP_PX;
+        if ey <= y_target && row_end > y_target {
+            return Some(ScrollAnchor { key: entry.key, offset: y_target - ey });
+        }
+        if ey > y_target {
+            if idx == 0 || prev_mounted_idx == Some(idx - 1) {
+                return Some(ScrollAnchor { key: entry.key, offset: y_target - ey });
+            }
+            break;
+        }
+        prev_mounted_idx = Some(idx);
+        last_mounted = Some((idx, entry.key, ey));
+    }
+    if let Some((idx, key, ey)) = last_mounted {
+        if idx + 1 == entries.len() && ey <= y_target {
+            return Some(ScrollAnchor { key, offset: y_target - ey });
+        }
+    }
+
+    let mut est_y = 16.0_f32;
+    let mut last: Option<(u64, f32)> = None;
+    for entry in entries {
+        let (ey, eh) = if let Some(&(my, mh)) = mounted_bounds.get(&entry.key) {
+            (my, mh)
+        } else {
+            (est_y, entry_height_or_est(entry, measured_heights))
+        };
+        if ey + eh + VIRTUALIZE_ENTRY_GAP_PX > y_target {
+            return Some(ScrollAnchor { key: entry.key, offset: y_target - ey });
+        }
+        last = Some((entry.key, ey));
+        est_y = ey + eh + VIRTUALIZE_ENTRY_GAP_PX;
+    }
+    last.map(|(key, ey)| ScrollAnchor { key, offset: y_target - ey })
+}
+
+/// Resolves the scroll offset `y` for a [`SavedScroll`] against the current
+/// mounted layout (`mounted_bounds`) and persisted `measured_heights`.
+///
+/// Returns `(target_y, anchor_exact)`:
+/// - `anchor_exact == true` when the saved anchor entry itself is currently
+///   laid out (or no anchor was recorded), meaning `target_y` is exact.
+/// - `anchor_exact == false` when the anchor entry has not laid out yet and
+///   `target_y` was extrapolated from the nearest mounted entry (or `saved.y`).
+pub(super) fn resolve_restore_target(
+    saved: SavedScroll,
+    entries: &[ThreadEntry],
+    mounted_bounds: &HashMap<u64, (f32, f32)>,
+    measured_heights: &HashMap<u64, f32>,
+) -> (f32, bool) {
+    let Some(anchor) = saved.anchor else {
+        return (saved.y.max(0.0), true);
+    };
+    if let Some(&(ey, _eh)) = mounted_bounds.get(&anchor.key) {
+        return ((ey + anchor.offset).max(0.0), true);
+    }
+    let Some(idx_k) = entries.iter().position(|e| e.key == anchor.key) else {
+        return (saved.y.max(0.0), true);
+    };
+
+    let nearest = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| mounted_bounds.get(&e.key).map(|&(y, h)| (idx, y, h)))
+        .min_by_key(|(idx, _, _)| idx.abs_diff(idx_k));
+
+    if let Some((idx_m, m_y, m_h)) = nearest {
+        let est_entry_y = if idx_m < idx_k {
+            let mut delta = m_h + VIRTUALIZE_ENTRY_GAP_PX;
+            for e in &entries[(idx_m + 1)..idx_k] {
+                delta += entry_height_or_est(e, measured_heights) + VIRTUALIZE_ENTRY_GAP_PX;
+            }
+            m_y + delta
+        } else {
+            let mut delta = 0.0_f32;
+            for e in &entries[idx_k..idx_m] {
+                delta += entry_height_or_est(e, measured_heights) + VIRTUALIZE_ENTRY_GAP_PX;
+            }
+            (m_y - delta).max(0.0)
+        };
+        return ((est_entry_y + anchor.offset).max(0.0), false);
+    }
+
+    (saved.y.max(0.0), false)
+}
+
+fn record_scroll_memory(
+    scroll_memory: &Rc<RefCell<ScrollMemory>>,
+    entries: Signal<Vec<ThreadEntry>>,
+    entry_bounds: &Rc<RefCell<HashMap<u64, (f32, f32)>>>,
+    y: f32,
+    follow_tail: bool,
+) {
+    let clamped = y.max(0.0);
+    let mut mem = scroll_memory.borrow_mut();
+    mem.last_y = clamped;
+    if follow_tail {
+        mem.saved = None;
+    } else {
+        let anchor = entries.with_untracked(|list| {
+            compute_scroll_anchor(list, &entry_bounds.borrow(), &mem.measured_heights, clamped)
+        });
+        mem.saved = Some(SavedScroll { y: clamped, anchor });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_restore_target(
+    scroll_memory: &Rc<RefCell<ScrollMemory>>,
+    entries: Signal<Vec<ThreadEntry>>,
+    entry_bounds: &Rc<RefCell<HashMap<u64, (f32, f32)>>>,
+    scroll_ref: ElementRef,
+    scroll_y: Signal<f32>,
+    tail_state: &Rc<RefCell<TailSeekState>>,
+    seek_gen: &Rc<Cell<u64>>,
+    alive: &Rc<Cell<bool>>,
+) {
+    let saved = scroll_memory.borrow().saved;
+    let Some(saved) = saved else {
+        return;
+    };
+    let (target_y, anchor_exact) = entries.with_untracked(|list| {
+        let eb = entry_bounds.borrow();
+        let mem = scroll_memory.borrow();
+        resolve_restore_target(saved, list, &eb, &mem.measured_heights)
+    });
+    let action = tail_state.borrow_mut().on_restore_target(target_y, anchor_exact);
+    apply_tail_seek_action(action, scroll_ref, scroll_y, tail_state, seek_gen, alive);
+}
+
+/// Programmatic scroll seek mode for an ACP transcript.
 ///
 /// `nsh-core` culls offscreen scroll content and lays out culled text with
 /// heuristic size estimates (`cull.rs` / `estimate_text`). A one-shot
-/// `scroll_to_end` resolves against that estimated height; once the viewport
-/// approaches the bottom, culled nodes mount, measure for real
-/// (`measure_for_real`), and grow the transcript downward while `resize_anchor`
-/// keeps the top of the viewport pinned — stopping the scroll short of the true
-/// bottom. Keeping a seek active until layout settles lets both initial tab
-/// switches and down-arrow clicks land all the way at the bottom.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `scroll_to_end` or `scroll_to` resolves against that estimated height; once
+/// the viewport moves, culled nodes mount, measure for real (`measure_for_real`),
+/// and shift surrounding content. Keeping a seek active until layout settles lets
+/// tail-following tab switches, down-arrow clicks, and scrolled-up tab switches
+/// all land cleanly at their exact destination.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BottomSeek {
     Idle,
-    /// Instant snap to bottom (initial mount / tab switch, large jump on prompt
-    /// submit, or brief post-arrival settle after an animated seek).
+    /// Instant snap to bottom (initial mount / tab switch when following tail,
+    /// large jump on prompt submit, or brief post-arrival settle after an
+    /// animated seek).
     Snap,
     /// Animated scroll to bottom (down-arrow button click).
     Animate,
+    /// Instant restore to a saved non-tail scroll position across tab/worktree
+    /// switches, converging onto the saved viewport anchor as culled/virtualized
+    /// entries finish laying out.
+    Restore {
+        target_y: f32,
+        anchor_exact: bool,
+        hops: u8,
+        pending_snap: bool,
+    },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ScrollCmd {
     None,
     SnapToEnd,
     AnimateToEnd,
+    SnapTo(f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1714,6 +2043,15 @@ impl SeekAction {
         Self {
             cmd: ScrollCmd::SnapToEnd,
             optimistic_y: Some(max_y),
+            arm_settle_ms: Some(BOTTOM_SEEK_SETTLE_MS),
+            cancel_timer: false,
+        }
+    }
+
+    pub(super) const fn snap_to(y: f32) -> Self {
+        Self {
+            cmd: ScrollCmd::SnapTo(y),
+            optimistic_y: Some(y),
             arm_settle_ms: Some(BOTTOM_SEEK_SETTLE_MS),
             cancel_timer: false,
         }
@@ -1782,6 +2120,34 @@ impl TailSeekState {
         }
     }
 
+    pub(super) fn for_mount(follow_tail: bool, saved: Option<SavedScroll>) -> Self {
+        if follow_tail {
+            return Self::new();
+        }
+        let Some(saved) = saved else {
+            return Self::new();
+        };
+        let target_y = saved.y.max(0.0);
+        if target_y <= 0.5 {
+            // Saved at the top of the transcript; a fresh Scroll already mounts
+            // at y = 0.0, so stay Idle without snapping to the bottom.
+            return Self { seek: BottomSeek::Idle, ..Self::new() };
+        }
+        Self {
+            seek: BottomSeek::Restore {
+                target_y,
+                anchor_exact: saved.anchor.is_none(),
+                hops: 0,
+                pending_snap: false,
+            },
+            ..Self::new()
+        }
+    }
+
+    pub(super) fn is_restoring(&self) -> bool {
+        matches!(self.seek, BottomSeek::Restore { .. })
+    }
+
     pub(super) fn record_target(&mut self, max_y: f32) {
         if (max_y - self.last_target_max_y).abs() >= 0.5 {
             self.last_target_max_y = max_y;
@@ -1789,6 +2155,90 @@ impl TailSeekState {
         } else {
             self.reissues = self.reissues.saturating_add(1);
         }
+    }
+
+    fn clamp_restore_target(&self, target_y: f32) -> f32 {
+        let target = target_y.max(0.0);
+        if self.viewport_h > 0.5 && self.content_h > 0.5 {
+            target.min((self.content_h - self.viewport_h).max(0.0))
+        } else {
+            target
+        }
+    }
+
+    fn issue_restore_snap(&mut self, target_y: f32, anchor_exact: bool, count_hop: bool) -> SeekAction {
+        let BottomSeek::Restore { mut hops, pending_snap, .. } = self.seek else {
+            return SeekAction::none();
+        };
+        if self.viewport_h <= 0.5 || self.content_h <= 0.5 {
+            self.seek = BottomSeek::Restore { target_y, anchor_exact, hops, pending_snap };
+            return SeekAction::none();
+        }
+        let clamped_target = self.clamp_restore_target(target_y);
+        let actual = self.actual_y.max(0.0);
+        let target_changed = (clamped_target - self.last_target_max_y).abs() >= 0.5;
+        let needs_move = self.last_target_max_y < 0.0 || (clamped_target - actual).abs() > 0.5;
+        if needs_move {
+            if target_changed {
+                if !count_hop || hops < RESTORE_MAX_HOPS {
+                    if count_hop {
+                        hops = hops.saturating_add(1);
+                    }
+                    self.record_target(clamped_target);
+                    self.seek = BottomSeek::Restore {
+                        target_y,
+                        anchor_exact,
+                        hops,
+                        pending_snap: true,
+                    };
+                    return SeekAction::snap_to(clamped_target);
+                }
+            } else if self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                self.record_target(clamped_target);
+                self.seek = BottomSeek::Restore {
+                    target_y,
+                    anchor_exact,
+                    hops,
+                    pending_snap: true,
+                };
+                return SeekAction::snap_to(clamped_target);
+            }
+        }
+        self.seek = BottomSeek::Restore {
+            target_y,
+            anchor_exact,
+            hops,
+            pending_snap: false,
+        };
+        SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+    }
+
+    pub(super) fn on_restore_target(&mut self, target_y: f32, anchor_exact: bool) -> SeekAction {
+        if self.dragging {
+            return SeekAction::none();
+        }
+        let BottomSeek::Restore {
+            target_y: prev_target,
+            anchor_exact: prev_exact,
+            hops,
+            pending_snap,
+        } = self.seek
+        else {
+            return SeekAction::none();
+        };
+        let changed = (target_y - prev_target).abs() >= 0.5 || (anchor_exact && !prev_exact);
+        if !changed {
+            return SeekAction::none();
+        }
+        // While an approximate search hop is already in flight, record the
+        // refined estimate without spamming duplicate `SnapTo`s in the same
+        // layout frame; an exact anchor hit always refines immediately.
+        if !anchor_exact && pending_snap {
+            self.seek = BottomSeek::Restore { target_y, anchor_exact, hops, pending_snap };
+            return SeekAction::none();
+        }
+        let count_hop = !anchor_exact && self.last_target_max_y >= 0.0;
+        self.issue_restore_snap(target_y, anchor_exact, count_hop)
     }
 
     pub(super) fn on_viewport_layout(&mut self, vh: f32, follow_tail: bool, _active_status: bool) -> SeekAction {
@@ -1808,6 +2258,9 @@ impl TailSeekState {
                     }
                 }
                 SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+            }
+            BottomSeek::Restore { target_y, anchor_exact, .. } => {
+                self.issue_restore_snap(target_y, anchor_exact, false)
             }
             BottomSeek::Animate => {
                 if shrank && max_y > self.last_target_max_y + 1.0 {
@@ -1851,6 +2304,22 @@ impl TailSeekState {
                     }
                 }
                 SeekAction::settle(BOTTOM_SEEK_SETTLE_MS)
+            }
+            BottomSeek::Restore { target_y, anchor_exact, hops, .. } => {
+                if vh <= 0.5 {
+                    if prev_h <= 0.5 && h > 0.5 && target_y > 0.5 {
+                        self.reissues = 0;
+                        self.seek = BottomSeek::Restore {
+                            target_y,
+                            anchor_exact,
+                            hops,
+                            pending_snap: true,
+                        };
+                        return SeekAction::snap_to(target_y);
+                    }
+                    return SeekAction::settle(BOTTOM_SEEK_SETTLE_MS);
+                }
+                self.issue_restore_snap(target_y, anchor_exact, false)
             }
             BottomSeek::Animate => {
                 if vh > 0.5 && max_y > self.last_target_max_y + 4.0 {
@@ -1916,6 +2385,28 @@ impl TailSeekState {
                     }
                 }
                 (true, SeekAction::settle(BOTTOM_SEEK_SETTLE_MS))
+            }
+            BottomSeek::Restore { target_y, anchor_exact, hops, pending_snap } => {
+                let clamped_target = self.clamp_restore_target(target_y);
+                let content_stable = prev_ch > 0.5 && (ch - prev_ch).abs() < 0.5;
+                let was_at_target = self.last_target_max_y >= 0.0
+                    && (prev_y.max(0.0) - self.last_target_max_y).abs() <= 2.0;
+                let moved_away = (y - prev_y).abs() > 0.5
+                    && (clamped - clamped_target).abs() > 2.0
+                    && (clamped - self.last_target_max_y).abs() > 2.0;
+                if content_stable && was_at_target && moved_away {
+                    self.seek = BottomSeek::Idle;
+                    let next = next_follow_tail(false, y, prev_y, effective_ch, effective_vh);
+                    return (next, SeekAction::cancel_timer());
+                }
+                self.seek = BottomSeek::Restore {
+                    target_y,
+                    anchor_exact,
+                    hops,
+                    pending_snap: false,
+                };
+                let action = self.issue_restore_snap(target_y, anchor_exact, !anchor_exact && pending_snap);
+                (false, action)
             }
             BottomSeek::Animate => {
                 let content_stable = prev_ch > 0.5 && (ch - prev_ch).abs() < 0.5;
@@ -1998,25 +2489,48 @@ impl TailSeekState {
     }
 
     pub(super) fn on_settle_timeout(&mut self) -> SeekAction {
-        if self.seek == BottomSeek::Idle || self.dragging {
+        if self.dragging {
             return SeekAction::none();
         }
-        let max_y = if self.viewport_h > 0.5 {
-            (self.content_h - self.viewport_h).max(0.0)
-        } else {
-            0.0
-        };
-        let clamped = self.actual_y.max(0.0);
-        if self.viewport_h > 0.5 && max_y - clamped > 0.5 {
-            let target_grew = max_y > self.last_target_max_y + 0.5;
-            if target_grew || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
-                self.seek = BottomSeek::Snap;
-                self.record_target(max_y);
-                return SeekAction::snap(max_y);
+        match self.seek {
+            BottomSeek::Idle => SeekAction::none(),
+            BottomSeek::Restore { target_y, anchor_exact, hops, .. } => {
+                let clamped_target = self.clamp_restore_target(target_y);
+                let clamped = self.actual_y.max(0.0);
+                if self.viewport_h > 0.5 && self.content_h > 0.5 && (clamped_target - clamped).abs() > 0.5 {
+                    let target_changed = (clamped_target - self.last_target_max_y).abs() >= 0.5;
+                    if target_changed || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                        self.seek = BottomSeek::Restore {
+                            target_y,
+                            anchor_exact,
+                            hops,
+                            pending_snap: false,
+                        };
+                        return self.issue_restore_snap(target_y, anchor_exact, false);
+                    }
+                }
+                self.seek = BottomSeek::Idle;
+                SeekAction::none()
+            }
+            BottomSeek::Snap | BottomSeek::Animate => {
+                let max_y = if self.viewport_h > 0.5 {
+                    (self.content_h - self.viewport_h).max(0.0)
+                } else {
+                    0.0
+                };
+                let clamped = self.actual_y.max(0.0);
+                if self.viewport_h > 0.5 && max_y - clamped > 0.5 {
+                    let target_grew = max_y > self.last_target_max_y + 0.5;
+                    if target_grew || self.reissues < BOTTOM_SEEK_MAX_REISSUES {
+                        self.seek = BottomSeek::Snap;
+                        self.record_target(max_y);
+                        return SeekAction::snap(max_y);
+                    }
+                }
+                self.seek = BottomSeek::Idle;
+                SeekAction::none()
             }
         }
-        self.seek = BottomSeek::Idle;
-        SeekAction::none()
     }
 }
 
@@ -2037,6 +2551,7 @@ pub(super) fn apply_tail_seek_action(
         ScrollCmd::None => {}
         ScrollCmd::SnapToEnd => scroll_ref.scroll_to_end(false),
         ScrollCmd::AnimateToEnd => scroll_ref.scroll_to_end(true),
+        ScrollCmd::SnapTo(y) => scroll_ref.scroll_to(point(px(0.0), px(y)), false),
     }
     if action.cancel_timer {
         seek_gen.set(seek_gen.get().wrapping_add(1));
@@ -2120,7 +2635,7 @@ pub(super) fn sticky_prompt_overlay(
     sticky_top: Memo<f32>,
     sticky_overlay_h: Signal<Option<(u64, f32)>>,
     entries: Signal<Vec<ThreadEntry>>,
-    heights: Rc<RefCell<HashMap<u64, f32>>>,
+    scroll_memory: Rc<RefCell<ScrollMemory>>,
     user_bounds: Signal<HashMap<u64, (f32, f32)>>,
     scroll_ref: ElementRef,
     follow_tail: Rc<Cell<bool>>,
@@ -2138,18 +2653,29 @@ pub(super) fn sticky_prompt_overlay(
         }
         let follow = follow_tail.clone();
         let cancel_seek = on_cancel_seek.clone();
-        let heights_jump = heights.clone();
+        let mem_jump = scroll_memory.clone();
         let jump_to_prompt = Rc::new(move || {
             follow.set(false);
             cancel_seek();
             let target_y = user_bounds
                 .with_untracked(|m| m.get(&key).copied())
                 .or_else(|| {
-                    entries.with_untracked(|list| estimate_entry_offset(list, &heights_jump.borrow(), key))
+                    entries.with_untracked(|list| {
+                        estimate_entry_offset(list, &mem_jump.borrow().measured_heights, key)
+                    })
                 })
                 .map(|(y, _)| y);
             if let Some(y) = target_y {
-                scroll_ref.scroll_to(point(px(0.0), px((y - 16.0).max(0.0))), true);
+                let dest = (y - 16.0).max(0.0);
+                {
+                    let mut m = mem_jump.borrow_mut();
+                    m.last_y = dest;
+                    m.saved = Some(SavedScroll {
+                        y: dest,
+                        anchor: Some(ScrollAnchor { key, offset: dest - y }),
+                    });
+                }
+                scroll_ref.scroll_to(point(px(0.0), px(dest)), true);
             }
         });
         let content: AnyElement = if has_text {
