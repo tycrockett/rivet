@@ -1062,9 +1062,7 @@ pub(super) fn question_bar(shell: Shell, id: u64, live: LiveAgent) -> impl IntoE
             .w_full()
             .rounded(px(RADIUS))
             .overflow_hidden()
-            .bg(rgba(0x00000059))
-            .border_1()
-            .border_color(rgba(0xffffff14));
+            .bg(rgba(0x00000059));
 
         if let Some((approval, _)) = tool_approval {
             Some(

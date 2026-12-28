@@ -24,8 +24,8 @@ use std::{
 };
 
 use nsh_base::{
-    MarkdownOptions, TextViewCodeAction, TextViewLinkPressEvent, TextViewPart, TextViewParts, TextViewStyles, input,
-    text_view, theme as ui_theme,
+    DiffLayout, DiffStats, DiffViewEvent, MarkdownOptions, TextViewCodeAction, TextViewLinkPressEvent, TextViewPart,
+    TextViewParts, TextViewStyles, diff_view, input, text_view, theme as ui_theme,
 };
 use nsh_base::text_view::PartStyle;
 use nsh_core::{
@@ -331,6 +331,10 @@ struct LiveAgent {
     /// Target `(seq, focus_target, utf16_offset)` for programmatic focus moves
     /// inside the composer (`None` offset places the caret at the end).
     pending_focus: Signal<Option<(u64, FocusTarget, Option<u32>)>>,
+    /// Most recently focused (or focus-requested) composer slot, shared with
+    /// `ComposerFocus` so out-of-composer actions like note injection insert
+    /// into the active semantic block body rather than always trailing text.
+    last_focused_target: Rc<Cell<Option<FocusTarget>>>,
     next_image_num: Rc<Cell<u32>>,
     status: Signal<AgentStatus>,
     model: Signal<Option<String>>,
@@ -432,6 +436,7 @@ impl LiveAgent {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: signal((0_u64, false)),
             pending_focus: signal(None),
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1_u32)),
             status: signal(status),
             model: signal(None),

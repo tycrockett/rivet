@@ -580,9 +580,22 @@ pub(super) fn estimate_entry_height(entry: &ThreadEntry) -> f32 {
             (28.0 + lines * 18.0).clamp(40.0, 260.0)
         }
         EntryKind::ToolGroup(group) => {
-            let count = group.tools.with_untracked(Vec::len).max(1);
-            let rows = ((count + 7) / 8) as f32;
-            (rows * 60.0).clamp(56.0, 360.0)
+            group.tools.with_untracked(|list| {
+                let mut tiles = 0usize;
+                let mut cards_h = 0.0_f32;
+                for tool in list {
+                    let ic = tool_icon_untracked(*tool);
+                    if ic.is_edit() {
+                        cards_h += if tool.expanded.get_untracked() { 220.0 } else { 44.0 };
+                    } else if ic.is_job() || ic.is_todo() {
+                        cards_h += 60.0;
+                    } else {
+                        tiles += 1;
+                    }
+                }
+                let tile_rows = if tiles > 0 { ((tiles + 7) / 8) as f32 * 60.0 } else { 0.0 };
+                (tile_rows + cards_h).clamp(56.0, 960.0)
+            })
         }
     }
 }
@@ -747,7 +760,15 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
     let hub_ctx = use_context::<crate::hub::Hub>();
     let palette_open = computed(move || hub_ctx.is_some_and(|h| h.palette.with(Option::is_some)));
     let search_open = signal(false);
-    let composer_focus = ComposerFocus::new(shell, group, column_active, hub_ctx, live.composer_segments, live.pending_focus);
+    let composer_focus = ComposerFocus::new(
+        shell,
+        group,
+        column_active,
+        hub_ctx,
+        live.composer_segments,
+        live.pending_focus,
+        live.last_focused_target.clone(),
+    );
 
     // Focus the composer input when this column becomes active, when a tab/column
     // click requests focus (`focus_pending`) while no composer input is focused or
@@ -1571,8 +1592,6 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                                                         .mt(px(24.0))
                                                         .rounded(px(RADIUS))
                                                         .bg(rgba(0x00000040))
-                                                        .border_1()
-                                                        .border_color(rgba(0xffffff12))
                                                         .px(px(14.0))
                                                         .py(px(12.0))
                                                         .gap(px(6.0))
@@ -2699,8 +2718,6 @@ pub(super) fn sticky_prompt_overlay(
                             .bg_linear_to_br()
                             .gradient_from(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.11))))
                             .gradient_to(move || Hsla::from(rgb(theme::lighten(theme::current().vars.bg, 0.03))))
-                            .border_1()
-                            .border_color(move || Hsla::from(rgb(theme::current().vars.fg)).opacity(0.14))
                             .shadow_lg()
                             .cursor_pointer()
                             .on_press(move || jump_click())

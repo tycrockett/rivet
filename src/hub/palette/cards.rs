@@ -1360,7 +1360,6 @@ pub fn post_card(entry: &HubEntry, handle: Option<String>) -> AnyElement {
             .px(px(14.0))
             .py_2()
             .bg(if mine { bubble.into() } else { panel() })
-            .when(ask, |v| v.border_1().border_color(warning()))
             .child(inner),
     )
     .into_element()

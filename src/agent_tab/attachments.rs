@@ -139,8 +139,6 @@ pub(super) fn attachment_strip(attachments: Signal<Vec<Attachment>>, on_remove: 
                             .pr(px(pad_r))
                             .rounded(px(8.0))
                             .bg(move || panel())
-                            .border_1()
-                            .border_color(rgba(0xffffff14))
                             .child(icon)
                             .child(
                                 text(label_text)

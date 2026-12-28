@@ -621,7 +621,7 @@ pub(in crate::acp) fn parse_claude_models(arr: &[Value], requested_model: Option
 pub(in crate::acp) fn claude_tool_kind(name: &str) -> Option<String> {
     let kind = match name {
         "Read" => "read",
-        "Edit" | "Write" | "NotebookEdit" => "edit",
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "edit",
         "Glob" | "Grep" => "search",
         "Bash" => "execute",
         "WebFetch" | "WebSearch" => "fetch",
@@ -642,7 +642,7 @@ pub(in crate::acp) fn claude_tool_title(name: &str, input: Option<&Value>) -> St
             .filter(|s| !s.is_empty())
     };
     match name {
-        "Read" | "Edit" | "Write" => {
+        "Read" | "Edit" | "MultiEdit" | "Write" => {
             if let Some(path) = str_field("file_path").or_else(|| str_field("path")) {
                 return format!("{name} {path}");
             }

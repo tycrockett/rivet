@@ -2322,8 +2322,6 @@ pub(super) fn permission_bar(shell: Shell, id: u64, live: LiveAgent) -> impl Int
             .rounded(px(RADIUS))
             .overflow_hidden()
             .bg(rgba(0x00000059))
-            .border_1()
-            .border_color(rgba(0xffffff14))
             .child(header);
 
         // Expandable multi-request queue preview & batch controls (#9).

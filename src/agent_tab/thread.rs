@@ -173,8 +173,6 @@ fn secret_thread_card(
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(SEMANTIC_CARD_BG))
-        .border_1()
-        .border_color(Hsla::from(warning()).opacity(0.40))
         .px(px(12.0))
         .py(px(8.0))
         .gap(px(6.0))
@@ -1150,8 +1148,7 @@ pub(super) fn markdown_parts(shell: Shell) -> TextViewParts {
         })
         .part(TextViewPart::CodeBlock, move |s| {
             s.bg(color(|v| v.bg_widget))
-                .border_1()
-                .border_color(color(|v| v.border))
+                .border(px(0.0))
                 .rounded(px(RADIUS))
         })
         .part(TextViewPart::CodeBlockCode, move |s| {

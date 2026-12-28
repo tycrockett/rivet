@@ -538,7 +538,7 @@ pub(super) fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
         }
     }
     let attachments = live.attachments.get_untracked();
-    if try_handle_session_command(shell, id, live, !attachments.is_empty()) {
+    if try_handle_session_command(shell, id, live, &attachments) {
         return;
     }
     if try_handle_parked_command(shell, id, live, &attachments) {
@@ -1145,9 +1145,37 @@ pub(super) fn composer_trailing_text_signal(live: &LiveAgent) -> Option<(u64, Si
     })
 }
 
+pub(super) fn composer_note_target_signal(live: &LiveAgent) -> Option<(u64, SegmentSlot, Signal<String>)> {
+    if let Some(target) = live.last_focused_target.get() {
+        let hit = live.composer_segments.with_untracked(|segs| {
+            segs.iter().find_map(|seg| {
+                if seg.id != target.seg_id {
+                    return None;
+                }
+                match &seg.kind {
+                    ComposerSegmentKind::Text { text } => Some((seg.id, SegmentSlot::Text, *text)),
+                    ComposerSegmentKind::Block { tag, content, .. } => {
+                        if tag.with_untracked(|t| crate::secrets::is_secret_tag(t)) {
+                            None
+                        } else {
+                            Some((seg.id, SegmentSlot::BlockBody, *content))
+                        }
+                    }
+                }
+            })
+        });
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    composer_trailing_text_signal(live).map(|(id, sig)| (id, SegmentSlot::Text, sig))
+}
+
 pub(super) fn request_slot_focus(live: &LiveAgent, seg_id: u64, slot: SegmentSlot, offset: Option<u32>) {
+    let target = FocusTarget { seg_id, slot };
+    live.last_focused_target.set(Some(target));
     live.pending_focus
-        .set(Some((next_key(), FocusTarget { seg_id, slot }, offset)));
+        .set(Some((next_key(), target, offset)));
 }
 
 pub(super) fn request_segment_focus(live: &LiveAgent, seg_id: u64, offset: Option<u32>) {
@@ -1193,6 +1221,7 @@ pub(super) fn clear_composer(live: &LiveAgent, focus: bool) {
             text.set(String::new());
         }
     });
+    live.last_focused_target.set(None);
     if focus {
         if let Some(id) = keep_id {
             request_segment_focus(live, id, Some(0));
@@ -1800,6 +1829,7 @@ impl ComposerFocus {
         hub: Option<crate::hub::Hub>,
         segments: Signal<Vec<ComposerSegment>>,
         pending_focus: Signal<Option<(u64, FocusTarget, Option<u32>)>>,
+        last_focused_target: Rc<Cell<Option<FocusTarget>>>,
     ) -> Self {
         Self {
             shell,
@@ -1808,7 +1838,7 @@ impl ComposerFocus {
             hub,
             focused_target: signal(None),
             requested_target: Rc::new(Cell::new(None)),
-            last_focused_target: Rc::new(Cell::new(None)),
+            last_focused_target,
             target_refs: Rc::new(RefCell::new(HashMap::new())),
             segments,
             pending_focus,
@@ -2571,14 +2601,6 @@ pub(super) fn composer_semantic_card(
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(SEMANTIC_CARD_BG))
-        .border_1()
-        .border_color(move || {
-            if is_secret.get() {
-                Hsla::from(warning()).opacity(0.45)
-            } else {
-                rgba(0x00000000).into()
-            }
-        })
         .child(
             view()
                 .w_full()
@@ -3171,8 +3193,6 @@ pub(super) fn mcp_drift_banner(shell: Shell, id: u64, live: LiveAgent) -> impl I
                 .py(px(7.0))
                 .rounded(px(RADIUS))
                 .bg(rgba(0x00000059))
-                .border_1()
-                .border_color(rgba(0xffffff14))
                 .child(
                     view()
                         .flex_row()

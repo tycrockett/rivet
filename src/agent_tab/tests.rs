@@ -1235,7 +1235,7 @@ fn describes_subagent_cards_with_identity_metadata_and_previews() {
     });
     let agy = describe_subagent(Some("invoke_subagent"), "invoke_subagent", Some(&agy_raw));
     assert_eq!(agy.role, "Codebase Researcher");
-    assert_eq!(agy.badge, "research");
+    assert_eq!(agy.badge.as_deref(), Some("research"));
     assert_eq!(agy.model.as_deref(), Some("flash"));
     assert_eq!(agy.workspace.as_deref(), Some("branch"));
     assert_eq!(agy.brief.as_deref(), Some("Find all ACP tool rendering paths and inspect icons."));
@@ -1251,7 +1251,7 @@ fn describes_subagent_cards_with_identity_metadata_and_previews() {
     });
     let claude = describe_subagent(Some("Agent"), "Agent", Some(&claude_raw));
     assert_eq!(claude.role, "Audit auth middleware");
-    assert_eq!(claude.badge, "Explore");
+    assert_eq!(claude.badge.as_deref(), Some("Explore"));
     assert_eq!(claude.model, None);
     assert_eq!(claude.workspace.as_deref(), Some("worktree"));
     assert_eq!(claude.brief.as_deref(), Some("Trace token verification"));
@@ -1261,13 +1261,22 @@ fn describes_subagent_cards_with_identity_metadata_and_previews() {
     let wf_raw = serde_json::json!({ "Description": "Fan out lint fixes" });
     let wf = describe_subagent(Some("run_workflow"), "run_workflow", Some(&wf_raw));
     assert_eq!(wf.role, "Fan out lint fixes");
-    assert_eq!(wf.badge, "workflow");
+    assert_eq!(wf.badge.as_deref(), Some("workflow"));
     assert_eq!(wf.brief, None);
 
     // Title-only subagent strips prefix and defaults badge to subagent.
     let titled = describe_subagent(Some("subagent"), "Subagent: Review PR diff", None);
     assert_eq!(titled.role, "Review PR diff");
-    assert_eq!(titled.badge, "subagent");
+    assert_eq!(titled.badge.as_deref(), Some("subagent"));
+
+    // Generic fallback roles omit the redundant matching badge pill.
+    let generic_sub = describe_subagent(Some("wait"), "wait", None);
+    assert_eq!(generic_sub.role, "Subagent");
+    assert_eq!(generic_sub.badge, None);
+
+    let generic_wf = describe_subagent(Some("run_workflow"), "run_workflow", None);
+    assert_eq!(generic_wf.role, "Workflow");
+    assert_eq!(generic_wf.badge, None);
 
     // Output preview strips Markdown headings, fences, and emphasis.
     let md = "```\nignored\n```\n## Summary\n- Found **3** files in `src/agent_tab.rs`\nMore detail";
@@ -2299,6 +2308,7 @@ fn semantic_block_lifecycle_splits_merges_prunes_and_clears_cleanly() {
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse: owner.run(|| signal((0, false))),
                 pending_focus,
+                last_focused_target: Rc::new(Cell::new(None)),
                 next_image_num: Rc::new(Cell::new(1)),
                 status: owner.run(|| signal(AgentStatus::Idle)),
                 model: owner.run(|| signal(None)),
@@ -2804,6 +2814,7 @@ fn agent_view_component_preserves_markdown_parts_for_live_streamed_replies() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Idle)),
             model: owner.run(|| signal(None)),
@@ -3021,6 +3032,7 @@ fn agent_view_component_mounts_dot_wave_shader_with_full_bounds() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Starting)),
             model: owner.run(|| signal(None)),
@@ -3223,6 +3235,7 @@ fn agent_view_focuses_composer_on_click_column_activation_and_window_focus() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Idle)),
             model: owner.run(|| signal(None)),
@@ -3624,6 +3637,7 @@ fn latest_todo_card_expands_and_auto_collapses_previous_snapshots() {
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse: owner.run(|| signal((0, false))),
                 pending_focus: owner.run(|| signal(None)),
+                last_focused_target: Rc::new(Cell::new(None)),
                 next_image_num: Rc::new(Cell::new(1)),
                 status: owner.run(|| signal(AgentStatus::Running)),
                 model: owner.run(|| signal(None)),
@@ -3740,6 +3754,7 @@ fn todo_card_anchors_at_composer_until_completed_and_preserves_finished_cards() 
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse: owner.run(|| signal((0, false))),
                 pending_focus: owner.run(|| signal(None)),
+                last_focused_target: Rc::new(Cell::new(None)),
                 next_image_num: Rc::new(Cell::new(1)),
                 status: owner.run(|| signal(AgentStatus::Running)),
                 model: owner.run(|| signal(None)),
@@ -3920,6 +3935,7 @@ fn answered_elicitation_does_not_reopen_same_question_after_ask_tool_completion(
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse: owner.run(|| signal((0, false))),
                 pending_focus: owner.run(|| signal(None)),
+                last_focused_target: Rc::new(Cell::new(None)),
                 next_image_num: Rc::new(Cell::new(1)),
                 status: owner.run(|| signal(AgentStatus::Running)),
                 model: owner.run(|| signal(None)),
@@ -4163,6 +4179,7 @@ fn keyboard_navigation_moves_across_semantic_blocks_and_queue_bar_actions() {
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: signal((0, false)),
                     pending_focus: signal(None),
+                    last_focused_target: Rc::new(Cell::new(None)),
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Running),
                     model: signal(None),
@@ -4572,6 +4589,7 @@ fn parked_q_strict_walk_keeps_plain_questions_live_and_records_answers() {
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: signal((0, true)),
                     pending_focus: signal(None),
+                    last_focused_target: Rc::new(Cell::new(None)),
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Idle),
                     model: signal(None),
@@ -4815,6 +4833,7 @@ fn parked_q_walk_persists_across_restart_and_resumes_after_exit() {
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: signal((0, true)),
                     pending_focus: signal(None),
+                    last_focused_target: Rc::new(Cell::new(None)),
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Idle),
                     model: signal(None),
@@ -5092,6 +5111,7 @@ fn concurrent_permissions_queue_fifo_and_prune_on_tool_completion() {
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse: signal((0, true)),
                 pending_focus: signal(None),
+                last_focused_target: Rc::new(Cell::new(None)),
                 next_image_num: Rc::new(Cell::new(1)),
                 status: signal(AgentStatus::Running),
                 model: signal(None),
@@ -5283,6 +5303,7 @@ fn mixed_permission_and_parallel_elicitations_stay_in_permission_until_all_answe
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse: signal((0, true)),
                 pending_focus: signal(None),
+                last_focused_target: Rc::new(Cell::new(None)),
                 next_image_num: Rc::new(Cell::new(1)),
                 status: signal(AgentStatus::Running),
                 model: signal(None),
@@ -5396,6 +5417,15 @@ fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
             request: "add the x mcp".into(),
         }))
     );
+    assert_eq!(parse_session_command("@rivet/tack"), Some(SessionCommand::Tack { instructions: None }));
+    assert_eq!(parse_session_command("  @RIVET/TACK \n"), Some(SessionCommand::Tack { instructions: None }));
+    assert_eq!(
+        parse_session_command("@rivet/tack create the linear tickets"),
+        Some(SessionCommand::Tack {
+            instructions: Some("create the linear tickets".into()),
+        })
+    );
+    assert_eq!(parse_session_command("@rivet/tackle"), None);
     assert_eq!(parse_session_command("@rivet/reload now"), None);
     assert_eq!(parse_session_command("/reload"), None);
     assert_eq!(parse_session_command("please @rivet/reload"), None);
@@ -5415,6 +5445,7 @@ fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
         let m = slash_suggestions(typed, typed.len(), &server, false).expect(typed);
         assert!(m.items.iter().all(|i| i.insert.starts_with("@rivet/")), "{typed}");
         assert!(m.items.iter().any(|i| i.name == "mcp"), "{typed}");
+        assert!(m.items.iter().any(|i| i.name == "tack"), "{typed}");
         assert!(m.items.iter().any(|i| i.name == "resume"), "{typed}");
         assert!(!m.items.iter().any(|i| i.name == "end"), "{typed}");
     }
@@ -5432,6 +5463,9 @@ fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
     let exact_q = slash_suggestions("@rivet/q", 8, &server, false).unwrap();
     assert_eq!(exact_q.items[0].insert, "@rivet/q ");
     assert!(slash_menu_matches_exact("@rivet/q", 8, &exact_q, &exact_q.items[0]));
+    let exact_tack = slash_suggestions("@rivet/tack", 11, &server, false).unwrap();
+    assert_eq!(exact_tack.items[0].insert, "@rivet/tack ");
+    assert!(slash_menu_matches_exact("@rivet/tack", 11, &exact_tack, &exact_tack.items[0]));
     assert!(!slash_menu_matches_exact("/rel", 4, &slash, &slash.items[0]));
     let exact_slash = slash_suggestions("/reload", 7, &server, false).unwrap();
     assert!(slash_menu_matches_exact("/reload", 7, &exact_slash, &exact_slash.items[0]));
@@ -5460,6 +5494,21 @@ fn rivet_commands_parse_and_autocomplete_apart_from_harness_slash_commands() {
     assert!(slash_suggestions("@plan", 5, &server, false).is_none());
     assert!(slash_suggestions("@end", 4, &server, false).is_none());
     assert!(slash_suggestions("@alice", 6, &server, false).is_none());
+}
+
+#[test]
+fn tack_prompt_omits_linear_by_default_and_forwards_custom_instructions() {
+    let bare = build_tack_agent_prompt(Some("/repo/rivet"), None);
+    assert!(bare.starts_with("[Rivet tack] Tack the planned split"));
+    assert!(bare.contains("- Repo `cwd`: `/repo/rivet`."));
+    assert!(bare.contains("Do NOT create Linear tickets"));
+    assert!(bare.contains("`tack` tool"));
+    assert!(bare.contains("`saveGroupMemory`"));
+
+    let with_linear = build_tack_agent_prompt(None, Some("  create the linear tickets  "));
+    assert!(with_linear.starts_with("[Rivet tack] create the linear tickets\n\n"));
+    assert!(!with_linear.contains("Repo `cwd`:"));
+    assert!(with_linear.contains("parent ticket and each sub-issue"));
 }
 
 #[test]
@@ -5928,6 +5977,7 @@ fn reload_preserves_entries_on_silent_resume_and_clears_on_fresh_fallback() {
                 local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                 submit_pulse: signal((0, false)),
                 pending_focus: signal(None),
+                last_focused_target: Rc::new(Cell::new(None)),
                 next_image_num: Rc::new(Cell::new(1)),
                 status: signal(AgentStatus::Starting),
                 model: signal(None),
@@ -6296,6 +6346,7 @@ fn composer_link_chip_paste_type_dedupe_and_backspace_flow() {
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: signal((0, true)),
                     pending_focus: signal(None),
+                    last_focused_target: Rc::new(Cell::new(None)),
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Idle),
                     model: signal(None),
@@ -6802,6 +6853,7 @@ fn agent_view_scrolls_to_true_bottom_on_tab_switch_and_single_down_arrow_click()
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(status)),
             model: owner.run(|| signal(None)),
@@ -7395,6 +7447,7 @@ fn agent_view_preserves_scroll_position_across_tab_switches() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Idle)),
             model: owner.run(|| signal(None)),
@@ -7998,6 +8051,7 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Running)),
             model: owner.run(|| signal(None)),
@@ -8033,7 +8087,7 @@ fn composer_submit_buttons_do_not_remount_while_typing() {
         };
         LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
 
-        let composer_focus = ComposerFocus::new(shell, 0, computed(|| true), None, live.composer_segments, live.pending_focus);
+        let composer_focus = ComposerFocus::new(shell, 0, computed(|| true), None, live.composer_segments, live.pending_focus, live.last_focused_target.clone());
         view()
             .w_full()
             .child(composer(shell, 999_903, live, composer_focus))
@@ -8413,6 +8467,7 @@ fn semantic_block_create_type_click_and_arrow_navigation() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Idle)),
             model: owner.run(|| signal(None)),
@@ -8899,6 +8954,228 @@ fn tool_drawer_resolves_structured_diffs_write_previews_and_locations() {
     assert_eq!(target.1, Some(42));
 }
 
+#[test]
+fn inline_edit_diff_helpers_resolve_language_rows_and_counts() {
+    assert_eq!(
+        diff_language_for_path(Some("/repo/src/agent_tab/tools.rs"), None).as_deref(),
+        Some("tools.rs")
+    );
+    assert_eq!(
+        diff_language_for_path(None, Some(Path::new("/repo/Cargo.toml"))).as_deref(),
+        Some("Cargo.toml")
+    );
+    assert_eq!(diff_language_for_path(Some(""), None), None);
+
+    assert_eq!(estimate_inline_diff_rows("", "", DiffLayout::Unified), 0);
+    assert_eq!(estimate_inline_diff_rows("", "a\nb\nc\n", DiffLayout::Unified), 3);
+    assert_eq!(estimate_inline_diff_rows("a\nb\n", "", DiffLayout::Split), 2);
+    let unified_rows = estimate_inline_diff_rows("a\nb\nc\n", "a\nB\nc\n", DiffLayout::Unified);
+    let split_rows = estimate_inline_diff_rows("a\nb\nc\n", "a\nB\nc\n", DiffLayout::Split);
+    assert_eq!(unified_rows, 4);
+    assert_eq!(split_rows, 3);
+
+    let diffs = vec![
+        crate::acp::ToolDiff {
+            path: Some("src/a.rs".into()),
+            old_text: Some("let x = 1;\nlet y = 2;\n".into()),
+            new_text: "let x = 1;\nlet y = 3;\nlet z = 4;\n".into(),
+        },
+        crate::acp::ToolDiff {
+            path: Some("src/b.rs".into()),
+            old_text: None,
+            new_text: "pub fn b() {}\n".into(),
+        },
+    ];
+    assert_eq!(summarize_edit_diff_counts(&diffs), (3, 1));
+}
+
+#[test]
+fn edit_tool_calls_start_expanded_inline_and_non_edits_stay_collapsed() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    use crate::{collapse::Collapse, settings::Settings};
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let _ = core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(|_| {
+            let (owner, (shell, live)) = create_root(|| {
+                let shell = Shell {
+                    settings: signal(Settings {
+                        directory: "/repo".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    file_refresh: signal(HashMap::new()),
+                    changes_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                };
+                let live = LiveAgent::new(
+                    "/repo".into(),
+                    "claude".into(),
+                    "Claude".into(),
+                    None,
+                    false,
+                    Vec::new(),
+                    AgentStatus::Running,
+                    0.0,
+                    true,
+                    true,
+                );
+                (shell, live)
+            });
+
+            apply_event(
+                shell,
+                1,
+                &live,
+                AcpEvent::ToolCall(ToolCallData {
+                    id: "edit-1".into(),
+                    title: "Edit src/lib.rs".into(),
+                    name: Some("Edit".into()),
+                    kind: Some("edit".into()),
+                    status: ToolStatus::InProgress,
+                    output: String::new(),
+                    raw_input: Some(serde_json::json!({
+                        "file_path": "/repo/src/lib.rs",
+                        "old_string": "let a = 1;",
+                        "new_string": "let a = 2;",
+                    })),
+                    diffs: Vec::new(),
+                    locations: Vec::new(),
+                }),
+            );
+            apply_event(
+                shell,
+                1,
+                &live,
+                AcpEvent::ToolCall(ToolCallData {
+                    id: "read-1".into(),
+                    title: "Read src/lib.rs".into(),
+                    name: Some("Read".into()),
+                    kind: Some("read".into()),
+                    status: ToolStatus::Completed,
+                    output: String::new(),
+                    raw_input: None,
+                    diffs: Vec::new(),
+                    locations: Vec::new(),
+                }),
+            );
+            // Late classification via ToolCallUpdate promotes a generic tool to expanded when it becomes an edit.
+            apply_event(
+                shell,
+                1,
+                &live,
+                AcpEvent::ToolCall(ToolCallData {
+                    id: "late-edit".into(),
+                    title: "Tool call".into(),
+                    name: None,
+                    kind: None,
+                    status: ToolStatus::Pending,
+                    output: String::new(),
+                    raw_input: None,
+                    diffs: Vec::new(),
+                    locations: Vec::new(),
+                }),
+            );
+
+            let edit_tool = *live.tool_calls.borrow().get("edit-1").expect("edit tool");
+            let read_tool = *live.tool_calls.borrow().get("read-1").expect("read tool");
+            let late_tool = *live.tool_calls.borrow().get("late-edit").expect("late tool");
+            assert!(edit_tool.expanded.get_untracked(), "edit tool cards start expanded inline");
+            assert!(!read_tool.expanded.get_untracked(), "read tools remain collapsed");
+            assert!(!late_tool.expanded.get_untracked(), "unclassified tools start collapsed");
+
+            apply_event(
+                shell,
+                1,
+                &live,
+                AcpEvent::ToolCallUpdate(crate::acp::ToolCallPatch {
+                    id: "late-edit".into(),
+                    title: Some("Write src/new.rs".into()),
+                    name: Some("Write".into()),
+                    kind: Some("edit".into()),
+                    status: Some(ToolStatus::Completed),
+                    output: None,
+                    raw_input: None,
+                    diffs: Some(vec![crate::acp::ToolDiff {
+                        path: Some("src/new.rs".into()),
+                        old_text: None,
+                        new_text: "fn main() {}\n".into(),
+                    }]),
+                    locations: None,
+                }),
+            );
+            assert!(
+                late_tool.expanded.get_untracked(),
+                "tool reclassified as Write/Edit expands inline automatically"
+            );
+
+            // Also verify StreamBatcher::push_tool initializes edit expanded and updates diffs on existing tools.
+            let batcher = StreamBatcher::new(shell, 1, live.clone(), 1);
+            batcher.push_tool(ToolCallData {
+                id: "stream-edit".into(),
+                title: "Edit src/main.rs".into(),
+                name: Some("Edit".into()),
+                kind: Some("edit".into()),
+                status: ToolStatus::InProgress,
+                output: String::new(),
+                raw_input: None,
+                diffs: Vec::new(),
+                locations: Vec::new(),
+            });
+            let stream_tool = *live.tool_calls.borrow().get("stream-edit").expect("stream edit tool");
+            assert!(stream_tool.expanded.get_untracked(), "streamed edit starts expanded");
+            assert!(stream_tool.diffs.with_untracked(Vec::is_empty));
+
+            batcher.push_tool(ToolCallData {
+                id: "stream-edit".into(),
+                title: "Edit src/main.rs".into(),
+                name: Some("Edit".into()),
+                kind: Some("edit".into()),
+                status: ToolStatus::Completed,
+                output: String::new(),
+                raw_input: None,
+                diffs: vec![crate::acp::ToolDiff {
+                    path: Some("src/main.rs".into()),
+                    old_text: Some("old".into()),
+                    new_text: "new".into(),
+                }],
+                locations: vec![crate::acp::ToolLocation { path: "src/main.rs".into(), line: Some(10) }],
+            });
+            assert_eq!(stream_tool.diffs.with_untracked(Vec::len), 1);
+            assert_eq!(stream_tool.locations.with_untracked(Vec::len), 1);
+
+            live.owner.dispose();
+            owner.dispose();
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }));
+}
+
 
 #[test]
 fn spinner_activity_prioritizes_harness_status_then_running_tools_then_plan_then_phase() {
@@ -9046,6 +9323,7 @@ fn chat_spinner_mounts_text_shimmer_effect_and_tracks_label_bounds() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Starting)),
             model: owner.run(|| signal(None)),
@@ -9716,6 +9994,7 @@ fn multi_column_acp_tabs_never_steal_focus_from_each_other_or_palette() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Idle)),
             model: owner.run(|| signal(None)),
@@ -10214,6 +10493,7 @@ fn agent_view_sticky_prompt_tracks_real_layout_submission_and_scroll_up() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Idle)),
             model: owner.run(|| signal(None)),
@@ -10530,6 +10810,7 @@ fn paste_semantic_blocks_splits_preserves_links_protects_secrets_and_handles_edg
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: signal((0, false)),
                     pending_focus: signal(None),
+                    last_focused_target: Rc::new(Cell::new(None)),
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Idle),
                     model: signal(None),
@@ -10810,6 +11091,7 @@ fn paste_many_semantic_blocks_displays_all_cards_in_composer_ui() {
             local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
             submit_pulse: owner.run(|| signal((0, false))),
             pending_focus,
+            last_focused_target: Rc::new(Cell::new(None)),
             next_image_num: Rc::new(Cell::new(1)),
             status: owner.run(|| signal(AgentStatus::Idle)),
             model: owner.run(|| signal(None)),
@@ -11119,6 +11401,7 @@ fn stream_batcher_and_event_loop_coalesce_burst_updates() {
                     local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
                     submit_pulse: signal((0, false)),
                     pending_focus: signal(None),
+                    last_focused_target: Rc::new(Cell::new(None)),
                     next_image_num: Rc::new(Cell::new(1)),
                     status: signal(AgentStatus::Running),
                     model: signal(None),
@@ -11334,4 +11617,173 @@ fn stream_batcher_and_event_loop_coalesce_burst_updates() {
     );
     assert!(todo3_superseded);
     assert!(todo4_active);
+}
+
+#[test]
+fn attach_note_inserts_into_focused_semantic_block_body_and_skips_secret_blocks() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let done = Rc::new(Cell::new(false));
+    let done_inner = done.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+    let (owner, (entries, composer_segments, attachments, pending_focus)) = Owner::detached().run(|| {
+        create_root(|| {
+            let kit = ComposerSegment::new_block(Owner::current(), "kit", "pull", String::new());
+            let trailing = ComposerSegment::new_text_in_current_owner(String::new());
+            (
+                signal(Vec::new()),
+                signal(vec![kit, trailing]),
+                signal(Vec::new()),
+                signal(None),
+            )
+        })
+    });
+    let live = LiveAgent {
+        owner,
+        agent_name: owner.run(|| signal("Agent".into())),
+        harness: "omp".into(),
+        cwd: "/tmp/demo".into(),
+        client: Rc::new(RefCell::new(None)),
+        generation: Rc::new(Cell::new(1)),
+        entries,
+        tool_calls: Rc::new(RefCell::new(HashMap::new())),
+        permission: owner.run(|| signal(None)),
+        permission_queue_len: owner.run(|| signal(0)),
+        permission_queue: owner.run(|| signal(Vec::new())),
+        permission_cursor: owner.run(|| signal(0)),
+        pending_permissions: Rc::new(RefCell::new(VecDeque::new())),
+        question: owner.run(|| signal(None)),
+        pending_elicitations: Rc::new(RefCell::new(VecDeque::new())),
+        pending_ask_input: Rc::new(RefCell::new(None)),
+        turn_had_ask_tool: Rc::new(Cell::new(false)),
+        turn_had_elicitation: Rc::new(Cell::new(false)),
+        answered_ask_tools: Rc::new(RefCell::new(HashSet::new())),
+        pr_refreshed_tools: Rc::new(RefCell::new(HashSet::new())),
+        turn_pr_refreshed: Rc::new(Cell::new(false)),
+        last_question_dismiss_ms: Rc::new(Cell::new(0.0)),
+        error: owner.run(|| signal(None)),
+        composer_segments,
+        attachments,
+        queued_prompts: owner.run(|| signal(Vec::new())),
+        prompt_nav: owner.run(|| signal(None)),
+        supports_steering: owner.run(|| signal(false)),
+        force_dispatch_on_cancel: Rc::new(Cell::new(false)),
+        local_steering_in_flight: Rc::new(RefCell::new(VecDeque::new())),
+        submit_pulse: owner.run(|| signal((0, false))),
+        pending_focus,
+        last_focused_target: Rc::new(Cell::new(None)),
+        next_image_num: Rc::new(Cell::new(1)),
+        status: owner.run(|| signal(AgentStatus::Idle)),
+        model: owner.run(|| signal(None)),
+        models: owner.run(|| signal(None)),
+        modes: owner.run(|| signal(None)),
+        config_options: owner.run(|| signal(Vec::new())),
+        plan: owner.run(|| signal(Vec::new())),
+        activity_status: owner.run(|| signal(None)),
+        last_turn_usage: Rc::new(RefCell::new(None)),
+        turn_started_at_ms: Rc::new(Cell::new(None)),
+        turn_edited_files: Rc::new(RefCell::new(Vec::new())),
+        path_cache_rev: owner.run(|| signal(0)),
+        usage: owner.run(|| signal(None)),
+        applied_default_mode: Rc::new(Cell::new(false)),
+        commands: owner.run(|| signal(Vec::new())),
+        follow_tail: Rc::new(Cell::new(true)),
+        scroll_memory: Rc::new(RefCell::new(ScrollMemory::default())),
+        started_at_ms: 0.0,
+        wave_played: Rc::new(Cell::new(true)),
+        active_todo: owner.run(|| signal(None)),
+        active_todo_expanded: owner.run(|| signal(false)),
+        superseded_todos: owner.run(|| signal(HashSet::new())),
+        parked_walk: owner.run(|| signal(None)),
+        paused_walk_badge: owner.run(|| signal(None)),
+        parked_overlay: owner.run(|| signal(None)),
+        parked_count: owner.run(|| signal(0)),
+        pending_queue_clear: Rc::new(RefCell::new(None)),
+        pending_reload: Rc::new(RefCell::new(None)),
+        spawned_mcp_servers: owner.run(|| signal(Vec::new())),
+        mcp_drift_dismissed_rev: owner.run(|| signal(0)),
+        outage: OutageSignals::new(owner),
+        mcp_auth: McpAuthSignals::new(owner),
+    };
+
+    let (kit_id, trailing_id) = live
+        .composer_segments
+        .with_untracked(|segs| (segs[0].id, segs[1].id));
+
+    // 1. Focused in the semantic block's args (or body) -> inserts into the block body, not trailing text.
+    live.last_focused_target
+        .set(Some(FocusTarget { seg_id: kit_id, slot: SegmentSlot::BlockArgs }));
+    attach_note_to_live(&live, "auth-refactor", "## Goal\nMigrate auth");
+
+    let parts = composer_snapshot(&live);
+    assert_eq!(
+        parts,
+        vec![
+            ComposerPart::Block {
+                tag: "kit".into(),
+                args: "pull".into(),
+                content: "[Note: auth-refactor] ".into(),
+            },
+            ComposerPart::Text(String::new()),
+        ]
+    );
+    assert!(matches!(
+        live.pending_focus.get_untracked(),
+        Some((_, FocusTarget { seg_id, slot: SegmentSlot::BlockBody }, None)) if seg_id == kit_id
+    ));
+
+    // Wire prompt carries both the block reference and the `<rivet-note>` payload.
+    let serialized = serialize_composer_parts(&parts);
+    let atts = live.attachments.get_untracked();
+    let wire = build_prompt_blocks(&serialized, &atts);
+    assert!(matches!(
+        &wire[..],
+        [PromptBlock::Text(t)]
+            if t.contains("<kit args=\"pull\">")
+                && t.contains("[Note: auth-refactor]")
+                && t.contains("<rivet-note name=\"auth-refactor\">\n## Goal\nMigrate auth\n</rivet-note>")
+    ));
+
+    // 2. Focused in a `<secret>` block -> falls back to trailing text instead of the secret body.
+    let secret = ComposerSegment::new_block(owner, "secret", "API_KEY", String::new());
+    let secret_id = secret.id;
+    live.composer_segments.update(|segs| segs.insert(1, secret));
+    live.last_focused_target
+        .set(Some(FocusTarget { seg_id: secret_id, slot: SegmentSlot::BlockBody }));
+    attach_note_to_live(&live, "fallback-note", "Fallback body");
+
+    let parts2 = composer_snapshot(&live);
+    assert_eq!(
+        parts2,
+        vec![
+            ComposerPart::Block {
+                tag: "kit".into(),
+                args: "pull".into(),
+                content: "[Note: auth-refactor] ".into(),
+            },
+            ComposerPart::Block {
+                tag: "secret".into(),
+                args: "API_KEY".into(),
+                content: String::new(),
+            },
+            ComposerPart::Text("[Note: fallback-note] ".into()),
+        ]
+    );
+    assert!(matches!(
+        live.pending_focus.get_untracked(),
+        Some((_, FocusTarget { seg_id, slot: SegmentSlot::Text }, None)) if seg_id == trailing_id
+    ));
+
+    owner.dispose();
+    done_inner.set(true);
+    Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("rust op executes cleanly");
+    assert!(done.get(), "closure panicked inside reactive runtime");
 }

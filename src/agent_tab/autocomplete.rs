@@ -17,6 +17,11 @@ pub(super) fn rivet_commands(in_walk: bool) -> Vec<SlashCommand> {
             "Park an item for later, or walk a list one item at a time",
             Some("[description | list | plan | clear | resume]"),
         ),
+        cmd(
+            "tack",
+            "Tack a planned split into a Rivet group, worktrees, and handoff notes",
+            Some("[instructions]"),
+        ),
         cmd("mcp", "Install, authenticate, toggle, and reconnect MCP servers", None),
         cmd("reload", "Restart session to reload MCP servers and agent config", None),
         cmd("resume", "Pick a saved session in this directory to resume", None),

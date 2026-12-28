@@ -189,8 +189,6 @@ pub fn terminals() -> impl IntoElement {
                                 .p_6()
                                 .rounded(px(12.0))
                                 .bg(move || color(theme::current().vars.bg_surface))
-                                .border_1()
-                                .border_color(move || color(theme::current().vars.fg).opacity(0.09))
                                 .gap_3()
                                 .items_center()
                                 .max_w(px(420.0))

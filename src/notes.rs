@@ -5,7 +5,7 @@
 //! its tabs show; a note moves between the two from its menu. Under an
 //! agent's terminal a strip shows one tile per note, newest edit first, a
 //! group's in the info color; a note that @mentions this terminal or its
-//! workspace is outlined and moved to the front. A terminal in one of a
+//! workspace is highlighted and moved to the front. A terminal in one of a
 //! group's tabs, its home included, also gets that group's memories, as one
 //! tile with a count. Tiles that do not fit the row go behind a ⋯ tile.
 
@@ -386,7 +386,6 @@ pub fn strip(shell: Shell, id: u64, session_id: Option<String>, cwd: String) -> 
                             .line_height(px(24.0))
                             .bg(color(tile_bg(hit)))
                             .text_color(color(if note.group.is_some() { info } else { fg }))
-                            .when(hit, |t| t.border_1().border_color(color(accent)))
                             .hover(move |s| s.bg(color(tile_bg(true))))
                             .on_press(move || note_menu(shell, id, &cwd, &picked, here.as_deref()))
                             .into_element()

@@ -185,8 +185,9 @@ pub(super) fn job_full_input(icon: ToolIcon, raw_input: Option<&serde_json::Valu
 pub(super) struct SubagentSummary {
     /// Human-readable role or job title (e.g. "Codebase Researcher", "Explore auth flow").
     pub(super) role: String,
-    /// Kind/type pill shown next to the role (e.g. "research", "Explore", "workflow", "subagent").
-    pub(super) badge: String,
+    /// Kind/type pill shown next to the role (e.g. "research", "Explore", "workflow", "subagent"),
+    /// omitted when it would duplicate `role`.
+    pub(super) badge: Option<String>,
     /// Optional explicit model override (omits "inherit"/"default").
     pub(super) model: Option<String>,
     /// Optional workspace/isolation mode (omits "inherit"/"default").
@@ -224,6 +225,13 @@ pub(super) fn non_default_meta(raw: Option<&str>) -> Option<String> {
     }
 }
 
+fn same_badge_as_role(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase())
+    }
+    norm(a).eq(norm(b))
+}
+
 /// Extracts structured identity, metadata pills, and natural-language brief for
 /// a delegated subagent/workflow card from ACP tool metadata and `rawInput`.
 pub(super) fn describe_subagent(
@@ -259,10 +267,11 @@ pub(super) fn describe_subagent(
         .unwrap_or_else(|| if is_workflow { "Workflow".to_owned() } else { "Subagent".to_owned() });
 
     let badge = match agent_type {
-        Some(kind) if !kind.eq_ignore_ascii_case(&role) => kind,
-        _ if is_workflow => "workflow".to_owned(),
-        _ => "subagent".to_owned(),
-    };
+        Some(kind) if !same_badge_as_role(&kind, &role) => Some(kind),
+        _ if is_workflow => Some("workflow".to_owned()),
+        _ => Some("subagent".to_owned()),
+    }
+    .filter(|b| !same_badge_as_role(b, &role));
 
     let model = non_default_meta(raw_obj.and_then(|m| json_str(m, &["Model", "model"])));
     let workspace = non_default_meta(raw_obj.and_then(|m| json_str(m, &["Workspace", "workspace", "isolation"])));
@@ -491,7 +500,7 @@ pub(super) fn tool_group_row(
                 let sel_key = group.selected.get()?;
                 let tool = group.tools.with_untracked(|list| list.iter().find(|t| t.key == sel_key).copied())?;
                 let ic = tool_icon_of(tool);
-                if ic.is_job() || ic.is_todo() {
+                if ic.is_job() || ic.is_todo() || ic.is_edit() {
                     return None;
                 }
                 Some(tool_detail_drawer(shell, drawer_cwd.clone(), tool, group.selected))
@@ -514,6 +523,8 @@ pub(super) fn tool_item(
             tool_subagent_card(shell, cwd.clone(), tool, path_cache_rev).into_element()
         } else if ic.is_todo() {
             tool_todo_card(tool).into_element()
+        } else if ic.is_edit() {
+            tool_edit_card(shell, cwd.clone(), tool).into_element()
         } else if ic.is_job() {
             tool_job_card(tool, selected).into_element()
         } else {
@@ -543,7 +554,7 @@ pub(super) fn tool_subagent_card(
     });
     let palette = computed(move || {
         let vm = summary.get();
-        subagent_palette(&vm.badge, &vm.role)
+        subagent_palette(vm.badge.as_deref().unwrap_or(""), &vm.role)
     });
 
     let revealed_at = tool.animate_in.get_untracked();
@@ -561,23 +572,6 @@ pub(super) fn tool_subagent_card(
         .flex_shrink_0()
         .rounded(px(RADIUS))
         .overflow_hidden()
-        .border_1()
-        .border_color(move || {
-            let status = tool.status.get();
-            if status == ToolStatus::Failed {
-                Hsla::from(error_tone()).opacity(0.45)
-            } else {
-                let (primary, _, _) = palette.get();
-                let alpha = if job_is_running(status) {
-                    0.38
-                } else if is_expanded() {
-                    0.34
-                } else {
-                    0.22
-                };
-                Hsla::from(rgb(primary)).opacity(alpha)
-            }
-        })
         .bg_linear_to_br()
         .gradient_from(move || {
             let base = theme::current().vars.bg_widget;
@@ -655,8 +649,10 @@ pub(super) fn tool_subagent_card(
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(FG)),
-                            )
-                            .child(
+                            );
+
+                        if let Some(badge) = vm.badge {
+                            id_row = id_row.child(
                                 view()
                                     .flex_shrink_0()
                                     .rounded_full()
@@ -664,13 +660,14 @@ pub(super) fn tool_subagent_card(
                                     .py(px(1.5))
                                     .bg(Hsla::from(rgb(primary)).opacity(0.22))
                                     .child(
-                                        text(vm.badge)
+                                        text(badge)
                                             .uppercase()
                                             .text_size(px(9.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Hsla::from(rgb(label_hex))),
                                     ),
                             );
+                        }
 
                         if let Some(model) = vm.model {
                             id_row = id_row.child(
@@ -1257,6 +1254,667 @@ fn drawer_tab_pill(
         )
 }
 
+/// Default max inline height (pt) for an edit card's `diff_view` before
+/// internal scrolling / "Show more" expansion.
+const INLINE_DIFF_MAX_H: f32 = 380.0;
+/// Expanded max height (pt) when the user clicks "Show more" on a tall inline diff.
+const INLINE_DIFF_EXPANDED_MAX_H: f32 = 960.0;
+/// Per-hunk max height (pt) when a single tool call emits multiple separate diff chunks.
+const INLINE_DIFF_MULTI_HUNK_MAX_H: f32 = 240.0;
+
+/// Extracts a filename/extension hint for `nsh_base::diff_view().language(...)`
+/// (matching `ChangesView` and `DocView`).
+pub(super) fn diff_language_for_path(diff_path: Option<&str>, fallback_target: Option<&Path>) -> Option<String> {
+    let from_diff = diff_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| Path::new(p).file_name().or_else(|| Some(std::ffi::OsStr::new(p))))
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    from_diff.or_else(|| {
+        fallback_target
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// Estimates how many visual rows `nsh_base::diff_view` will render for
+/// `(old, new)` before its first layout pass reports the exact `content.height`.
+pub(super) fn estimate_inline_diff_rows(old: &str, new: &str, layout: DiffLayout) -> usize {
+    if old.is_empty() && new.is_empty() {
+        return 0;
+    }
+    if old.is_empty() {
+        return split_code_lines(new).len().max(1);
+    }
+    if new.is_empty() {
+        return split_code_lines(old).len().max(1);
+    }
+    let (rows, added, removed) = build_unified_diff(old, new);
+    match layout {
+        DiffLayout::Unified => rows.len().max(1),
+        DiffLayout::Split => rows.len().saturating_sub(added.min(removed)).max(1),
+    }
+}
+
+/// Computes fallback `(added, removed)` line totals across a tool's structured diffs
+/// (used while collapsed or before `diff_view` reports live `DiffStats`).
+pub(super) fn summarize_edit_diff_counts(diffs: &[ToolDiff]) -> (usize, usize) {
+    let (_, added, removed) = build_diff_rows_from_diffs(diffs, 0, false);
+    (added, removed)
+}
+
+fn diff_layout_pill(label: &'static str, target: DiffLayout, active: Signal<DiffLayout>) -> impl IntoElement {
+    let is_active = move || active.get() == target;
+    view()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(4.5))
+        .cursor_pointer()
+        .bg(move || if is_active() { rgba(0xffffff1a) } else { rgba(0x00000000) })
+        .hover(|s| s.bg(rgba(0xffffff14)))
+        .on_press(move || active.set(target))
+        .child(
+            text(label)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if is_active() { rgb(FG).into() } else { muted() }),
+        )
+}
+
+fn diff_layout_switch(layout: Signal<DiffLayout>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .rounded(px(6.0))
+        .bg(rgba(0x00000033))
+        .p(px(2.0))
+        .child(diff_layout_pill("Unified", DiffLayout::Unified, layout))
+        .child(diff_layout_pill("Split", DiffLayout::Split, layout))
+}
+
+/// Reusable inline `nsh_base::diff_view` pane (the same component backing `/diff`
+/// in `ChangesView` and `DocView`), auto-sized to its rendered rows up to `max_h`.
+#[allow(clippy::too_many_arguments)]
+fn inline_diff_pane(
+    shell: Shell,
+    old_text: String,
+    new_text: String,
+    language: Option<String>,
+    layout: Signal<DiffLayout>,
+    max_h: impl Fn() -> f32 + Copy + 'static,
+    on_stats: Option<Rc<dyn Fn(DiffStats)>>,
+    on_overflow: Option<Rc<dyn Fn(bool)>>,
+) -> AnyElement {
+    if old_text.is_empty() && new_text.is_empty() {
+        if let Some(cb) = &on_stats {
+            cb(DiffStats::default());
+        }
+        if let Some(cb) = &on_overflow {
+            cb(false);
+        }
+        return view()
+            .w_full()
+            .px_3()
+            .py_2()
+            .bg(move || rgb(theme::current().chrome()))
+            .child(text("Empty file").text_size(px(11.0)).text_color(faint()))
+            .into_element();
+    }
+
+    let est_unified = estimate_inline_diff_rows(&old_text, &new_text, DiffLayout::Unified);
+    let est_split = estimate_inline_diff_rows(&old_text, &new_text, DiffLayout::Split);
+    let measured_h = signal(None::<f32>);
+    let line_h = move || (shell.font_size_tracked() * terminals::CODE_LINE).round().max(14.0);
+    let content_h = move || {
+        let lh = line_h();
+        measured_h.get().unwrap_or_else(|| {
+            let rows = match layout.get() {
+                DiffLayout::Unified => est_unified,
+                DiffLayout::Split => est_split,
+            };
+            (rows.max(1) as f32) * lh
+        })
+    };
+
+    if let Some(cb) = on_overflow {
+        let last = Rc::new(Cell::new(None::<bool>));
+        effect(move || {
+            let overflows = content_h() > max_h() + 1.0;
+            if last.replace(Some(overflows)) != Some(overflows) {
+                cb(overflows);
+            }
+        });
+    }
+
+    let mut dv = diff_view()
+        .old_value(old_text)
+        .new_value(new_text)
+        .layout(move || layout.get())
+        .context_lines(3)
+        .line_numbers(true)
+        .font_family(terminals::font_family())
+        .font_size(move || Points(shell.font_size_tracked()))
+        .line_height(move || Points(line_h()))
+        .on_scroll(move |e: &DiffViewEvent| {
+            if let DiffViewEvent::Scroll(_, content, _) = e {
+                let h = content.height.0;
+                if h > 0.0 && measured_h.get_untracked().is_none_or(|prev| (prev - h).abs() > 0.5) {
+                    measured_h.set(Some(h));
+                }
+            }
+        })
+        .size_full();
+
+    if let Some(lang) = language {
+        dv = dv.language(lang);
+    }
+    if let Some(cb) = on_stats {
+        dv = dv.on_stats_change(move |s: &DiffStats| cb(*s));
+    }
+
+    view()
+        .w_full()
+        .h(move || px(content_h().clamp(line_h(), max_h())))
+        .bg(move || rgb(theme::current().chrome()))
+        .child(dv)
+        .into_element()
+}
+
+/// Full-width inline file edit card for `Edit` / `Write` / `MultiEdit` tool calls,
+/// rendering the file diff directly inline via `nsh_base::diff_view` (reusing `/diff`)
+/// instead of hiding edits behind a collapsed 52×52 tile.
+pub(super) fn tool_edit_card(shell: Shell, cwd: String, tool: ToolSignals) -> impl IntoElement {
+    let icon = computed(move || tool_icon_of(tool));
+    let resolved_diffs = computed(move || {
+        let ic = icon.get();
+        let d = tool.diffs.get();
+        tool.raw_input.with(|raw| resolve_tool_diffs(ic, &d, raw.as_ref()))
+    });
+    let fallback_counts = computed(move || resolved_diffs.with(|ds| summarize_edit_diff_counts(ds)));
+    let live_counts = signal(None::<(usize, usize)>);
+    let layout = signal(DiffLayout::Unified);
+    let tall_expanded = signal(false);
+    let overflows = signal(false);
+    let copied = signal(false);
+
+    let is_expanded = move || tool.expanded.get();
+    let toggle = move || tool.expanded.update(|open| *open = !*open);
+
+    // Reset live counts & overflow when the underlying diffs change (e.g. streaming update).
+    effect(move || {
+        resolved_diffs.with(|_| {});
+        live_counts.set(None);
+        overflows.set(false);
+    });
+
+    let revealed_at = tool.animate_in.get_untracked();
+    if revealed_at.is_some() {
+        tool.animate_in.set(None);
+    }
+    let animate = should_animate_tool_tile(revealed_at, nsh_core::time::unix_ms(), reduce_motion());
+
+    let path_cwd = cwd.clone();
+    let changes_cwd = cwd.clone();
+    let body_cwd = cwd.clone();
+    let footer_cwd = cwd;
+
+    let card = view()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .rounded(px(RADIUS))
+        .overflow_hidden()
+        .bg(move || panel())
+        // Header: collapse toggle + icon + clickable file path + diff stats + Unified/Split + Changes + Copy + status.
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px_3()
+                .py(px(7.5))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        // Chevron + icon click target toggles collapse/expand.
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_press(toggle)
+                                .child(
+                                    text(move || if is_expanded() { "▾" } else { "▸" })
+                                        .text_size(px(10.5))
+                                        .text_color(faint()),
+                                )
+                                .child(
+                                    svg(move || ImageSrc::svg_markup(icon.get().svg()))
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .flex_shrink_0()
+                                        .text_color(move || Hsla::from(rgb(icon.get().color(&theme::current().vars)))),
+                                ),
+                        )
+                        // File path link (opens file in editor) or plain title fallback.
+                        .child(dynamic(move || {
+                            let t = tool.title.get();
+                            let locs = tool.locations.get();
+                            let diffs = resolved_diffs.get();
+                            let target = tool.raw_input.with(|raw| {
+                                resolve_tool_file_target(&locs, &diffs, raw.as_ref(), &t, &path_cwd)
+                            });
+                            if let Some((abs, line, col)) = target {
+                                let label = shorten_path(&abs.to_string_lossy(), &path_cwd);
+                                let open_cwd = path_cwd.clone();
+                                Some(
+                                    text(label)
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .text_color(rgb(FG))
+                                        .on_press(move || open_file_in_rivet(shell, &open_cwd, &abs, line, col))
+                                        .into_element(),
+                                )
+                            } else {
+                                Some(
+                                    text(t)
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .font_family(terminals::font_family())
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(FG))
+                                        .into_element(),
+                                )
+                            }
+                        }))
+                        // Stats + clickable spacer (toggles collapse/expand).
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_1()
+                                .min_w(px(12.0))
+                                .cursor_pointer()
+                                .on_press(toggle)
+                                .child(dynamic(move || {
+                                    let diffs = resolved_diffs.get();
+                                    if diffs.is_empty() {
+                                        return None;
+                                    }
+                                    let (added, removed) = live_counts.get().unwrap_or_else(|| fallback_counts.get());
+                                    let is_new = icon.get() == ToolIcon::Write
+                                        && diffs.len() == 1
+                                        && diffs[0].old_text.is_none();
+                                    let mut row = view().flex_row().items_center().gap(px(5.0)).flex_shrink_0();
+                                    if is_new {
+                                        row = row.child(
+                                            text("new")
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(0x98c37922))
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(success()),
+                                        );
+                                    }
+                                    if added > 0 {
+                                        row = row.child(
+                                            text(format!("+{added}"))
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || Hsla::from(rgb(theme::current().vars.success))),
+                                        );
+                                    }
+                                    if removed > 0 {
+                                        row = row.child(
+                                            text(format!("-{removed}"))
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || Hsla::from(rgb(theme::current().vars.error))),
+                                        );
+                                    }
+                                    if diffs.len() > 1 {
+                                        row = row.child(
+                                            text(format!("{} edits", diffs.len()))
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(9.5))
+                                                .text_color(faint()),
+                                        );
+                                    }
+                                    Some(row)
+                                })),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(when(
+                            move || is_expanded() && !resolved_diffs.with(Vec::is_empty),
+                            move || diff_layout_switch(layout),
+                        ))
+                        .child({
+                            let cwd = changes_cwd.clone();
+                            view()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(rgba(0xffffff0f))
+                                .hover(|s| s.bg(rgba(0xffffff1a)))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let locs = tool.locations.get_untracked();
+                                    let diffs = resolved_diffs.get_untracked();
+                                    let title = tool.title.get_untracked();
+                                    let target_path = tool.raw_input.with_untracked(|raw| {
+                                        resolve_tool_file_target(&locs, &diffs, raw.as_ref(), &title, &cwd)
+                                            .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                                    });
+                                    shell.open_changes_file(cwd.clone(), target_path);
+                                })
+                                .child(
+                                    text("Changes")
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || Hsla::from(rgb(theme::current().vars.info))),
+                                )
+                        })
+                        .child(when(
+                            move || !resolved_diffs.with(Vec::is_empty),
+                            move || {
+                                copy_icon_button_with(copied, move || {
+                                    let diffs = resolved_diffs.get_untracked();
+                                    let (rows, _, _) = build_diff_rows_from_diffs(&diffs, 2000, false);
+                                    let text_to_copy = format_diff_rows_plain(&rows);
+                                    if !text_to_copy.is_empty() {
+                                        set_clipboard(text_to_copy);
+                                        copied.set(true);
+                                        set_timeout(Duration::from_millis(1200), move || copied.set(false));
+                                    }
+                                })
+                            },
+                        ))
+                        .child(when(
+                            move || tool.status.get() != ToolStatus::Completed,
+                            move || {
+                                chip(
+                                    move || SharedString::from(tool_glyph(tool.status.get())),
+                                    move || SharedString::from(tool.status.get().label()),
+                                    move || tool_tone(tool.status.get()),
+                                )
+                            },
+                        )),
+                ),
+        )
+        // Body: inline `/diff` view(s) + error strip if failed.
+        .child(when(is_expanded, move || {
+            let body_cwd = body_cwd.clone();
+            let footer_cwd = footer_cwd.clone();
+            view()
+                .w_full()
+                // Failure banner if the edit failed and returned an error message.
+                .child(dynamic(move || {
+                    if tool.status.get() != ToolStatus::Failed {
+                        return None;
+                    }
+                    let err_out = tool.output.get();
+                    let trimmed = err_out.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    Some(
+                        scroll()
+                            .max_h(px(100.0))
+                            .border_t_1()
+                            .border_color(line())
+                            .bg(rgba(0xf8717118))
+                            .px_3()
+                            .py(px(6.0))
+                            .child(
+                                text(trimmed.to_owned())
+                                    .font_family(terminals::font_family())
+                                    .text_size(px(11.0))
+                                    .line_height(px(17.0))
+                                    .text_color(error_tone()),
+                            ),
+                    )
+                }))
+                // Inline diff panes.
+                .child(dynamic(move || {
+                    let diffs = resolved_diffs.get();
+                    if diffs.is_empty() {
+                        let status = tool.status.get();
+                        if job_is_running(status) {
+                            let label = if icon.get() == ToolIcon::Write {
+                                "Writing file…"
+                            } else {
+                                "Preparing edit…"
+                            };
+                            return Some(
+                                view()
+                                    .w_full()
+                                    .border_t_1()
+                                    .border_color(line())
+                                    .px_3()
+                                    .py(px(8.0))
+                                    .child(text(label).italic().text_size(px(11.0)).text_color(faint()))
+                                    .into_element(),
+                            );
+                        }
+                        if status != ToolStatus::Failed {
+                            let out = tool.output.get();
+                            let trimmed = out.trim();
+                            if !trimmed.is_empty() {
+                                return Some(
+                                    scroll()
+                                        .max_h(px(160.0))
+                                        .border_t_1()
+                                        .border_color(line())
+                                        .px_3()
+                                        .py_2()
+                                        .child(
+                                            text(trimmed.to_owned())
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(11.0))
+                                                .line_height(px(17.0))
+                                                .text_color(muted()),
+                                        )
+                                        .into_element(),
+                                );
+                            }
+                        }
+                        return None;
+                    }
+
+                    let locs = tool.locations.get_untracked();
+                    let title = tool.title.get_untracked();
+                    let fallback_target = tool
+                        .raw_input
+                        .with_untracked(|raw| resolve_tool_file_target(&locs, &diffs, raw.as_ref(), &title, &body_cwd))
+                        .map(|(p, _, _)| p);
+
+                    if diffs.len() == 1 {
+                        let d = &diffs[0];
+                        let lang = diff_language_for_path(d.path.as_deref(), fallback_target.as_deref());
+                        let max_h = move || {
+                            if tall_expanded.get() {
+                                INLINE_DIFF_EXPANDED_MAX_H
+                            } else {
+                                INLINE_DIFF_MAX_H
+                            }
+                        };
+                        let on_stats: Rc<dyn Fn(DiffStats)> = Rc::new(move |s: DiffStats| {
+                            live_counts.set(Some((s.added as usize, s.deleted as usize)));
+                        });
+                        let on_overflow: Rc<dyn Fn(bool)> = Rc::new(move |over: bool| {
+                            overflows.set(over);
+                        });
+                        return Some(
+                            view()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(line())
+                                .child(inline_diff_pane(
+                                    shell,
+                                    d.old_text.clone().unwrap_or_default(),
+                                    d.new_text.clone(),
+                                    lang,
+                                    layout,
+                                    max_h,
+                                    Some(on_stats),
+                                    Some(on_overflow),
+                                ))
+                                .into_element(),
+                        );
+                    }
+
+                    // Multiple hunks / files in a single edit tool call (e.g. MultiEdit).
+                    let stats_slots: Rc<RefCell<Vec<Option<(usize, usize)>>>> =
+                        Rc::new(RefCell::new(vec![None; diffs.len()]));
+                    let mut stack = view().w_full();
+                    let primary_path = fallback_target.as_deref().map(|p| shorten_path(&p.to_string_lossy(), &body_cwd));
+                    let mut prev_path: Option<String> = primary_path.clone();
+                    for (idx, d) in diffs.iter().enumerate() {
+                        let lang = diff_language_for_path(d.path.as_deref(), fallback_target.as_deref());
+                        let sub_path = d.path.as_deref().map(|p| shorten_path(p, &body_cwd));
+                        let show_path_banner = sub_path.is_some() && sub_path != prev_path;
+                        if sub_path.is_some() {
+                            prev_path = sub_path.clone();
+                        }
+                        if idx > 0 {
+                            let label = if show_path_banner {
+                                sub_path.unwrap_or_else(|| format!("Edit {} of {}", idx + 1, diffs.len()))
+                            } else {
+                                format!("Edit {} of {}", idx + 1, diffs.len())
+                            };
+                            stack = stack.child(
+                                view()
+                                    .w_full()
+                                    .border_t_1()
+                                    .border_color(line())
+                                    .bg(rgba(0x00000028))
+                                    .px_3()
+                                    .py(px(3.0))
+                                    .child(
+                                        text(label)
+                                            .font_family(terminals::font_family())
+                                            .text_size(px(10.0))
+                                            .text_color(faint()),
+                                    ),
+                            );
+                        }
+                        let slots = stats_slots.clone();
+                        let on_stats: Rc<dyn Fn(DiffStats)> = Rc::new(move |s: DiffStats| {
+                            let mut guard = slots.borrow_mut();
+                            if let Some(slot) = guard.get_mut(idx) {
+                                *slot = Some((s.added as usize, s.deleted as usize));
+                            }
+                            if guard.iter().all(Option::is_some) {
+                                let (a, r) = guard.iter().flatten().fold((0, 0), |(aa, rr), (a, r)| (aa + a, rr + r));
+                                live_counts.set(Some((a, r)));
+                            }
+                        });
+                        stack = stack.child(
+                            view()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(line())
+                                .child(inline_diff_pane(
+                                    shell,
+                                    d.old_text.clone().unwrap_or_default(),
+                                    d.new_text.clone(),
+                                    lang,
+                                    layout,
+                                    move || INLINE_DIFF_MULTI_HUNK_MAX_H,
+                                    Some(on_stats),
+                                    None,
+                                )),
+                        );
+                    }
+                    Some(stack.into_element())
+                }))
+                // Optional footer bar when a tall single-file diff is capped at `INLINE_DIFF_MAX_H`.
+                .child(when(
+                    move || overflows.get() || tall_expanded.get(),
+                    move || {
+                        let open_cwd = footer_cwd.clone();
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(line())
+                            .bg(rgba(0x00000024))
+                            .px_3()
+                            .py(px(5.0))
+                            .child(
+                                text(move || if tall_expanded.get() { "Show less" } else { "Show more" })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted())
+                                    .hover(|s| s.text_color(rgb(FG)))
+                                    .cursor_pointer()
+                                    .on_press(move || tall_expanded.update(|v| *v = !*v)),
+                            )
+                            .child(
+                                text("Open in Changes ↗")
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || Hsla::from(rgb(theme::current().vars.info)))
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        let locs = tool.locations.get_untracked();
+                                        let diffs = resolved_diffs.get_untracked();
+                                        let title = tool.title.get_untracked();
+                                        let target_path = tool.raw_input.with_untracked(|raw| {
+                                            resolve_tool_file_target(&locs, &diffs, raw.as_ref(), &title, &open_cwd)
+                                                .map(|(p, _, _)| p.to_string_lossy().into_owned())
+                                        });
+                                        shell.open_changes_file(open_cwd.clone(), target_path);
+                                    }),
+                            )
+                    },
+                ))
+        }));
+
+    if animate {
+        let progress = animated_value(0.0);
+        let offset_y = progress.interpolate(&[0.0, 1.0], &[TOOL_ENTER_OFFSET_Y, 0.0]);
+        let _ = progress.timing(1.0, TOOL_ENTER_MS, Easing::Bezier(0.16, 1.0, 0.3, 1.0));
+        cleanup(move || progress.stop());
+        card.bind_opacity(&progress).bind_translate_y(&offset_y)
+    } else {
+        card
+    }
+}
+
 pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, selected: Signal<Option<u64>>) -> impl IntoElement {
     let icon = computed(move || tool_icon_of(tool));
     let resolved_diffs = computed(move || {
@@ -1266,6 +1924,7 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
     });
     let has_diffs = computed(move || !resolved_diffs.with(Vec::is_empty));
     let has_input = computed(move || tool.raw_input.with(Option::is_some));
+    let diff_layout = signal(DiffLayout::Unified);
     let active_tab = signal(if has_diffs.get_untracked() {
         DrawerViewTab::Diff
     } else {
@@ -1285,6 +1944,7 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
     let copied = signal(false);
     let title_cwd = cwd.clone();
     let changes_cwd = cwd.clone();
+    let diff_cwd = cwd;
 
     let tab_pill_up1 = user_picked_tab.clone();
     let tab_pill_up2 = user_picked_tab.clone();
@@ -1463,41 +2123,63 @@ pub(super) fn tool_detail_drawer(shell: Shell, cwd: String, tool: ToolSignals, s
                                 .into_element(),
                         );
                     }
-                    let (rows, added, removed) = build_diff_rows_from_diffs(&diffs, 240, false);
-                    Some(
-                        view()
-                            .border_t_1()
-                            .border_color(line())
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .px_3()
-                                    .py(px(4.0))
-                                    .bg(rgba(0x00000024))
-                                    .child(
-                                        text(format!("+{added}"))
-                                            .font_family(terminals::font_family())
-                                            .text_size(px(10.0))
-                                            .text_color(move || Hsla::from(rgb(theme::current().vars.success))),
-                                    )
-                                    .child(
-                                        text(format!("-{removed}"))
-                                            .font_family(terminals::font_family())
-                                            .text_size(px(10.0))
-                                            .text_color(move || Hsla::from(rgb(theme::current().vars.error))),
-                                    ),
-                            )
-                            .child(
-                                scroll()
-                                    .max_h(px(320.0))
-                                    .px_3()
-                                    .py_2()
-                                    .child(render_diff_rows(&rows)),
-                            )
-                            .into_element(),
-                    )
+                    let (added, removed) = summarize_edit_diff_counts(&diffs);
+                    let locs = tool.locations.get_untracked();
+                    let title = tool.title.get_untracked();
+                    let fallback_target = tool
+                        .raw_input
+                        .with_untracked(|raw| resolve_tool_file_target(&locs, &diffs, raw.as_ref(), &title, &diff_cwd))
+                        .map(|(p, _, _)| p);
+                    let mut col = view()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(line())
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py(px(4.0))
+                                .bg(rgba(0x00000024))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(format!("+{added}"))
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(10.0))
+                                                .text_color(move || Hsla::from(rgb(theme::current().vars.success))),
+                                        )
+                                        .child(
+                                            text(format!("-{removed}"))
+                                                .font_family(terminals::font_family())
+                                                .text_size(px(10.0))
+                                                .text_color(move || Hsla::from(rgb(theme::current().vars.error))),
+                                        ),
+                                )
+                                .child(diff_layout_switch(diff_layout)),
+                        );
+                    let max_h_val = if diffs.len() == 1 { 320.0 } else { INLINE_DIFF_MULTI_HUNK_MAX_H };
+                    for (idx, d) in diffs.iter().enumerate() {
+                        let lang = diff_language_for_path(d.path.as_deref(), fallback_target.as_deref());
+                        if idx > 0 {
+                            col = col.child(view().w_full().border_t_1().border_color(line()));
+                        }
+                        col = col.child(inline_diff_pane(
+                            shell,
+                            d.old_text.clone().unwrap_or_default(),
+                            d.new_text.clone(),
+                            lang,
+                            diff_layout,
+                            move || max_h_val,
+                            None,
+                            None,
+                        ));
+                    }
+                    Some(col.into_element())
                 }
                 DrawerViewTab::Input | DrawerViewTab::Output => {
                     let (body, empty_label) = match tab {

@@ -855,8 +855,6 @@ pub(super) fn tool_todo_card(tool: ToolSignals) -> impl IntoElement {
         .rounded(px(RADIUS))
         .overflow_hidden()
         .bg(rgba(0x00000059))
-        .border_1()
-        .border_color(rgba(0xffffff14))
         // Clickable header row: always visible, summarizes progress and active task when collapsed.
         .child(
             view()

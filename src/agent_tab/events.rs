@@ -194,6 +194,7 @@ impl StreamBatcher {
         record_ask_tool_call(&self.live, &tc.id, tc.name.as_deref(), &tc.title, Some(tc.status), tc.raw_input.as_ref());
         let existing = self.live.tool_calls.borrow().get(&tc.id).copied();
         if let Some(tool) = existing {
+            let was_edit = tool_icon_untracked(tool).is_edit();
             tool.title.set(tc.title);
             if tc.name.is_some() {
                 tool.name.set(tc.name);
@@ -208,6 +209,15 @@ impl StreamBatcher {
             if tc.raw_input.is_some() {
                 tool.raw_input.set(tc.raw_input);
             }
+            if !tc.diffs.is_empty() {
+                tool.diffs.set(tc.diffs);
+            }
+            if !tc.locations.is_empty() {
+                tool.locations.set(tc.locations);
+            }
+            if !was_edit && tool_icon_untracked(tool).is_edit() {
+                tool.expanded.set(true);
+            }
             if !self.is_replaying() {
                 maybe_refresh_pr_for_tool(self.shell, &self.live, &tc.id, tool);
                 if !job_is_running(tc.status) {
@@ -220,6 +230,7 @@ impl StreamBatcher {
         // Register immediately in `tool_calls` so `ToolCallUpdate` and
         // `PermissionRequest` stay live even while this tile waits its turn.
         let tc_id = tc.id.clone();
+        let starts_expanded = ToolIcon::resolve(tc.name.as_deref(), tc.kind.as_deref(), &tc.title).is_edit();
         let tool = self.live.owner.run(|| ToolSignals {
             key: next_key(),
             title: signal(tc.title),
@@ -230,7 +241,7 @@ impl StreamBatcher {
             raw_input: signal(tc.raw_input),
             diffs: signal(tc.diffs),
             locations: signal(tc.locations),
-            expanded: signal(false),
+            expanded: signal(starts_expanded),
             animate_in: signal(None),
         });
         self.live.tool_calls.borrow_mut().insert(tc.id, tool);
@@ -971,11 +982,18 @@ pub(super) fn start_daemon_reconnect(shell: Shell, id: u64, live: &LiveAgent) {
 }
 
 /// Attaches a Rivet note to ACP tab `id`'s composer with an inline `[Note: <name>]`
-/// tag and a 40×40 icon attachment tile below the input.
+/// tag (inserted into the active/last-focused semantic block body when inside a
+/// non-secret block, otherwise the trailing text segment) and a 40×40 icon
+/// attachment tile below the input.
 pub fn attach_note(id: u64, name: &str, text: &str) -> bool {
     let Some(live) = SESSIONS.with(|s| s.borrow().get(&id).cloned()) else {
         return false;
     };
+    attach_note_to_live(&live, name, text);
+    true
+}
+
+pub(super) fn attach_note_to_live(live: &LiveAgent, name: &str, text: &str) {
     let name = name.trim();
     let name = if name.is_empty() { "note" } else { name };
     let tag = format!("[Note: {name}]");
@@ -993,12 +1011,12 @@ pub fn attach_note(id: u64, name: &str, text: &str) -> bool {
             });
         }
     });
-    if !updated_existing || !composer_contains_untracked(&live, &tag) {
-        if let Some((_, trailing)) = composer_trailing_text_signal(&live) {
-            trailing.update(|d| insert_tag_at_end(d, &tag));
+    if !updated_existing || !composer_contains_untracked(live, &tag) {
+        if let Some((seg_id, slot, target_sig)) = composer_note_target_signal(live) {
+            target_sig.update(|d| insert_tag_at_end(d, &tag));
+            request_slot_focus(live, seg_id, slot, None);
         }
     }
-    true
 }
 
 /// Programmatically sends `text` as a user prompt to ACP tab `id` (used by MCP).
@@ -1852,6 +1870,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             let existing = live.tool_calls.borrow().get(&tc.id).copied();
             if let Some(tool) = existing {
                 let was_todo = tool_icon_untracked(tool).is_todo();
+                let was_edit = tool_icon_untracked(tool).is_edit();
                 tool.title.set(tc.title);
                 if tc.name.is_some() {
                     tool.name.set(tc.name);
@@ -1875,12 +1894,16 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 if !was_todo && tool_icon_untracked(tool).is_todo() {
                     focus_latest_todo_card(live, tool);
                 }
+                if !was_edit && tool_icon_untracked(tool).is_edit() {
+                    tool.expanded.set(true);
+                }
                 maybe_refresh_pr_for_tool(shell, live, &tc.id, tool);
                 if !job_is_running(tc.status) {
                     prune_permissions_for_tool(shell, id, live, &tc.id);
                 }
             } else {
                 let tc_id = tc.id.clone();
+                let starts_expanded = ToolIcon::resolve(tc.name.as_deref(), tc.kind.as_deref(), &tc.title).is_edit();
                 let tool = live.owner.run(|| ToolSignals {
                     key: next_key(),
                     title: signal(tc.title),
@@ -1891,7 +1914,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                     raw_input: signal(tc.raw_input),
                     diffs: signal(tc.diffs),
                     locations: signal(tc.locations),
-                    expanded: signal(false),
+                    expanded: signal(starts_expanded),
                     animate_in: signal(None),
                 });
                 live.tool_calls.borrow_mut().insert(tc.id, tool);
@@ -1912,6 +1935,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             let terminal_status = patch.status.is_some_and(|s| !job_is_running(s));
             if let Some(tool) = live.tool_calls.borrow().get(&patch.id).copied() {
                 let was_todo = tool_icon_untracked(tool).is_todo();
+                let was_edit = tool_icon_untracked(tool).is_edit();
                 if let Some(t) = patch.title {
                     tool.title.set(t);
                 }
@@ -1929,6 +1953,9 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 }
                 if !was_todo && tool_icon_untracked(tool).is_todo() {
                     focus_latest_todo_card(live, tool);
+                }
+                if !was_edit && tool_icon_untracked(tool).is_edit() {
+                    tool.expanded.set(true);
                 }
                 let name = tool.name.get_untracked();
                 let title = tool.title.get_untracked();
@@ -2168,6 +2195,7 @@ pub(super) const LOADING_SESSIONS_NOTICE: &str = "Loading sessions…";
 pub(super) enum SessionCommand {
     Mcp,
     McpAction(McpChatCommand),
+    Tack { instructions: Option<String> },
     Reload,
     Resume,
     Continue,
@@ -2181,7 +2209,7 @@ pub(super) fn strip_rivet_prefix(text: &str) -> Option<&str> {
 }
 
 /// `@rivet/mcp` (or `@rivet/mcp <add|remove|enable|disable|auth|signout|reconnect> ...`),
-/// `@rivet/reload`, `@rivet/resume`, or `@rivet/continue`.
+/// `@rivet/tack [instructions]`, `@rivet/reload`, `@rivet/resume`, or `@rivet/continue`.
 pub(super) fn parse_session_command(text: &str) -> Option<SessionCommand> {
     let rest = strip_rivet_prefix(text.trim())?;
     if rest.eq_ignore_ascii_case("mcp") {
@@ -2195,6 +2223,20 @@ pub(super) fn parse_session_command(text: &str) -> Option<SessionCommand> {
     {
         return parse_mcp_chat_command(after_mcp).map(SessionCommand::McpAction);
     }
+    if rest.eq_ignore_ascii_case("tack") {
+        return Some(SessionCommand::Tack { instructions: None });
+    }
+    if let Some(after_tack) = rest
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("tack"))
+        .and_then(|_| rest.get(4..))
+        .filter(|tail| tail.starts_with(char::is_whitespace))
+    {
+        let instructions = after_tack.trim();
+        return Some(SessionCommand::Tack {
+            instructions: (!instructions.is_empty()).then(|| instructions.to_owned()),
+        });
+    }
     [
         ("reload", SessionCommand::Reload),
         ("resume", SessionCommand::Resume),
@@ -2202,6 +2244,76 @@ pub(super) fn parse_session_command(text: &str) -> Option<SessionCommand> {
     ]
     .into_iter()
     .find_map(|(n, cmd)| rest.eq_ignore_ascii_case(n).then_some(cmd))
+}
+
+pub(super) fn build_tack_agent_prompt(cwd: Option<&str>, instructions: Option<&str>) -> String {
+    let mut out = String::from("[Rivet tack] ");
+    match instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => {
+            out.push_str(extra);
+            out.push_str("\n\n");
+        }
+        None => {
+            out.push_str("Tack the planned split from this conversation into a Rivet workspace group and worktrees.\n\n");
+        }
+    }
+    out.push_str(
+        "Turn the planned split already discussed in this conversation into a Rivet workspace group with one branch, worktree, workspace tab, and handoff note per piece:\n",
+    );
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("- Repo `cwd`: `{dir}`.\n"));
+    }
+    out.push_str(
+        "- If there is no clear planned split in this conversation yet, stop and confirm the split with the user before creating anything.\n\
+         - Pick a short kebab-case Rivet workspace `group` name for the split and identify the base `parent` branch (default to the repo's current branch unless the plan or user instructions specify a parent branch; if a new parent branch is requested, create it first before cutting sub-branches from it).\n\
+         - Do NOT create Linear tickets or call external issue trackers by default — only do so if the user's instructions above ask for them. When asked for tickets (e.g. Linear), create the parent ticket and each sub-issue first (asking briefly only for required fields like team, project, or starting status if not already known), and include the resulting ticket IDs/URLs in the group name, branch names, group memory, and each tack's note.\n\
+         - Use Rivet's built-in `rivet` MCP `tack` tool once per piece of the split (never raw `git worktree add` / `git checkout -b`) with `cwd`, `group`, `parent`, `branch`, `name`, `scope: \"group\"`, and `text`. Write each `text` as a concise, self-contained handoff prompt for the next agent session in that tab: goal, scope/out-of-scope, inherited assumptions/contracts, key files, dependency/merge order, and acceptance criteria.\n\
+         - After the `tack` calls have created the group, call `saveGroupMemory` with that `group` to save the shared split overview (overall goal, architecture decisions, dependency/merge order, and branch/ticket map).\n\
+         - Finish with a concise summary listing the group name, parent branch, each created branch/worktree/note (and any tickets created), and the recommended merge order.",
+    );
+    out
+}
+
+pub(super) fn execute_tack_command(
+    shell: Shell,
+    id: u64,
+    live: &LiveAgent,
+    instructions: Option<String>,
+    attachments: Vec<Attachment>,
+) {
+    let status = live.status.get_untracked();
+    if status == AgentStatus::Exited {
+        live.parked_overlay.set(Some(ParkedOverlay::Notice(
+            "Agent session has exited — run @rivet/reload to restart".into(),
+        )));
+        return;
+    }
+    if live
+        .parked_overlay
+        .with_untracked(|o| matches!(o, Some(ParkedOverlay::Notice(_))))
+    {
+        live.parked_overlay.set(None);
+    }
+    clear_composer(live, true);
+    if !attachments.is_empty() {
+        live.attachments.set(Vec::new());
+        live.next_image_num.set(1);
+    }
+    let expanded = instructions.map(|s| expand_link_tags(&s, &attachments));
+    let cwd = (!crate::acpd::is_remote_workspace_key(&live.cwd)).then_some(live.cwd.as_str());
+    let prompt = build_tack_agent_prompt(cwd, expanded.as_deref());
+    let direct_send = status == AgentStatus::Idle;
+    live.submit_pulse.update(|(n, direct)| {
+        *n = n.wrapping_add(1);
+        *direct = direct_send;
+    });
+    if direct_send {
+        if let Err(err) = send_prompt_with_attachments(shell, id, &prompt, attachments) {
+            live.parked_overlay.set(Some(ParkedOverlay::Notice(err)));
+        }
+    } else {
+        enqueue_prompt(live, prompt, attachments);
+    }
 }
 
 pub(super) fn clear_transcript_for_reload(live: &LiveAgent) {
@@ -2550,26 +2662,35 @@ pub(super) fn load_more_sessions(shell: Shell, id: u64, live: &LiveAgent, cursor
     });
 }
 
-pub(super) fn try_handle_session_command(shell: Shell, id: u64, live: &LiveAgent, has_attachments: bool) -> bool {
-    if has_attachments {
-        return false;
-    }
+pub(super) fn try_handle_session_command(shell: Shell, id: u64, live: &LiveAgent, attachments: &[Attachment]) -> bool {
     let Some(cmd) = composer_single_plain_text(live).and_then(|t| parse_session_command(&t)) else {
         return false;
     };
-    clear_composer(live, true);
     match cmd {
-        SessionCommand::Mcp => {
-            live.parked_overlay.set(Some(ParkedOverlay::Mcp));
+        SessionCommand::Tack { instructions } => {
+            execute_tack_command(shell, id, live, instructions, attachments.to_vec());
+            true
         }
-        SessionCommand::McpAction(action) => {
-            execute_mcp_chat_command(shell, id, live, action);
+        other => {
+            if !attachments.is_empty() {
+                return false;
+            }
+            clear_composer(live, true);
+            match other {
+                SessionCommand::Mcp => {
+                    live.parked_overlay.set(Some(ParkedOverlay::Mcp));
+                }
+                SessionCommand::McpAction(action) => {
+                    execute_mcp_chat_command(shell, id, live, action);
+                }
+                SessionCommand::Reload => reload_session(shell, id, live, None),
+                SessionCommand::Resume => pick_session(shell, id, live, false),
+                SessionCommand::Continue => pick_session(shell, id, live, true),
+                SessionCommand::Tack { .. } => unreachable!(),
+            }
+            true
         }
-        SessionCommand::Reload => reload_session(shell, id, live, None),
-        SessionCommand::Resume => pick_session(shell, id, live, false),
-        SessionCommand::Continue => pick_session(shell, id, live, true),
     }
-    true
 }
 
 /// Catches a mistyped `@rivet/…` command so it is not sent to the agent as a prompt.

@@ -752,8 +752,6 @@ pub(super) fn mcp_auth_banner(shell: Shell, id: u64, live: LiveAgent) -> impl In
                     .py(px(7.0))
                     .rounded(px(RADIUS))
                     .bg(rgba(0x00000059))
-                    .border_1()
-                    .border_color(rgba(0xffffff14))
                     .child(
                         view()
                             .flex_row()

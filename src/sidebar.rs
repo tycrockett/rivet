@@ -1275,8 +1275,46 @@ fn pr_chip(live: Live, path: String) -> impl IntoElement {
     })
 }
 
-/// The right-click menu (Pin / Unpin, Hide) plus the ⌘; overlay's moves
-/// and group cycling, applied to the clicked tab, and Close.
+/// Copyable git identifiers for a workspace tab: its checked-out branch name
+/// (excluding detached HEAD) and, for a linked worktree, its worktree name
+/// when it differs from the branch name (or when HEAD is detached).
+fn tab_copy_names(path: &str, status: Option<&git::BranchStatus>) -> (Option<String>, Option<String>) {
+    let branch = status
+        .map(|s| s.branch.trim())
+        .filter(|b| !b.is_empty() && *b != "(detached)")
+        .map(str::to_owned);
+    let is_worktree = status.map(|s| s.worktree).unwrap_or_else(|| Path::new(path).join(".git").is_file());
+    let worktree = is_worktree
+        .then(|| worktree_name(path, status.and_then(|s| s.repo.as_deref())))
+        .flatten()
+        .filter(|wt| branch.as_deref() != Some(wt.as_str()));
+    (branch, worktree)
+}
+
+/// The name of a linked worktree at `path`: its path relative to
+/// `/.worktrees/<repo>/` when under Rivet's worktree root, else its directory
+/// leaf name.
+fn worktree_name(path: &str, repo: Option<&str>) -> Option<String> {
+    let normalized = crate::settings::normalize_tab_path(path);
+    if let Some(repo) = repo.filter(|r| !r.is_empty()) {
+        let marker = format!("/.worktrees/{repo}/");
+        if let Some((_, rel)) = normalized.split_once(&marker) {
+            let rel = rel.trim_matches('/');
+            if !rel.is_empty() {
+                return Some(rel.to_owned());
+            }
+        }
+    }
+    Path::new(normalized)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+}
+
+/// The right-click menu (Pin / Unpin, Hide, Copy Branch/Worktree Name) plus
+/// the ⌘; overlay's moves and group cycling, applied to the clicked tab, and
+/// Close.
 fn tab_menu(hub: Hub, path: String, pinned: bool) {
     let shell = hub.shell;
     let mut at = shell.settings.get_untracked();
@@ -1296,7 +1334,9 @@ fn tab_menu(hub: Hub, path: String, pinned: bool) {
     let close_path = at.directory.clone();
     let remote_path = at.directory.clone();
     let accepts_remote = at.accepts_remote(&remote_path);
-    let items = vec![
+    let status = shell.statuses.with_untracked(|m| m.get(&at.directory).cloned());
+    let (branch, worktree) = tab_copy_names(&at.directory, status.as_ref());
+    let mut items = vec![
         MenuItem::new(if pinned { "Unpin" } else { "Pin" }).on_select(act(Action::Pin)),
         MenuItem::new("Hide").on_select(act(Action::Hide)),
         MenuItem::new(if accepts_remote { "Disable Remote Access" } else { "Accept Remote" }).on_select(move || {
@@ -1305,6 +1345,17 @@ fn tab_menu(hub: Hub, path: String, pinned: bool) {
                 s.set_tab_accept_remote(&p, !accepts_remote);
             });
         }),
+    ];
+    if branch.is_some() || worktree.is_some() {
+        items.push(MenuItem::separator());
+        if let Some(branch) = branch {
+            items.push(MenuItem::new("Copy Branch Name").on_select(move || set_clipboard(branch.clone())));
+        }
+        if let Some(worktree) = worktree {
+            items.push(MenuItem::new("Copy Worktree Name").on_select(move || set_clipboard(worktree.clone())));
+        }
+    }
+    items.extend([
         MenuItem::separator(),
         MenuItem::new("Move Up")
             .disabled(!workspace::is_available(&at, Action::MoveUp))
@@ -1317,7 +1368,7 @@ fn tab_menu(hub: Hub, path: String, pinned: bool) {
             .on_select(act(Action::Group)),
         MenuItem::separator(),
         MenuItem::new("Close…").on_select(move || request_close_tab(hub, close_path.clone())),
-    ];
+    ]);
     let _ = popup_menu(items);
 }
 
@@ -2077,5 +2128,87 @@ mod tests {
             loc_tooltip(&both, 1),
             "Since origin/main: +12 / -4 · Uncommitted: +3 / -1 · 1 unpushed commit"
         );
+    }
+
+    #[test]
+    fn tab_copy_names_offers_worktree_only_when_linked_and_different() {
+        let main_checkout = git::BranchStatus {
+            branch: "feat/foo".into(),
+            repo: Some("rivet".into()),
+            worktree: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            tab_copy_names("/Users/me/.p/rivet", Some(&main_checkout)),
+            (Some("feat/foo".into()), None)
+        );
+
+        // Linked worktree whose name matches its branch: only branch.
+        let matching_wt = git::BranchStatus {
+            branch: "fix-bug".into(),
+            repo: Some("rivet".into()),
+            worktree: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            tab_copy_names("/Users/me/.worktrees/rivet/fix-bug", Some(&matching_wt)),
+            (Some("fix-bug".into()), None)
+        );
+
+        // Slashed branch under Rivet's worktree root matches its relative path: only branch.
+        let slashed_matching = git::BranchStatus {
+            branch: "feat/auth".into(),
+            repo: Some("rivet".into()),
+            worktree: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            tab_copy_names("/Users/me/.worktrees/rivet/feat/auth/", Some(&slashed_matching)),
+            (Some("feat/auth".into()), None)
+        );
+
+        // Linked worktree switched to a different branch: both branch and worktree.
+        let diverged_wt = git::BranchStatus {
+            branch: "feat/other".into(),
+            repo: Some("rivet".into()),
+            worktree: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            tab_copy_names("/Users/me/.worktrees/rivet/fix-bug", Some(&diverged_wt)),
+            (Some("feat/other".into()), Some("fix-bug".into()))
+        );
+        assert_eq!(
+            tab_copy_names("/Users/me/.worktrees/rivet/feat/auth", Some(&diverged_wt)),
+            (Some("feat/other".into()), Some("feat/auth".into()))
+        );
+
+        // Linked worktree outside ~/.worktrees/<repo> falls back to folder leaf name.
+        assert_eq!(
+            tab_copy_names("/Users/me/custom-wt/my-wt", Some(&diverged_wt)),
+            (Some("feat/other".into()), Some("my-wt".into()))
+        );
+
+        // Detached HEAD in a linked worktree: only worktree name.
+        let detached_wt = git::BranchStatus {
+            branch: "(detached)".into(),
+            repo: Some("rivet".into()),
+            worktree: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            tab_copy_names("/Users/me/.worktrees/rivet/wt-detached", Some(&detached_wt)),
+            (None, Some("wt-detached".into()))
+        );
+
+        // Detached HEAD in main checkout or non-git directory: nothing.
+        let detached_main = git::BranchStatus {
+            branch: "(detached)".into(),
+            repo: Some("rivet".into()),
+            worktree: false,
+            ..Default::default()
+        };
+        assert_eq!(tab_copy_names("/Users/me/.p/rivet", Some(&detached_main)), (None, None));
+        assert_eq!(tab_copy_names("/nonexistent/non-git-dir", None), (None, None));
     }
 }

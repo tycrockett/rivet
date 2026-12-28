@@ -39,8 +39,10 @@ impl ToolIcon {
             }
             match lower.as_str() {
                 "read" | "read_file" | "view" | "cat" => return Self::Read,
-                "edit" | "edit_file" | "patch" | "ast_edit" | "str_replace" => return Self::Edit,
-                "write" | "write_file" | "create_file" => return Self::Write,
+                "edit" | "edit_file" | "multiedit" | "multi_edit" | "notebookedit" | "notebook_edit"
+                | "patch" | "apply_patch" | "ast_edit" | "str_replace" | "replace_file_content"
+                | "multi_replace_file_content" => return Self::Edit,
+                "write" | "write_file" | "write_to_file" | "create_file" => return Self::Write,
                 "delete" | "delete_file" | "remove" | "rm" => return Self::Delete,
                 "move" | "rename" | "mv" => return Self::Move,
                 "grep" | "ast_grep" | "search" | "ripgrep" | "rg" => return Self::Grep,
@@ -117,6 +119,12 @@ impl ToolIcon {
     /// dedicated full-width collapsible checklist card.
     pub fn is_todo(self) -> bool {
         matches!(self, Self::Todo)
+    }
+
+    /// Whether this tool edits or writes a file and should render inline with
+    /// a live diff card instead of hiding behind a compact square tile.
+    pub fn is_edit(self) -> bool {
+        matches!(self, Self::Edit | Self::Write)
     }
 
     /// Short human label fallback for a compact tile when the title is empty.
@@ -335,5 +343,16 @@ mod tests {
         assert_eq!(ToolIcon::resolve(Some("update_plan"), None, ""), ToolIcon::Todo);
         assert_eq!(ToolIcon::resolve(Some("update_steps"), None, ""), ToolIcon::Todo);
         assert_eq!(ToolIcon::resolve(None, Some("plan"), "Update plan"), ToolIcon::Todo);
+
+        assert!(ToolIcon::Edit.is_edit());
+        assert!(ToolIcon::Write.is_edit());
+        assert!(!ToolIcon::Read.is_edit());
+        assert!(!ToolIcon::Bash.is_edit());
+        assert!(!ToolIcon::Task.is_edit());
+        assert_eq!(ToolIcon::resolve(Some("Edit"), None, ""), ToolIcon::Edit);
+        assert_eq!(ToolIcon::resolve(Some("MultiEdit"), None, ""), ToolIcon::Edit);
+        assert_eq!(ToolIcon::resolve(Some("NotebookEdit"), None, ""), ToolIcon::Edit);
+        assert_eq!(ToolIcon::resolve(Some("apply_patch"), None, ""), ToolIcon::Edit);
+        assert_eq!(ToolIcon::resolve(Some("write_to_file"), None, ""), ToolIcon::Write);
     }
 }

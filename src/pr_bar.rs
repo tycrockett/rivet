@@ -693,8 +693,7 @@ fn panel(bar: PrBar, d: Detail) -> View {
                     .px_3()
                     .py_2()
                     .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(red()))
+                    .bg(Hsla::from(rgb(red())).opacity(0.12))
                     .child(mono("⚠ Fix merge conflicts", red())),
             )
         });
@@ -754,7 +753,7 @@ fn ago(at_ms: u64) -> String {
 }
 
 fn pill(s: &str, c: u32) -> View {
-    view().flex_shrink(0.0).px(px(6.0)).rounded_full().border_1().border_color(rgb(c)).child(text(s.to_owned()).text_size(px(10.0)).text_color(rgb(c)))
+    view().flex_shrink(0.0).px(px(6.0)).rounded_full().bg(Hsla::from(rgb(c)).opacity(0.16)).child(text(s.to_owned()).text_size(px(10.0)).text_color(rgb(c)))
 }
 
 /// One comment, its body cut to two lines until pressed.
@@ -779,21 +778,22 @@ fn comment_card(c: Comment) -> View {
         .when(c.fresh, |r| r.child(pill("new", v.accent)))
         .child(view().flex_1())
         .child(mono(age, v.fg_muted));
-    view()
+    let content = view()
         .flex_col()
         .gap_1()
-        .p(px(10.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(if c.fresh { v.accent } else { v.border }))
-        .bg(rgb(v.bg))
         .opacity(if c.resolved == Some(true) { 0.55 } else { 1.0 })
-        .on_press(move || expanded.update(|e| *e = !*e))
         .child(top)
         .when_some(place, |card, p| card.child(mono(p, v.fg_muted)))
         .child(dynamic(move || {
             let body = if expanded.get() { full.clone() } else { flat.clone() };
             let t = text(body).text_size(px(12.0)).line_height(px(18.0)).text_color(rgb(v.fg));
             if expanded.get() { t } else { t.number_of_lines(2) }
-        }))
+        }));
+    view()
+        .flex_col()
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .bg(rgb(0x000000))
+        .on_press(move || expanded.update(|e| *e = !*e))
+        .child(content)
 }
