@@ -70,8 +70,87 @@ impl LocalClient {
             ),
         };
         let mut cmd = harness_command(&resolved, &spawn_args, cwd, protocol);
-        let mut child = cmd.spawn().map_err(|e| format!("Could not start `{program}`: {e}"))?;
+        let child = cmd.spawn().map_err(|e| format!("Could not start `{program}`: {e}"))?;
+        Self::attach_child(child, resolved_harness, initial_caps, adapter)
+    }
 
+    /// Spawns a coding agent directly on an OpenSSH remote host over `ssh -T`
+    /// (without requiring Rivet to be installed on the remote machine).
+    pub(super) fn spawn_ssh_with_mode(
+        ssh_host: &str,
+        remote_cwd: &str,
+        program: &str,
+        args: &[String],
+        start_mode: SessionStartMode,
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
+        let resolved_harness = harness_key(program);
+        let effective_args: Vec<String> = if args.is_empty() {
+            match resolved_harness.as_str() {
+                "claude" => claude_stream_json_default_args(),
+                "rho" => vec!["--mode".to_owned(), "rpc".to_owned()],
+                _ => vec!["acp".to_owned()],
+            }
+        } else {
+            args.to_vec()
+        };
+        let protocol = protocol_of(&effective_args);
+        let initial_caps = match protocol {
+            Protocol::ClaudeStreamJson => HarnessCapabilities {
+                images: true,
+                embedded_context: false,
+                steering: false,
+                load_session: true,
+                list_sessions: false,
+                fork_session: true,
+                resume_session: true,
+                mcp_reconnect: false,
+            },
+            Protocol::RhoRpc => HarnessCapabilities {
+                steering: true,
+                load_session: true,
+                resume_session: true,
+                ..Default::default()
+            },
+            Protocol::Acp => HarnessCapabilities::default(),
+        };
+        let (spawn_args, adapter): (Vec<String>, Arc<dyn HarnessAdapter>) = match protocol {
+            Protocol::ClaudeStreamJson => {
+                let is_fork = matches!(start_mode, SessionStartMode::Fork(_));
+                let (mut spawn_args, initial_sid, requested_model) = prepare_claude_spawn_args_for(
+                    Path::new(program),
+                    &effective_args,
+                    remote_cwd,
+                    &[],
+                    start_mode.session_id(),
+                    true,
+                );
+                if is_fork && !spawn_args.iter().any(|a| a == "--fork-session") {
+                    spawn_args.push("--fork-session".to_owned());
+                }
+                (spawn_args, Arc::new(ClaudeAdapter::new(initial_sid, requested_model)))
+            }
+            Protocol::RhoRpc => (
+                effective_args,
+                Arc::new(RhoAdapter::new(start_mode.session_id().map(str::to_owned))),
+            ),
+            Protocol::Acp => (
+                effective_args,
+                Arc::new(AcpAdapter::new_with_remote(remote_cwd.to_owned(), Vec::new(), start_mode, true)),
+            ),
+        };
+        let mut cmd = crate::remote::ssh_agent_command(ssh_host, remote_cwd, program, &spawn_args)?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not launch SSH to `{ssh_host}` for `{program}`: {e}"))?;
+        Self::attach_child(child, resolved_harness, initial_caps, adapter)
+    }
+
+    fn attach_child(
+        mut child: Child,
+        resolved_harness: String,
+        initial_caps: HarnessCapabilities,
+        adapter: Arc<dyn HarnessAdapter>,
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
         let stdin = child.stdin.take().ok_or_else(|| "ACP child stdin unavailable".to_owned())?;
         let stdout = child.stdout.take().ok_or_else(|| "ACP child stdout unavailable".to_owned())?;
         let stderr = child.stderr.take().ok_or_else(|| "ACP child stderr unavailable".to_owned())?;

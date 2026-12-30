@@ -57,6 +57,8 @@ struct Conn {
     sessions: Mutex<HashMap<String, Vec<UnboundedSender<Output>>>>,
     /// The daemon went away; the next [`conn`] connects again.
     dead: AtomicBool,
+    /// Whether this daemon accepts explicit `program` + `args` on `spawn`.
+    supports_command: AtomicBool,
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -72,6 +74,7 @@ impl Conn {
             waiting: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             dead: AtomicBool::new(false),
+            supports_command: AtomicBool::new(false),
         });
         let c = conn.clone();
         thread::Builder::new().name("pty-client".into()).spawn(move || {
@@ -183,7 +186,11 @@ fn connect() -> io::Result<Arc<Conn>> {
     for _ in 0..3 {
         let conn = Conn::open(dial()?)?;
         match conn.request(json!({ "type": "hello", "version": PROTOCOL_VERSION }), None) {
-            Ok(hello) if hello["version"] == PROTOCOL_VERSION => return Ok(conn),
+            Ok(hello) if hello["version"] == PROTOCOL_VERSION => {
+                conn.supports_command
+                    .store(hello["supports_command"].as_bool().unwrap_or(false), Ordering::Relaxed);
+                return Ok(conn);
+            }
             Ok(hello) => {
                 if let Some(pid) = hello["pid"].as_u64() {
                     stop_daemon(pid as i32);
@@ -315,6 +322,43 @@ impl Pty {
         let (tx, rx) = unbounded_channel();
         let reply = conn.request(json!({ "type": "spawn", "cwd": cwd, "cols": 80, "rows": 24 }), Some(tx))?;
         Ok((Pty::of(conn, &reply), rx))
+    }
+
+    /// Starts an explicit command (`program` + `args`, e.g. `ssh -t ...`) inside a
+    /// PTY tracked under `cwd` (which may be a `remote://<host>/<path>` workspace key).
+    pub fn spawn_command(
+        cwd: &str,
+        program: &str,
+        args: &[String],
+    ) -> io::Result<(Pty, UnboundedReceiver<Output>)> {
+        let conn = conn()?;
+        let (tx, rx) = unbounded_channel();
+        if conn.supports_command.load(Ordering::Relaxed) {
+            let reply = conn.request(
+                json!({
+                    "type": "spawn",
+                    "cwd": cwd,
+                    "program": program,
+                    "args": args,
+                    "cols": 80,
+                    "rows": 24,
+                }),
+                Some(tx),
+            )?;
+            return Ok((Pty::of(conn, &reply), rx));
+        }
+        // Older already-running `rvt-ptyd` before restart: fall back to `exec`ing
+        // the command inside a freshly spawned shell so running terminals aren't killed.
+        let reply = conn.request(json!({ "type": "spawn", "cwd": cwd, "cols": 80, "rows": 24 }), Some(tx))?;
+        let mut pty = Pty::of(conn, &reply);
+        let mut line = format!("exec {}", crate::remote::shell_single_quote(program));
+        for a in args {
+            line.push(' ');
+            line.push_str(&crate::remote::shell_single_quote(a));
+        }
+        line.push('\n');
+        pty.write(&line);
+        Ok((pty, rx))
     }
 
     /// Takes up session `session_id` again: its replay, then its output as

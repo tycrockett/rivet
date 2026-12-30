@@ -2386,3 +2386,115 @@ done
     assert!(err.contains("does not support live MCP reconnect"), "got: {err}");
     client.close();
 }
+
+#[test]
+fn acp_session_update_parses_background_job_lifecycle() {
+    let started = json!({
+        "update": {
+            "sessionUpdate": "task_started",
+            "taskId": "bg_1",
+            "toolCallId": "tc_1",
+            "description": "Running cargo test",
+            "taskType": "local_bash"
+        }
+    });
+    assert_eq!(
+        parse_session_update(Some(&started)),
+        Some(AcpEvent::BackgroundJob(BackgroundJobUpdate {
+            id: "bg_1".into(),
+            tool_call_id: Some("tc_1".into()),
+            label: Some("Running cargo test".into()),
+            kind: Some("local_bash".into()),
+            running: true,
+        }))
+    );
+
+    let done = json!({
+        "update": {
+            "sessionUpdate": "task_notification",
+            "taskId": "bg_1",
+            "toolCallId": "tc_1",
+            "status": "completed",
+            "summary": "All 42 tests passed"
+        }
+    });
+    assert_eq!(
+        parse_session_update(Some(&done)),
+        Some(AcpEvent::BackgroundJob(BackgroundJobUpdate {
+            id: "bg_1".into(),
+            tool_call_id: Some("tc_1".into()),
+            label: Some("All 42 tests passed".into()),
+            kind: None,
+            running: false,
+        }))
+    );
+}
+
+#[test]
+fn claude_stream_json_emits_background_job_events_for_tasks() {
+    let dir = std::env::temp_dir().join(format!("rivet-claude-bg-jobs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let script = dir.join("mock-claude");
+    let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+*'"subtype":"initialize"'*)
+  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[],"models":[],"current_permission_mode":"default"}}}\n' "$req_id"
+  printf '{"type":"system","subtype":"init","session_id":"sess-bg","model":"claude-sonnet-4-6"}\n'
+  ;;
+*'"type":"user"'*)
+  printf '{"type":"system","subtype":"task_started","task_id":"bg_task_1","tool_use_id":"tu_1","description":"Run cargo test","task_type":"local_bash"}\n'
+  printf '{"type":"system","subtype":"task_progress","task_id":"bg_task_1","tool_use_id":"tu_1","description":"Running unit tests"}\n'
+  printf '{"type":"system","subtype":"task_notification","task_id":"bg_task_1","tool_use_id":"tu_1","status":"completed","summary":"42 passed"}\n'
+  printf '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}\n'
+  ;;
+  esac
+done
+"#;
+    std::fs::write(&script, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (client, mut rx) = AcpClient::spawn(
+        dir.to_str().unwrap(),
+        script.to_str().unwrap(),
+        &claude_stream_json_default_args(),
+        Vec::new(),
+        None,
+    )
+    .expect("spawn mock claude");
+
+    assert!(matches!(next_steer_event(&mut rx), AcpEvent::Ready { .. }));
+    client
+        .send_prompt(
+            "run tests in background",
+            None,
+            &[PromptBlock::Text("run tests in background".into())],
+        )
+        .unwrap();
+
+    let mut bg_events = Vec::new();
+    loop {
+        match next_steer_event(&mut rx) {
+            AcpEvent::BackgroundJob(ev) => bg_events.push(ev),
+            AcpEvent::TurnDone { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(bg_events.len(), 3);
+    assert_eq!(bg_events[0].id, "bg_task_1");
+    assert!(bg_events[0].running);
+    assert_eq!(bg_events[0].label.as_deref(), Some("Run cargo test"));
+    assert_eq!(bg_events[1].label.as_deref(), Some("Running unit tests"));
+    assert!(bg_events[1].running);
+    assert!(!bg_events[2].running);
+
+    client.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}

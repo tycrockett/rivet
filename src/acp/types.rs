@@ -286,6 +286,20 @@ pub struct ContextUsage {
     pub size: Option<u64>,
 }
 
+/// Lifecycle update for a background job (background shell command, subagent,
+/// workflow, or scheduled task) reported by a harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJobUpdate {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub running: bool,
+}
+
 /// Events streamed from the ACP subprocess to the UI tab.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AcpEvent {
@@ -310,6 +324,8 @@ pub enum AcpEvent {
     Plan(Vec<PlanEntry>),
     /// Transient live activity label reported by the harness (e.g. `"Compacting context…"`).
     ActivityStatus(Option<String>),
+    /// Lifecycle update for an active background job (started, progressed, or completed).
+    BackgroundJob(BackgroundJobUpdate),
     /// Per-turn token/cost/duration report emitted when a turn completes.
     TurnUsage(TurnUsage),
     AvailableCommands(Vec<SlashCommand>),

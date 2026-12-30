@@ -1,5 +1,10 @@
-//! SSH bridge transport, machine discovery (`~/.ssh/config` + optional Tailscale),
-//! and reactive remote-host state for Rivet's Remote workspace tab.
+//! Plain OpenSSH remote transport, `~/.ssh/config` host discovery/management,
+//! remote host probing, and reactive remote-host state for Rivet's Remote tab.
+//!
+//! No Rivet installation or daemon is required on the remote host:
+//! - Interactive terminals launch `ssh -t` inside Rivet's local PTY daemon.
+//! - Coding agents (Claude Code, ACP harnesses, Rho) launch directly over `ssh -T`
+//!   and are hosted inside Rivet's local `acpd`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -8,6 +13,7 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -17,13 +23,17 @@ use nsh_core::prelude::*;
 use serde::Serialize;
 
 use crate::{
-    acpd::{self, HostTarget, RemoteHostSnapshot},
+    acp,
     git,
-    settings::RemoteMachine,
+    settings::{RemoteMachine, Settings},
     state::Shell,
 };
 
+/// Timeout for non-interactive OpenSSH reachability probes.
+const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// Live stdio transport to a remote `rivet --acpd-bridge` process over `ssh -T`.
+/// Kept for `acpd`'s legacy `--acpd-bridge` compatibility path.
 pub struct SshBridge {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
@@ -50,33 +60,46 @@ pub fn validate_ssh_host(host: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-fn shell_single_quote(s: &str) -> String {
+/// Quotes a string with single quotes safe for POSIX `sh`, `bash`, `zsh`, and `fish`.
+pub fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Builds the remote shell command that launches `rivet --acpd-bridge`.
-/// Prefers the already-compiled `rvt-acpd` binary hardlink in Rivet's data dir
-/// (0ms startup, zero `cargo` output) before falling back to `rivet` on `PATH`.
-pub fn remote_bridge_command(remote_bin: Option<&str>) -> String {
-    if let Some(bin) = remote_bin.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("exec {} --acpd-bridge", shell_single_quote(bin));
+/// Builds a POSIX `sh -c '...' _ arg1 arg2 ...` command string with zero
+/// backslashes inside the script body so it executes identically regardless of
+/// whether the remote user's login shell is `sh`, `bash`, `zsh`, `dash`, or `fish`.
+fn posix_sh_exec(script: &str, positional_args: &[&str]) -> String {
+    debug_assert!(!script.contains('\''), "posix_sh_exec script must not contain single quotes");
+    let mut out = format!("sh -c '{script}' _");
+    for arg in positional_args {
+        out.push(' ');
+        out.push_str(&shell_single_quote(arg));
     }
-    // Single-line POSIX sh command safe for both macOS and Linux login/non-login shells.
-    concat!(
-        "if [ -x \"$HOME/Library/Application Support/Rivet/rvt-acpd\" ]; then ",
-        "exec \"$HOME/Library/Application Support/Rivet/rvt-acpd\" --acpd-bridge; ",
-        "elif [ -x \"${XDG_DATA_HOME:-$HOME/.local/share}/Rivet/rvt-acpd\" ]; then ",
-        "exec \"${XDG_DATA_HOME:-$HOME/.local/share}/Rivet/rvt-acpd\" --acpd-bridge; ",
-        "elif command -v rivet >/dev/null 2>&1; then ",
-        "exec rivet --acpd-bridge; ",
-        "elif [ -x \"$HOME/.local/bin/rivet\" ]; then ",
-        "exec \"$HOME/.local/bin/rivet\" --acpd-bridge; ",
-        "else echo \"rivet binary not found on remote host\" >&2; exit 127; fi"
-    )
-    .to_owned()
+    out
 }
 
-/// Opens a hardened `ssh -T` bridge to `host` running `rivet --acpd-bridge`.
+/// Builds the remote shell command that launches `rivet --acpd-bridge` (legacy bridge path).
+pub fn remote_bridge_command(remote_bin: Option<&str>) -> String {
+    if let Some(bin) = remote_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        return posix_sh_exec("exec \"$1\" --acpd-bridge", &[bin]);
+    }
+    posix_sh_exec(
+        concat!(
+            "if [ -x \"$HOME/Library/Application Support/Rivet/rvt-acpd\" ]; then ",
+            "exec \"$HOME/Library/Application Support/Rivet/rvt-acpd\" --acpd-bridge; ",
+            "elif [ -x \"${XDG_DATA_HOME:-$HOME/.local/share}/Rivet/rvt-acpd\" ]; then ",
+            "exec \"${XDG_DATA_HOME:-$HOME/.local/share}/Rivet/rvt-acpd\" --acpd-bridge; ",
+            "elif command -v rivet >/dev/null 2>&1; then ",
+            "exec rivet --acpd-bridge; ",
+            "elif [ -x \"$HOME/.local/bin/rivet\" ]; then ",
+            "exec \"$HOME/.local/bin/rivet\" --acpd-bridge; ",
+            "else echo \"rivet binary not found on remote host\" >&2; exit 127; fi"
+        ),
+        &[],
+    )
+}
+
+/// Opens a hardened `ssh -T` bridge to `host` running `rivet --acpd-bridge` (legacy bridge path).
 pub fn open_ssh_bridge(host: &str, remote_bin: Option<&str>) -> io::Result<SshBridge> {
     let host = validate_ssh_host(host).map_err(io::Error::other)?;
     let remote_cmd = remote_bridge_command(remote_bin);
@@ -86,6 +109,8 @@ pub fn open_ssh_bridge(host: &str, remote_bin: Option<&str>) -> io::Result<SshBr
         "-T",
         "-o",
         "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
         "-o",
         "ForwardAgent=no",
         "-o",
@@ -151,6 +176,412 @@ pub fn open_ssh_bridge(host: &str, remote_bin: Option<&str>) -> io::Result<SshBr
         cleanup,
         stderr: stderr_buf,
     })
+}
+
+/// Information discovered from a plain OpenSSH probe (no Rivet binary required on the remote).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteHostInfo {
+    pub hostname: String,
+    pub home: String,
+    pub os: String,
+    /// Detected coding agent CLIs installed on the remote host (e.g. `claude`, `omp`, `agy`).
+    pub agents: Vec<String>,
+    /// Non-hidden top-level subdirectories under `$HOME` for quick workspace addition.
+    pub home_dirs: Vec<String>,
+}
+
+/// Builds the remote `sh -c` probe command without backslashes inside single quotes.
+fn build_probe_remote_command() -> String {
+    // Use `echo` instead of `printf ...\n` so the single-quoted `sh -c` body
+    // contains zero backslashes (safe under fish as well as POSIX sh).
+    let script = concat!(
+        "for d in ",
+        "\"$HOME/.local/bin\" ",
+        "\"$HOME/.cargo/bin\" ",
+        "\"$HOME/.bun/bin\" ",
+        "\"$HOME/.claude/local\" ",
+        "\"$HOME/.npm-global/bin\" ",
+        "\"$HOME/.volta/bin\" ",
+        "\"$HOME/.local/share/mise/shims\" ",
+        "\"$HOME/.asdf/shims\" ",
+        "\"/opt/homebrew/bin\" ",
+        "\"/usr/local/bin\"; ",
+        "do [ -d \"$d\" ] && case \":$PATH:\" in *\":$d:\"*) ;; *) PATH=\"$d:$PATH\" ;; esac; done; ",
+        "export PATH; ",
+        "echo \"__RIVET_HOST__$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo remote)\"; ",
+        "echo \"__RIVET_HOME__$HOME\"; ",
+        "echo \"__RIVET_OS__$(uname -s 2>/dev/null || echo unknown)\"; ",
+        "for a in claude omp agy opencode codex rho gemini; do ",
+        "command -v \"$a\" >/dev/null 2>&1 && echo \"__RIVET_AGENT__$a\"; ",
+        "done; ",
+        "count=0; ",
+        "for p in \"$HOME\"/*/; do ",
+        "[ -d \"$p\" ] || continue; ",
+        "p=\"${p%/}\"; ",
+        "echo \"__RIVET_DIR__$p\"; ",
+        "count=$((count + 1)); ",
+        "[ \"$count\" -ge 24 ] && break; ",
+        "done"
+    );
+    posix_sh_exec(script, &[])
+}
+
+pub fn parse_probe_output(stdout: &str, fallback_host: &str) -> RemoteHostInfo {
+    let mut hostname = String::new();
+    let mut home = String::new();
+    let mut os = String::new();
+    let mut agents = Vec::new();
+    let mut home_dirs = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if let Some(v) = line.strip_prefix("__RIVET_HOST__") {
+            let v = v.trim();
+            if !v.is_empty() {
+                hostname = v.to_owned();
+            }
+        } else if let Some(v) = line.strip_prefix("__RIVET_HOME__") {
+            let v = v.trim();
+            if !v.is_empty() {
+                home = v.to_owned();
+            }
+        } else if let Some(v) = line.strip_prefix("__RIVET_OS__") {
+            let v = v.trim();
+            if !v.is_empty() {
+                os = v.to_owned();
+            }
+        } else if let Some(v) = line.strip_prefix("__RIVET_AGENT__") {
+            let v = v.trim();
+            if !v.is_empty() && !agents.iter().any(|a| a == v) {
+                agents.push(v.to_owned());
+            }
+        } else if let Some(v) = line.strip_prefix("__RIVET_DIR__") {
+            let v = crate::settings::normalize_tab_path(v);
+            if !v.is_empty() && v != "/" && !home_dirs.iter().any(|d| d == v) {
+                home_dirs.push(v.to_owned());
+            }
+        }
+    }
+    if hostname.is_empty() {
+        hostname = fallback_host.to_owned();
+    }
+    if home.is_empty() {
+        home = "~".to_owned();
+    }
+    home_dirs.sort();
+    RemoteHostInfo { hostname, home, os, agents, home_dirs }
+}
+
+/// Probes an OpenSSH host directly (non-interactive `ssh -T`), returning its
+/// hostname, `$HOME`, OS, detected agent CLIs, and top-level home folders.
+pub fn probe_ssh_host(host: &str) -> Result<RemoteHostInfo, String> {
+    let host = validate_ssh_host(host)?;
+    let remote_cmd = build_probe_remote_command();
+
+    let mut child = Command::new("ssh")
+        .args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "--",
+            host,
+            &remote_cmd,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch ssh for `{host}`: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + SSH_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("SSH probe failed for `{host}`: {e}"));
+            }
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default())
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    let Some(status) = status else {
+        if stderr.is_empty() {
+            return Err(format!("SSH connection to `{host}` timed out after {}s", SSH_PROBE_TIMEOUT.as_secs()));
+        }
+        return Err(format!("SSH connection to `{host}` timed out ({stderr})"));
+    };
+
+    if !status.success() {
+        if stderr.is_empty() {
+            return Err(format!(
+                "SSH connection to `{host}` failed (exit {})",
+                status.code().unwrap_or(1)
+            ));
+        }
+        return Err(format!("SSH failed for `{host}`: {stderr}"));
+    }
+
+    Ok(parse_probe_output(&stdout, host))
+}
+
+/// Builds `ssh` arguments for an interactive TTY shell on `host`, optionally
+/// starting inside `remote_path`. Intentionally omits `BatchMode=yes` so
+/// password, passphrase, or 2FA prompts work interactively in the terminal tab.
+pub fn ssh_terminal_args(host: &str, remote_path: Option<&str>) -> Result<Vec<String>, String> {
+    let host = validate_ssh_host(host)?;
+    let mut args = vec![
+        "-t".to_owned(),
+        "-o".to_owned(),
+        "ServerAliveInterval=15".to_owned(),
+        "-o".to_owned(),
+        "ServerAliveCountMax=3".to_owned(),
+        "-o".to_owned(),
+        "StrictHostKeyChecking=accept-new".to_owned(),
+        "--".to_owned(),
+        host.to_owned(),
+    ];
+    let path = remote_path.map(str::trim).filter(|p| !p.is_empty() && *p != "~");
+    if let Some(dir) = path {
+        let script = concat!(
+            "target=\"$1\"; ",
+            "case \"$target\" in ",
+            "\"~\") target=\"$HOME\" ;; ",
+            "\"~/\"*) target=\"$HOME/${target#~/}\" ;; ",
+            "esac; ",
+            "cd \"$target\" 2>/dev/null || true; ",
+            "exec \"${SHELL:-/bin/sh}\" -l"
+        );
+        args.push(posix_sh_exec(script, &[dir]));
+    }
+    Ok(args)
+}
+
+/// Builds a `Command` that spawns a coding agent (`program` + `args`) directly on
+/// `host` inside `remote_cwd` over `ssh -T` (stdio JSON-RPC / stream-json).
+pub fn ssh_agent_command(
+    host: &str,
+    remote_cwd: &str,
+    program: &str,
+    args: &[String],
+) -> Result<Command, String> {
+    let host = validate_ssh_host(host)?;
+    let program = program.trim();
+    if program.is_empty() {
+        return Err("Remote agent program cannot be empty".into());
+    }
+    let cwd = remote_cwd.trim();
+    let cwd = if cwd.is_empty() { "~" } else { cwd };
+
+    let script = concat!(
+        "for d in ",
+        "\"$HOME/.local/bin\" ",
+        "\"$HOME/.cargo/bin\" ",
+        "\"$HOME/.bun/bin\" ",
+        "\"$HOME/.claude/local\" ",
+        "\"$HOME/.npm-global/bin\" ",
+        "\"$HOME/.volta/bin\" ",
+        "\"$HOME/.local/share/mise/shims\" ",
+        "\"$HOME/.asdf/shims\" ",
+        "\"/opt/homebrew/bin\" ",
+        "\"/usr/local/bin\"; ",
+        "do [ -d \"$d\" ] && case \":$PATH:\" in *\":$d:\"*) ;; *) PATH=\"$d:$PATH\" ;; esac; done; ",
+        "export PATH; ",
+        "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; ",
+        "target=\"$1\"; shift; ",
+        "case \"$target\" in ",
+        "\"~\") target=\"$HOME\" ;; ",
+        "\"~/\"*) target=\"$HOME/${target#~/}\" ;; ",
+        "esac; ",
+        "cd \"$target\" || { echo \"Remote directory not found: $target\" >&2; exit 1; }; ",
+        "exec \"$@\""
+    );
+    let mut positional: Vec<&str> = Vec::with_capacity(2 + args.len());
+    positional.push(cwd);
+    positional.push(program);
+    for a in args {
+        positional.push(a.as_str());
+    }
+    let remote_cmd = posix_sh_exec(script, &positional);
+
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ConnectTimeout=8",
+        "--",
+        host,
+        &remote_cmd,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put ssh in its own process group so closing the tab cleanly ends it.
+        // SAFETY: `setpgid` is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    Ok(cmd)
+}
+
+/// Builds a `CommandSpec` for a known remote agent binary name without probing
+/// local binaries (since the binary runs on the remote host).
+pub fn remote_command_spec_for_agent(agent: &str) -> acp::CommandSpec {
+    let key = acp::harness_key(agent);
+    let args: Vec<String> = match key.as_str() {
+        "claude" => vec![
+            "--print".into(),
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--include-partial-messages".into(),
+            "--permission-prompt-tool".into(),
+            "stdio".into(),
+        ],
+        "rho" => vec!["--mode".into(), "rpc".into()],
+        _ => vec!["acp".into()],
+    };
+    let display = if key == "claude" {
+        agent.to_owned()
+    } else {
+        format!("{agent} {}", args.join(" "))
+    };
+    acp::CommandSpec {
+        program: agent.to_owned(),
+        args,
+        label: key,
+        display,
+    }
+}
+
+/// Chooses the agent command to spawn on a remote OpenSSH host:
+/// 1. Explicit per-machine `agentCommand` if configured.
+/// 2. The user's local default harness if that binary was detected on the remote.
+/// 3. The first detected agent binary on the remote host.
+/// 4. Fallback to local `acpCommand` settings (or `claude` / `omp acp`).
+pub fn resolve_remote_agent_spec(
+    machine: Option<&RemoteMachine>,
+    probed: Option<&RemoteHostInfo>,
+    local_settings: &Settings,
+) -> acp::CommandSpec {
+    if let Some(raw) = machine
+        .and_then(|m| m.agent_command.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let words = acp::split_shell_words(raw);
+        if let Some((prog, rest)) = words.split_first() {
+            if rest.is_empty() {
+                return remote_command_spec_for_agent(prog);
+            }
+            let display = words.join(" ");
+            return acp::CommandSpec {
+                program: prog.clone(),
+                args: rest.to_vec(),
+                label: acp::harness_key(prog),
+                display,
+            };
+        }
+    }
+
+    if let Some(info) = probed {
+        if let Some(local_default) = local_settings
+            .extra
+            .get(acp::ACP_COMMAND_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let words = acp::split_shell_words(local_default);
+            if let Some(prog) = words.first() {
+                let wanted = acp::harness_key(prog);
+                if info.agents.iter().any(|a| acp::harness_key(a) == wanted) {
+                    if words.len() > 1 {
+                        return acp::CommandSpec {
+                            program: prog.clone(),
+                            args: words[1..].to_vec(),
+                            label: wanted,
+                            display: words.join(" "),
+                        };
+                    }
+                    return remote_command_spec_for_agent(prog);
+                }
+            }
+        }
+        if let Some(first) = info.agents.first() {
+            return remote_command_spec_for_agent(first);
+        }
+    }
+
+    let local = acp::parse_command_with_settings(&[], local_settings);
+    if local.args.is_empty() {
+        remote_command_spec_for_agent(&local.program)
+    } else {
+        local
+    }
 }
 
 /// Parses concrete `Host` aliases from `~/.ssh/config` content, skipping wildcards
@@ -330,71 +761,46 @@ pub fn upsert_ssh_config_host(entry: &SshHostEntry) -> Result<(PathBuf, bool), S
     Ok((path, updated))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TailscalePeer {
-    pub host: String,
-    pub label: String,
-    pub os: String,
-    pub online: bool,
+/// Builds a synthetic workspace key (`remote://<host>/<path>`) for a remote OpenSSH workspace.
+pub fn workspace_key(host: &str, remote_path: &str) -> String {
+    let norm = crate::settings::normalize_tab_path(remote_path);
+    let path_part = if norm.is_empty() || norm == "~" {
+        "/~".to_owned()
+    } else if norm.starts_with('/') {
+        norm.to_owned()
+    } else {
+        format!("/{norm}")
+    };
+    format!("{}{host}{path_part}", crate::acpd::REMOTE_WORKSPACE_PREFIX)
 }
 
-/// Best-effort discovery of Tailscale peers via `tailscale status --json`.
-/// Returns an empty list silently when Tailscale is not installed or offline.
-pub fn tailscale_peers() -> Vec<TailscalePeer> {
-    let output = Command::new("tailscale")
-        .args(["status", "--json"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
+/// Converts a parsed remote workspace path back into a shell-usable path
+/// (`"/~"` -> `"~"`, `"/~/foo"` -> `"~/foo"`, `"/home/ty/repo"` -> `"/home/ty/repo"`).
+pub fn remote_path_from_key_path(key_path: &str) -> &str {
+    if key_path == "/~" {
+        "~"
+    } else if key_path.starts_with("/~/") {
+        &key_path[1..]
+    } else {
+        key_path
     }
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return Vec::new();
-    };
-    let Some(peers) = val.get("Peer").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for peer in peers.values() {
-        let dns = peer
-            .get("DNSName")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim_end_matches('.'))
-            .unwrap_or("");
-        let hostname = peer.get("HostName").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let host = if !dns.is_empty() { dns } else { hostname };
-        if host.is_empty() {
-            continue;
-        }
-        let label = if !hostname.is_empty() { hostname.to_owned() } else { host.to_owned() };
-        let os = peer.get("OS").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-        let online = peer.get("Online").and_then(|v| v.as_bool()).unwrap_or(false);
-        out.push(TailscalePeer { host: host.to_owned(), label, os, online });
-    }
-    out.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.label.cmp(&b.label)));
-    out
 }
 
-/// Connection/sync state for one configured remote machine.
-#[derive(Debug, Clone, PartialEq)]
+/// Connection/probe state for one configured OpenSSH machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineStatus {
     Idle,
     Loading,
-    Online(RemoteHostSnapshot),
+    Online(RemoteHostInfo),
     Error(String),
 }
 
-/// Reactive store of remote machine snapshots and discovered SSH/Tailscale hosts.
+/// Reactive store of remote OpenSSH machine states and `~/.ssh/config` suggestions.
 #[derive(Clone, Copy)]
 pub struct RemoteState {
     pub statuses: Signal<HashMap<String, MachineStatus>>,
     pub ssh_suggestions: Signal<Vec<String>>,
-    pub tailscale_suggestions: Signal<Vec<TailscalePeer>>,
-    /// Synthetic workspace key (`remote://<host>/<path>`) when a remote tab is active,
+    /// Synthetic workspace key (`remote://<host>/<path>`) when a remote workspace is active,
     /// or `None` when viewing a local workspace. Never persisted into `settings.json`.
     pub active_remote: Signal<Option<String>>,
 }
@@ -403,7 +809,6 @@ pub fn provide() -> RemoteState {
     let state = RemoteState {
         statuses: signal(HashMap::new()),
         ssh_suggestions: signal(Vec::new()),
-        tailscale_suggestions: signal(Vec::new()),
         active_remote: signal(None),
     };
     provide_context(state);
@@ -424,31 +829,34 @@ impl RemoteState {
             .with(|m| m.get(host).cloned().unwrap_or(MachineStatus::Idle))
     }
 
+    pub fn host_info_of(self, host: &str) -> Option<RemoteHostInfo> {
+        self.statuses.with_untracked(|m| match m.get(host) {
+            Some(MachineStatus::Online(info)) => Some(info.clone()),
+            _ => None,
+        })
+    }
+
     pub fn discover_suggestions(self) {
         spawn(async move {
-            let (ssh, ts) = git::off_thread(|| (ssh_config_hosts(), tailscale_peers())).await;
+            let ssh = git::off_thread(ssh_config_hosts).await;
             self.ssh_suggestions.set(ssh);
-            self.tailscale_suggestions.set(ts);
         });
     }
 
     pub fn refresh_machine(self, machine: RemoteMachine) {
         let host = machine.host.clone();
         self.statuses.update(|m| {
-            // Keep stale Online data visible? Marking Loading is clearest for explicit refresh.
             m.insert(host.clone(), MachineStatus::Loading);
         });
-        let target = HostTarget::ssh(machine.host.clone(), machine.remote_bin.clone());
+        let probe_host = host.clone();
         spawn(async move {
-            let res = git::off_thread(move || acpd::list_remote_tabs(&target)).await;
-            self.statuses.update(|m| {
-                match res {
-                    Ok(snapshot) => {
-                        m.insert(host.clone(), MachineStatus::Online(snapshot));
-                    }
-                    Err(e) => {
-                        m.insert(host.clone(), MachineStatus::Error(e.to_string()));
-                    }
+            let res = git::off_thread(move || probe_ssh_host(&probe_host)).await;
+            self.statuses.update(|m| match res {
+                Ok(info) => {
+                    m.insert(host.clone(), MachineStatus::Online(info));
+                }
+                Err(e) => {
+                    m.insert(host.clone(), MachineStatus::Error(e));
                 }
             });
         });
@@ -462,32 +870,79 @@ impl RemoteState {
         self.discover_suggestions();
     }
 
-    pub fn add_machine(self, shell: Shell, host: String, label: Option<String>, remote_bin: Option<String>) -> Result<(), String> {
+    pub fn add_machine(
+        self,
+        shell: Shell,
+        host: String,
+        label: Option<String>,
+        agent_command: Option<String>,
+    ) -> Result<(), String> {
         let host = validate_ssh_host(&host)?.to_owned();
         let label = label.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        let remote_bin = remote_bin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        let machine = RemoteMachine { host: host.clone(), label, remote_bin };
+        let agent_command = agent_command.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let mut saved_machine = None;
         shell.update_settings(|s| {
             let mut remotes = s.remotes();
             if let Some(existing) = remotes.iter_mut().find(|m| m.host == host) {
-                *existing = machine.clone();
+                if label.is_some() {
+                    existing.label = label.clone();
+                }
+                if agent_command.is_some() {
+                    existing.agent_command = agent_command.clone();
+                }
+                saved_machine = Some(existing.clone());
             } else {
-                remotes.push(machine.clone());
+                let machine = RemoteMachine {
+                    host: host.clone(),
+                    label: label.clone(),
+                    paths: Vec::new(),
+                    agent_command: agent_command.clone(),
+                    remote_bin: None,
+                };
+                saved_machine = Some(machine.clone());
+                remotes.push(machine);
             }
             s.set_remotes(remotes);
         });
-        self.refresh_machine(machine);
+        if let Some(machine) = saved_machine {
+            self.refresh_machine(machine);
+        }
         Ok(())
     }
 
-    pub fn remove_machine(self, shell: Shell, host: &str) {
-        let target_bin = shell.settings.with_untracked(|s| {
-            s.remotes()
-                .into_iter()
-                .find(|m| m.host == host)
-                .and_then(|m| m.remote_bin)
+    pub fn add_path(self, shell: Shell, host: &str, raw_path: &str) -> Result<String, String> {
+        let trimmed = crate::settings::normalize_tab_path(raw_path);
+        if trimmed.is_empty() {
+            return Err("Remote folder path cannot be empty".into());
+        }
+        if trimmed.chars().any(|c| c == '\n' || c == '\r' || c.is_control()) {
+            return Err("Invalid characters in remote folder path".into());
+        }
+        let path = trimmed.to_owned();
+        shell.update_settings(|s| {
+            let mut remotes = s.remotes();
+            if let Some(existing) = remotes.iter_mut().find(|m| m.host == host) {
+                if !existing.paths.iter().any(|p| crate::settings::normalize_tab_path(p) == path) {
+                    existing.paths.push(path.clone());
+                }
+            }
+            s.set_remotes(remotes);
         });
-        acpd::disconnect_target(&HostTarget::ssh(host.to_owned(), target_bin));
+        Ok(path)
+    }
+
+    pub fn remove_path(self, shell: Shell, host: &str, path: &str) {
+        let norm = crate::settings::normalize_tab_path(path).to_owned();
+        shell.update_settings(|s| {
+            let mut remotes = s.remotes();
+            if let Some(existing) = remotes.iter_mut().find(|m| m.host == host) {
+                existing.paths.retain(|p| crate::settings::normalize_tab_path(p) != norm);
+            }
+            s.set_remotes(remotes);
+        });
+    }
+
+    pub fn remove_machine(self, shell: Shell, host: &str) {
         shell.update_settings(|s| {
             let mut remotes = s.remotes();
             remotes.retain(|m| m.host != host);
@@ -497,17 +952,20 @@ impl RemoteState {
             m.remove(host);
         });
         // If currently viewing a workspace on the removed host, return to local.
-        if self
-            .active_remote
-            .with_untracked(|r| r.as_deref().and_then(acpd::parse_remote_workspace_key).is_some_and(|(h, _)| h == host))
-        {
+        if self.active_remote.with_untracked(|r| {
+            r.as_deref()
+                .and_then(crate::acpd::parse_remote_workspace_key)
+                .is_some_and(|(h, _)| h == host)
+        }) {
             self.active_remote.set(None);
         }
     }
 
     /// Finds the configured `RemoteMachine` for `host`, if saved in settings.
     pub fn find_machine(shell: Shell, host: &str) -> Option<RemoteMachine> {
-        shell.settings.with_untracked(|s| s.remotes().into_iter().find(|m| m.host == host))
+        shell
+            .settings
+            .with_untracked(|s| s.remotes().into_iter().find(|m| m.host == host))
     }
 }
 
@@ -537,19 +995,117 @@ Host prod-box
     #[test]
     fn validates_ssh_hosts_against_option_injection() {
         assert!(validate_ssh_host("mac-mini").is_ok());
-        assert!(validate_ssh_host("ty@devbox.ts.net").is_ok());
+        assert!(validate_ssh_host("ty@devbox.local").is_ok());
         assert!(validate_ssh_host("").is_err());
         assert!(validate_ssh_host("-oProxyCommand=evil").is_err());
         assert!(validate_ssh_host("host with spaces").is_err());
     }
 
     #[test]
-    fn remote_bridge_command_quotes_custom_bin_safely() {
+    fn remote_bridge_command_quotes_custom_bin_safely_for_posix_and_fish() {
         let cmd = remote_bridge_command(Some("/opt/my's/rivet"));
-        assert_eq!(cmd, r"exec '/opt/my'\''s/rivet' --acpd-bridge");
+        assert!(cmd.starts_with("sh -c '"));
+        assert!(cmd.contains(r"'/opt/my'\''s/rivet'"));
         let default_cmd = remote_bridge_command(None);
+        assert!(default_cmd.starts_with("sh -c '"));
         assert!(default_cmd.contains("rvt-acpd"));
         assert!(default_cmd.contains("--acpd-bridge"));
+    }
+
+    #[test]
+    fn parses_probe_output_ignoring_motd_noise() {
+        let stdout = r#"
+Welcome to Ubuntu 24.04 LTS
+__RIVET_HOST__devbox
+__RIVET_HOME__/home/ty
+__RIVET_OS__Linux
+__RIVET_AGENT__claude
+__RIVET_AGENT__omp
+__RIVET_DIR__/home/ty/projects
+__RIVET_DIR__/home/ty/code
+"#;
+        let info = parse_probe_output(stdout, "ty@10.0.0.5");
+        assert_eq!(info.hostname, "devbox");
+        assert_eq!(info.home, "/home/ty");
+        assert_eq!(info.os, "Linux");
+        assert_eq!(info.agents, vec!["claude", "omp"]);
+        assert_eq!(info.home_dirs, vec!["/home/ty/code", "/home/ty/projects"]);
+    }
+
+    #[test]
+    fn ssh_terminal_args_supports_home_and_explicit_paths() {
+        let home_args = ssh_terminal_args("devbox", None).unwrap();
+        assert_eq!(home_args.last().map(String::as_str), Some("devbox"));
+        assert!(home_args.contains(&"-t".to_owned()));
+        assert!(!home_args.contains(&"BatchMode=yes".to_owned()));
+
+        let dir_args = ssh_terminal_args("devbox", Some("/home/ty/my's repo")).unwrap();
+        let remote_cmd = dir_args.last().unwrap();
+        assert!(remote_cmd.starts_with("sh -c '"));
+        assert!(remote_cmd.contains(r"'/home/ty/my'\''s repo'"));
+    }
+
+    #[test]
+    fn ssh_agent_command_builds_posix_wrapped_exec() {
+        let cmd = ssh_agent_command("ty@devbox", "/home/ty/app", "claude", &["--print".into()]).unwrap();
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.contains(&"-T".to_owned()));
+        assert!(args.contains(&"StrictHostKeyChecking=accept-new".to_owned()));
+        assert!(args.contains(&"ty@devbox".to_owned()));
+        let remote_cmd = args.last().unwrap();
+        assert!(remote_cmd.starts_with("sh -c '"));
+        assert!(remote_cmd.contains("'/home/ty/app'"));
+        assert!(remote_cmd.contains("'claude'"));
+        assert!(remote_cmd.contains("'--print'"));
+    }
+
+    #[test]
+    fn workspace_key_and_path_round_trip() {
+        assert_eq!(workspace_key("devbox", "~"), "remote://devbox/~");
+        assert_eq!(workspace_key("devbox", "/home/ty/app/"), "remote://devbox/home/ty/app");
+        assert_eq!(remote_path_from_key_path("/~"), "~");
+        assert_eq!(remote_path_from_key_path("/~/app"), "~/app");
+        assert_eq!(remote_path_from_key_path("/home/ty/app"), "/home/ty/app");
+    }
+
+    #[test]
+    fn resolves_remote_agent_spec_from_machine_override_and_probed_harnesses() {
+        let settings: Settings = serde_json::from_str(r#"{"acpCommand": "omp acp"}"#).unwrap();
+        let probed = RemoteHostInfo {
+            hostname: "devbox".into(),
+            home: "/home/ty".into(),
+            os: "Linux".into(),
+            agents: vec!["claude".into(), "omp".into()],
+            home_dirs: Vec::new(),
+        };
+        // Explicit machine override wins
+        let m_override = RemoteMachine {
+            host: "devbox".into(),
+            label: None,
+            paths: Vec::new(),
+            agent_command: Some("claude".into()),
+            remote_bin: None,
+        };
+        let spec = resolve_remote_agent_spec(Some(&m_override), Some(&probed), &settings);
+        assert_eq!(spec.program, "claude");
+        assert!(spec.args.contains(&"stream-json".to_owned()));
+
+        // Otherwise prefers user's local default if installed remotely
+        let m_auto = RemoteMachine {
+            agent_command: None,
+            ..m_override
+        };
+        let spec2 = resolve_remote_agent_spec(Some(&m_auto), Some(&probed), &settings);
+        assert_eq!(spec2.program, "omp");
+        assert_eq!(spec2.args, vec!["acp"]);
+
+        // Otherwise falls back to first detected remote agent
+        let probed_claude_only = RemoteHostInfo {
+            agents: vec!["claude".into()],
+            ..probed
+        };
+        let spec3 = resolve_remote_agent_spec(Some(&m_auto), Some(&probed_claude_only), &settings);
+        assert_eq!(spec3.program, "claude");
     }
 
     #[test]
@@ -563,7 +1119,7 @@ Host prod-box
         // Append a new host
         let entry = SshHostEntry {
             alias: "mac-mini".into(),
-            hostname: "100.64.0.12".into(),
+            hostname: "10.0.0.12".into(),
             user: Some("ty".into()),
             port: Some(2222),
             identity_file: Some("~/.ssh/id_rivet_mac-mini".into()),
@@ -573,18 +1129,18 @@ Host prod-box
         assert!(!upsert_ssh_config_host_at(&cfg, &entry).unwrap());
         let text = std::fs::read_to_string(&cfg).unwrap();
         assert!(text.contains("Host github.com\n    User git"));
-        assert!(text.contains("Host mac-mini\n    HostName 100.64.0.12\n    User ty\n    Port 2222\n    IdentityFile ~/.ssh/id_rivet_mac-mini\n    IdentitiesOnly yes"));
+        assert!(text.contains("Host mac-mini\n    HostName 10.0.0.12\n    User ty\n    Port 2222\n    IdentityFile ~/.ssh/id_rivet_mac-mini\n    IdentitiesOnly yes"));
 
         // Update existing host in-place
         let updated = SshHostEntry {
-            hostname: "mac-mini.tailnet.ts.net".into(),
+            hostname: "mac-mini.local".into(),
             port: None,
             ..entry.clone()
         };
         assert!(upsert_ssh_config_host_at(&cfg, &updated).unwrap());
         let text2 = std::fs::read_to_string(&cfg).unwrap();
-        assert!(text2.contains("HostName mac-mini.tailnet.ts.net"));
-        assert!(!text2.contains("100.64.0.12"));
+        assert!(text2.contains("HostName mac-mini.local"));
+        assert!(!text2.contains("10.0.0.12"));
         assert!(text2.contains("Host oldbox\n    HostName 10.0.0.1"));
 
         #[cfg(unix)]

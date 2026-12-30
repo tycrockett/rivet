@@ -489,11 +489,20 @@ fn handle(shared: &Shared, client: u64, msg: &Value) {
     let text = |k: &str| msg.get(k).and_then(Value::as_str);
     let size = |k: &str, default: u16| msg.get(k).and_then(Value::as_u64).map_or(default, |n| n.clamp(1, u64::from(u16::MAX)) as u16);
     match text("type").unwrap_or_default() {
-        "hello" => lock(shared).reply(client, id, Ok(json!({ "version": PROTOCOL_VERSION, "pid": std::process::id() }))),
+        "hello" => lock(shared).reply(
+            client,
+            id,
+            Ok(json!({ "version": PROTOCOL_VERSION, "pid": std::process::id(), "supports_command": true })),
+        ),
         "spawn" => {
             let cwd = text("cwd").unwrap_or_default();
+            let program = text("program").map(str::trim).filter(|s| !s.is_empty());
+            let args: Vec<String> = msg
+                .get("args")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
             let (cols, rows) = (size("cols", 80), size("rows", 24));
-            match spawn(shared, client, cwd, cols, rows) {
+            match spawn(shared, client, cwd, program, &args, cols, rows) {
                 // Under the lock the shell's first bytes wait for the answer.
                 Ok((session_id, pid, st)) => st.reply(client, id, Ok(json!({ "session_id": session_id, "pid": pid }))),
                 Err(e) => lock(shared).reply(client, id, Err(e)),
@@ -562,20 +571,41 @@ fn handle(shared: &Shared, client: u64, msg: &Value) {
     }
 }
 
-/// Starts a shell as `handleSpawn` does and subscribes `client` to it. The
-/// state stays locked, for the reply to go out before any output.
-fn spawn<'a>(shared: &'a Shared, client: u64, cwd: &str, cols: u16, rows: u16) -> Result<(String, u32, MutexGuard<'a, State>), String> {
+/// Starts a shell (or an explicit `program` + `args`, e.g. `ssh -t ...`) and
+/// subscribes `client` to it. The state stays locked, for the reply to go out
+/// before any output.
+fn spawn<'a>(
+    shared: &'a Shared,
+    client: u64,
+    cwd: &str,
+    program: Option<&str>,
+    args: &[String],
+    cols: u16,
+    rows: u16,
+) -> Result<(String, u32, MutexGuard<'a, State>), String> {
     let pair = native_pty_system()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
         .map_err(|e| e.to_string())?;
-    // `resolveSpawnCwd`: a directory that is gone must not stop a shell.
-    let cwd = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+    // `resolveSpawnCwd`: a directory that is gone (or a `remote://` key) must not stop a spawn.
+    let spawn_cwd = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
         cwd.to_owned()
     } else {
         dirs::home_dir().map_or_else(|| "/".into(), |p| p.to_string_lossy().into_owned())
     };
-    let mut cmd = CommandBuilder::new(default_shell());
-    cmd.cwd(&cwd);
+    let stored_cwd = if crate::acpd::is_remote_workspace_key(cwd) {
+        cwd.to_owned()
+    } else {
+        spawn_cwd.clone()
+    };
+    let mut cmd = match program {
+        Some(prog) => {
+            let mut c = CommandBuilder::new(prog);
+            c.args(args);
+            c
+        }
+        None => CommandBuilder::new(default_shell()),
+    };
+    cmd.cwd(&spawn_cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
@@ -592,7 +622,7 @@ fn spawn<'a>(shared: &'a Shared, client: u64, cwd: &str, cols: u16, rows: u16) -
         session_id.clone(),
         Session {
             pid,
-            cwd,
+            cwd: stored_cwd,
             cols,
             rows,
             ring: Ring::new(RING_MAX),

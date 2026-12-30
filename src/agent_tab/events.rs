@@ -219,6 +219,7 @@ impl StreamBatcher {
                 tool.expanded.set(true);
             }
             if !self.is_replaying() {
+                observe_tool_for_background_jobs(&self.live, &tc.id, tool);
                 maybe_refresh_pr_for_tool(self.shell, &self.live, &tc.id, tool);
                 if !job_is_running(tc.status) {
                     prune_permissions_for_tool(self.shell, self.id, &self.live, &tc.id);
@@ -246,6 +247,7 @@ impl StreamBatcher {
         });
         self.live.tool_calls.borrow_mut().insert(tc.id, tool);
         if !self.is_replaying() {
+            observe_tool_for_background_jobs(&self.live, &tc_id, tool);
             maybe_refresh_pr_for_tool(self.shell, &self.live, &tc_id, tool);
         }
 
@@ -572,37 +574,22 @@ pub fn start_with_mode(
     }
 }
 
-fn resolve_remote_target(
-    shell: Shell,
-    existing_client: Option<&AcpClient>,
-    host: &str,
-) -> crate::acpd::HostTarget {
-    if let Some(client) = existing_client {
-        let target = client.host();
-        if !target.is_local() {
-            return target;
-        }
-    }
-    let remote_bin = crate::remote::RemoteState::find_machine(shell, host).and_then(|m| m.remote_bin);
-    crate::acpd::HostTarget::ssh(host.to_owned(), remote_bin)
-}
-
-/// Spawns a new, resumed, or forked ACP session on a remote host's `acceptRemote: true`
-/// workspace tab asynchronously (over SSH) so the UI never blocks during handshake or spawn.
+/// Spawns a new, resumed, or forked coding agent session directly over plain
+/// OpenSSH (`ssh -T`) asynchronously so the UI never blocks during handshake or spawn.
 pub fn start_remote_with_mode(
     shell: Shell,
     id: u64,
     workspace_key: String,
-    target: crate::acpd::HostTarget,
+    host: String,
     remote_cwd: String,
+    spec: crate::acp::CommandSpec,
     start_mode: crate::acp::SessionStartMode,
 ) {
     let started_at_ms = nsh_core::time::unix_ms();
-    let host_label = target.display_name().to_owned();
     let live = LiveAgent::new(
         workspace_key,
-        String::new(),
-        format!("Connecting to {host_label}…"),
+        spec.display.clone(),
+        format!("Connecting to {host}…"),
         None,
         false,
         Vec::new(),
@@ -616,23 +603,25 @@ pub fn start_remote_with_mode(
     let expected_gen = live.generation.get();
     live.owner.run(|| {
         spawn(async move {
-            let spawn_target = target.clone();
+            let spawn_host = host.clone();
             let spawn_cwd = remote_cwd.clone();
+            let program = spec.program.clone();
+            let args = spec.args.clone();
+            let display = spec.display.clone();
             let res = git::off_thread(move || {
-                AcpClient::spawn_daemon_on_target(
-                    &spawn_target,
+                AcpClient::spawn_ssh_daemon_with_mode(
+                    &spawn_host,
                     &spawn_cwd,
-                    "",
-                    &[],
-                    "",
-                    Vec::new(),
+                    &program,
+                    &args,
+                    &display,
                     start_mode,
                 )
             })
             .await;
             if task_live.generation.get() != expected_gen {
                 if let Ok((client, _)) = res {
-                    client.detach();
+                    client.close();
                 }
                 return;
             }
@@ -652,11 +641,6 @@ pub fn start_remote_with_mode(
                             a.label = friendly.clone();
                         }
                     });
-                    if let (Some(rs), Some(host)) = (crate::remote::try_remote_state(), target.ssh_host()) {
-                        if let Some(machine) = crate::remote::RemoteState::find_machine(shell, host) {
-                            rs.refresh_machine(machine);
-                        }
-                    }
                     spawn_event_loop(shell, id, task_live, expected_gen, rx);
                 }
                 Err(msg) => {
@@ -766,6 +750,7 @@ pub(super) fn reconcile_daemon_snapshot(
         match item {
             ReplayItem::UserPrompt { text, attachments } => {
                 finish_assistant(live);
+                clear_inferred_background_jobs(live);
                 live.turn_had_ask_tool.set(false);
                 live.turn_had_elicitation.set(false);
                 *live.pending_ask_input.borrow_mut() = None;
@@ -801,6 +786,7 @@ pub(super) fn reconcile_daemon_snapshot(
                     ToolStatus::Completed
                 };
                 settle_running_tools(live, terminal);
+                clear_inferred_background_jobs(live);
                 live.turn_had_ask_tool.set(false);
                 live.turn_had_elicitation.set(false);
                 *live.pending_ask_input.borrow_mut() = None;
@@ -813,6 +799,7 @@ pub(super) fn reconcile_daemon_snapshot(
         DaemonStatus::Idle => {
             finish_assistant(live);
             settle_running_tools(live, ToolStatus::Completed);
+            clear_inferred_background_jobs(live);
             AgentStatus::Idle
         }
         DaemonStatus::Running => AgentStatus::Running,
@@ -820,10 +807,16 @@ pub(super) fn reconcile_daemon_snapshot(
         DaemonStatus::Exited => {
             finish_assistant(live);
             settle_running_tools(live, ToolStatus::Failed);
+            clear_all_background_jobs(live);
             AgentStatus::Exited
         }
     };
     live.status.set(final_status);
+    if final_status != AgentStatus::Exited {
+        for bg in snapshot.background_jobs {
+            apply_background_job_update(live, bg);
+        }
+    }
     if let Some(err) = snapshot.last_error {
         record_mcp_auth_from_text(live, &err);
         live.error.set(Some(err));
@@ -1030,6 +1023,10 @@ pub fn send_prompt(shell: Shell, id: u64, text: &str) -> Result<(), String> {
     }
     match live.status.get_untracked() {
         AgentStatus::Idle => send_prompt_with_attachments(shell, id, trimmed, Vec::new()),
+        AgentStatus::Running if can_auto_dispatch_background_prompt(&live) => {
+            dispatch_prompt_during_background_job(shell, id, &live, trimmed.to_owned(), Vec::new());
+            Ok(())
+        }
         AgentStatus::Starting | AgentStatus::Running | AgentStatus::Permission => {
             enqueue_prompt(&live, trimmed.to_owned(), Vec::new());
             Ok(())
@@ -1039,15 +1036,23 @@ pub fn send_prompt(shell: Shell, id: u64, text: &str) -> Result<(), String> {
 }
 
 pub(super) fn enqueue_prompt(live: &LiveAgent, text: String, attachments: Vec<Attachment>) {
+    let _ = enqueue_prompt_returning_id(live, text, attachments);
+}
+
+pub(super) fn enqueue_prompt_returning_id(
+    live: &LiveAgent,
+    text: String,
+    attachments: Vec<Attachment>,
+) -> Option<u64> {
     let raw_trimmed = text.trim();
     if raw_trimmed.is_empty() && attachments.is_empty() {
-        return;
+        return None;
     }
     let trimmed = match redact_secrets_in_prompt(raw_trimmed) {
         Ok(scrubbed) => scrubbed,
         Err(e) => {
             live.error.set(Some(e));
-            return;
+            return None;
         }
     };
     let blocks = build_prompt_blocks_for_cwd(&trimmed, &attachments, Some(&live.cwd));
@@ -1071,8 +1076,32 @@ pub(super) fn enqueue_prompt(live: &LiveAgent, text: String, attachments: Vec<At
         }) {
             live.queued_prompts.update(|q| q.retain(|i| i.id != queued_id));
             live.error.set(Some(e));
+            return None;
         }
     }
+    Some(queued_id)
+}
+
+/// Dispatches a user prompt immediately while the session is waiting on a
+/// background job, using native steering when supported or interrupt+dispatch
+/// otherwise so the user never has to click "Steer" or "Force".
+pub(super) fn dispatch_prompt_during_background_job(
+    shell: Shell,
+    id: u64,
+    live: &LiveAgent,
+    text: String,
+    attachments: Vec<Attachment>,
+) -> bool {
+    let mode = if live.supports_steering.get_untracked() {
+        QueueForceMode::Steer
+    } else {
+        QueueForceMode::Interrupt
+    };
+    let Some(queued_id) = enqueue_prompt_returning_id(live, text, attachments) else {
+        return false;
+    };
+    force_dispatch_queued(shell, id, live, queued_id, mode);
+    true
 }
 
 pub(super) fn clear_nav_if_queued_removed(live: &LiveAgent, removed_id: u64) {
@@ -1098,17 +1127,6 @@ pub fn close(id: u64) {
         live.generation.set(live.generation.get().wrapping_add(1));
         if let Some(client) = live.client.borrow_mut().take() {
             client.close();
-        }
-        live.owner.dispose();
-    }
-}
-
-/// Detaches from a daemon-backed session without terminating the remote agent.
-pub fn detach(id: u64) {
-    if let Some(live) = SESSIONS.with(|s| s.borrow_mut().remove(&id)) {
-        live.generation.set(live.generation.get().wrapping_add(1));
-        if let Some(client) = live.client.borrow_mut().take() {
-            client.detach();
         }
         live.owner.dispose();
     }
@@ -1145,6 +1163,12 @@ pub(super) fn ingest_event(shell: Shell, id: u64, live: &LiveAgent, batcher: &St
         }
         AcpEvent::PermissionRequest(_) | AcpEvent::ElicitationRequest(_) => {
             touch_model_activity(live, false);
+        }
+        AcpEvent::BackgroundJob(_) => {
+            live.outage.last_activity_ms.set(nsh_core::time::unix_ms());
+            if live.outage.unresponsive_secs.get_untracked().is_some() {
+                live.outage.unresponsive_secs.set(None);
+            }
         }
         _ => {}
     }
@@ -1381,12 +1405,24 @@ pub(super) fn fork_session_tab(shell: Shell, id: u64, live: &LiveAgent) {
         live.error.set(Some("Cannot fork before the session is ready".into()));
         return;
     };
-    if let Some((host, remote_cwd)) = crate::acpd::parse_remote_workspace_key(&tab.cwd) {
-        let target = resolve_remote_target(shell, live.client().as_deref(), host);
+    if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&tab.cwd) {
+        let remote_cwd = crate::remote::remote_path_from_key_path(key_path).to_owned();
+        let spec = if tab.program.trim().is_empty() {
+            let mut s = shell.remote_agent_spec(host);
+            s.label = format!("{} (fork)", tab.label);
+            s
+        } else {
+            crate::acp::CommandSpec {
+                program: tab.program,
+                args: tab.args,
+                label: format!("{} (fork)", tab.label),
+                display: tab.command,
+            }
+        };
         shell.open_remote_agent_with_mode(
-            target,
-            remote_cwd.to_owned(),
-            format!("{} (fork)", tab.label),
+            host.to_owned(),
+            remote_cwd,
+            spec,
             crate::acp::SessionStartMode::Fork(sid),
         );
         return;
@@ -1429,6 +1465,7 @@ pub(super) fn apply_turn_done(shell: Shell, id: u64, live: &LiveAgent, stop_reas
     }
     live.turn_pr_refreshed.set(false);
     live.activity_status.set(None);
+    clear_inferred_background_jobs(live);
 
     // Stamp TurnMeta onto the turn's last settled Assistant row (duration, tokens/cost, edited files).
     let started = live.turn_started_at_ms.take();
@@ -1663,6 +1700,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             live.turn_edited_files.borrow_mut().clear();
             *live.last_turn_usage.borrow_mut() = None;
             *live.pending_ask_input.borrow_mut() = None;
+            clear_all_background_jobs(live);
             touch_model_activity(live, true);
             live.status.set(AgentStatus::Idle);
             if let Some(client) = live.client() {
@@ -1833,6 +1871,9 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
         AcpEvent::ActivityStatus(status) => {
             live.activity_status.set(status);
         }
+        AcpEvent::BackgroundJob(update) => {
+            apply_background_job_update(live, update);
+        }
         AcpEvent::TurnUsage(u) => {
             *live.last_turn_usage.borrow_mut() = Some(u);
         }
@@ -1898,6 +1939,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                     tool.expanded.set(true);
                 }
                 maybe_refresh_pr_for_tool(shell, live, &tc.id, tool);
+                observe_tool_for_background_jobs(live, &tc.id, tool);
                 if !job_is_running(tc.status) {
                     prune_permissions_for_tool(shell, id, live, &tc.id);
                 }
@@ -1919,6 +1961,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                 });
                 live.tool_calls.borrow_mut().insert(tc.id, tool);
                 reveal_tool(live, tool, None);
+                observe_tool_for_background_jobs(live, &tc_id, tool);
                 maybe_refresh_pr_for_tool(shell, live, &tc_id, tool);
                 if tc.status == ToolStatus::Failed {
                     let out = tool.output.with_untracked(|s| might_contain_mcp_auth_notice(s).then(|| s.clone()));
@@ -1982,6 +2025,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
                     }
                 }
                 maybe_refresh_pr_for_tool(shell, live, &patch.id, tool);
+                observe_tool_for_background_jobs(live, &patch.id, tool);
             }
             if terminal_status {
                 prune_permissions_for_tool(shell, id, live, &patch.id);
@@ -2053,6 +2097,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             live.queued_prompts.update(|q| q.retain(|item| item.id != queued_id));
             clear_nav_if_queued_removed(live, queued_id);
             live.error.set(None);
+            clear_inferred_background_jobs(live);
             touch_model_activity(live, true);
             if live.pending_elicitations.borrow().is_empty() {
                 live.question.set(None);
@@ -2162,6 +2207,7 @@ pub(super) fn apply_event(shell: Shell, id: u64, live: &LiveAgent, event: AcpEve
             settle_running_tools(live, ToolStatus::Failed);
             clear_pending_permissions(live);
             clear_pending_elicitations(live, true);
+            clear_all_background_jobs(live);
             live.outage.unresponsive_secs.set(None);
             live.status.set(AgentStatus::Exited);
             shell.update_agent(id, |a| a.status = AgentStatus::Exited);
@@ -2302,15 +2348,18 @@ pub(super) fn execute_tack_command(
     let expanded = instructions.map(|s| expand_link_tags(&s, &attachments));
     let cwd = (!crate::acpd::is_remote_workspace_key(&live.cwd)).then_some(live.cwd.as_str());
     let prompt = build_tack_agent_prompt(cwd, expanded.as_deref());
-    let direct_send = status == AgentStatus::Idle;
+    let auto_bg_dispatch = can_auto_dispatch_background_prompt(live);
+    let direct_send = status == AgentStatus::Idle || auto_bg_dispatch;
     live.submit_pulse.update(|(n, direct)| {
         *n = n.wrapping_add(1);
         *direct = direct_send;
     });
-    if direct_send {
+    if status == AgentStatus::Idle {
         if let Err(err) = send_prompt_with_attachments(shell, id, &prompt, attachments) {
             live.parked_overlay.set(Some(ParkedOverlay::Notice(err)));
         }
+    } else if auto_bg_dispatch {
+        dispatch_prompt_during_background_job(shell, id, live, prompt, attachments);
     } else {
         enqueue_prompt(live, prompt, attachments);
     }
@@ -2361,12 +2410,12 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
     live.force_dispatch_on_cancel.set(false);
     live.local_steering_in_flight.borrow_mut().clear();
     live.error.set(None);
+    clear_all_background_jobs(live);
     touch_model_activity(live, true);
     live.commands.set(Vec::new());
     let old_client = live.client.borrow_mut().take();
-    let remote_target = crate::acpd::parse_remote_workspace_key(&tab.cwd).map(|(host, remote_cwd)| {
-        let target = resolve_remote_target(shell, old_client.as_deref(), host);
-        (target, remote_cwd.to_owned())
+    let remote_target = crate::acpd::parse_remote_workspace_key(&tab.cwd).map(|(host, key_path)| {
+        (host.to_owned(), crate::remote::remote_path_from_key_path(key_path).to_owned())
     });
     if let Some(old_client) = old_client {
         old_client.close();
@@ -2408,30 +2457,36 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
         resumed,
     });
 
-    if let Some((target, remote_cwd)) = remote_target {
+    if let Some((host, remote_cwd)) = remote_target {
         let task_live = live.clone();
-        let program = tab.program;
-        let args = tab.args;
-        let command = tab.command;
+        let spec = if tab.program.trim().is_empty() {
+            shell.remote_agent_spec(&host)
+        } else {
+            crate::acp::CommandSpec {
+                program: tab.program,
+                args: tab.args,
+                label: tab.label,
+                display: tab.command,
+            }
+        };
         let start_mode = crate::acp::SessionStartMode::from_resume(resume_session);
         live.owner.run(|| {
             spawn(async move {
-                let spawn_target = target.clone();
+                let spawn_host = host.clone();
                 let res = git::off_thread(move || {
-                    AcpClient::spawn_daemon_on_target(
-                        &spawn_target,
+                    AcpClient::spawn_ssh_daemon_with_mode(
+                        &spawn_host,
                         &remote_cwd,
-                        &program,
-                        &args,
-                        &command,
-                        Vec::new(),
+                        &spec.program,
+                        &spec.args,
+                        &spec.display,
                         start_mode,
                     )
                 })
                 .await;
                 if task_live.generation.get() != generation {
                     if let Ok((client, _)) = res {
-                        client.detach();
+                        client.close();
                     }
                     return;
                 }
@@ -2463,11 +2518,6 @@ pub(super) fn reload_session(shell: Shell, id: u64, live: &LiveAgent, resume: Op
                             }
                         }
                         *task_live.client.borrow_mut() = Some(client);
-                        if let (Some(rs), Some(host)) = (crate::remote::try_remote_state(), target.ssh_host()) {
-                            if let Some(machine) = crate::remote::RemoteState::find_machine(shell, host) {
-                                rs.refresh_machine(machine);
-                            }
-                        }
                         spawn_event_loop(shell, id, task_live, generation, rx);
                     }
                     Err(msg) => {

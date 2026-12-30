@@ -39,9 +39,10 @@ use nsh_core::{
 
 use crate::{
     acp::{
-        AcpClient, AcpEvent, ContextUsage, ElicitationFieldKind, ElicitationRequest, PermissionDiff,
-        PermissionOption, PermissionRequest, PlanEntry, PromptBlock, QueueForceMode, SessionConfigOption,
-        SessionModels, SessionModes, SlashCommand, ToolCallData, ToolDiff, ToolLocation, ToolStatus, TurnUsage,
+        AcpClient, AcpEvent, BackgroundJobUpdate, ContextUsage, ElicitationFieldKind, ElicitationRequest,
+        PermissionDiff, PermissionOption, PermissionRequest, PlanEntry, PromptBlock, QueueForceMode,
+        SessionConfigOption, SessionModels, SessionModes, SlashCommand, ToolCallData, ToolDiff, ToolLocation,
+        ToolStatus, TurnUsage,
     },
     acp_sessions::SessionSummary,
     acpd::{AttachedSession, DaemonQueuedPrompt, DaemonStatus, ReplayItem},
@@ -87,7 +88,7 @@ use self::todo::*;
 use self::tools::*;
 
 pub use self::events::{
-    attach, attach_note, attach_with_workspace_key, close, detach, send_prompt,
+    attach, attach_note, close, send_prompt,
     start_remote_with_mode, start_with_mode,
 };
 pub use self::scroll::agent_view;
@@ -130,6 +131,10 @@ const QUEUE_ENTER_OFFSET_Y: f32 = 10.0;
 /// Silence duration (ms) during an active turn with no running tools before
 /// surfacing an unresponsive-model warning.
 const MODEL_STALL_THRESHOLD_MS: f64 = 25_000.0;
+/// Short quiet window (ms) after an inferred background job is launched before
+/// showing the "Background job running" banner-loader so rapid parallel tool
+/// calls or immediate status text don't flicker the banner.
+const BACKGROUND_WAIT_DELAY_MS: f64 = 1_500.0;
 /// Silence duration (ms) during `AgentStatus::Starting` before surfacing a
 /// slow/unresponsive session startup warning.
 const STARTUP_STALL_THRESHOLD_MS: f64 = 20_000.0;

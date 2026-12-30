@@ -929,18 +929,6 @@ fn row(hub: Hub, live: Live, tab: &Tab, number: Option<usize>, item: Item, list:
                             move || if active() { theme().sidebar_accent_foreground } else { theme().sidebar_foreground }
                         }),
                 )
-                .when(tab.accept_remote, |v| {
-                    v.child(
-                        text("remote")
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .bg(move || Hsla::from(rgb(crate::theme::current().vars.accent)).opacity(0.18))
-                            .text_color(move || Hsla::from(rgb(crate::theme::current().vars.accent))),
-                    )
-                })
                 .child(port_pill(live, path.clone()))
                 .child(close_or_number(hub, path.clone(), number, show_close)),
         )
@@ -1332,19 +1320,11 @@ fn tab_menu(hub: Hub, path: String, pinned: bool) {
         }
     };
     let close_path = at.directory.clone();
-    let remote_path = at.directory.clone();
-    let accepts_remote = at.accepts_remote(&remote_path);
     let status = shell.statuses.with_untracked(|m| m.get(&at.directory).cloned());
     let (branch, worktree) = tab_copy_names(&at.directory, status.as_ref());
     let mut items = vec![
         MenuItem::new(if pinned { "Unpin" } else { "Pin" }).on_select(act(Action::Pin)),
         MenuItem::new("Hide").on_select(act(Action::Hide)),
-        MenuItem::new(if accepts_remote { "Disable Remote Access" } else { "Accept Remote" }).on_select(move || {
-            let p = remote_path.clone();
-            shell.update_settings(|s| {
-                s.set_tab_accept_remote(&p, !accepts_remote);
-            });
-        }),
     ];
     if branch.is_some() || worktree.is_some() {
         items.push(MenuItem::separator());
@@ -1754,8 +1734,9 @@ fn footer(shell: Shell) -> impl IntoElement {
         .child(
             text(move || {
                 let dir = shell.directory();
-                if let Some((host, remote_path)) = crate::acpd::parse_remote_workspace_key(&dir) {
-                    return format!("{host} · {remote_path}");
+                if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&dir) {
+                    let display_path = crate::remote::remote_path_from_key_path(key_path);
+                    return format!("{host} · {display_path}");
                 }
                 match shell.statuses.with(|m| m.get(&dir).cloned()) {
                     Some(s) => format!("{} · {}", s.branch, s.repo.unwrap_or_default()),

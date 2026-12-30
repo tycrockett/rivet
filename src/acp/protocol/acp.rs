@@ -3,6 +3,7 @@ use crate::acp::*;
 pub(in crate::acp) struct AcpAdapter {
     cwd: String,
     mcp_servers: Vec<McpServerConfig>,
+    remote_ssh: bool,
     start_mode: Mutex<SessionStartMode>,
     pending: Mutex<HashMap<u64, PendingMethod>>,
     list_waiters: Mutex<HashMap<u64, std_mpsc::Sender<Result<crate::acp_sessions::SessionListPage, String>>>>,
@@ -12,9 +13,19 @@ pub(in crate::acp) struct AcpAdapter {
 
 impl AcpAdapter {
     pub(in crate::acp) fn new(cwd: String, mcp_servers: Vec<McpServerConfig>, start_mode: SessionStartMode) -> Self {
+        Self::new_with_remote(cwd, mcp_servers, start_mode, false)
+    }
+
+    pub(in crate::acp) fn new_with_remote(
+        cwd: String,
+        mcp_servers: Vec<McpServerConfig>,
+        start_mode: SessionStartMode,
+        remote_ssh: bool,
+    ) -> Self {
         Self {
             cwd,
             mcp_servers,
+            remote_ssh,
             start_mode: Mutex::new(start_mode),
             pending: Mutex::new(HashMap::new()),
             list_waiters: Mutex::new(HashMap::new()),
@@ -55,23 +66,35 @@ impl AcpAdapter {
     }
 
     fn send_initialize(&self, client: &LocalClient) -> Result<(), String> {
+        let client_capabilities = if self.remote_ssh {
+            // Remote agents over plain SSH must use their own remote fs/terminal tools,
+            // never Rivet's local host fs/terminal callbacks.
+            json!({
+                "elicitation": {
+                    "form": {},
+                    "url": {}
+                }
+            })
+        } else {
+            json!({
+                "fs": {
+                    "readTextFile": true,
+                    "writeTextFile": true
+                },
+                "terminal": true,
+                "elicitation": {
+                    "form": {},
+                    "url": {}
+                }
+            })
+        };
         self.send_request(
             client,
             PendingMethod::Initialize,
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {
-                    "fs": {
-                        "readTextFile": true,
-                        "writeTextFile": true
-                    },
-                    "terminal": true,
-                    "elicitation": {
-                        "form": {},
-                        "url": {}
-                    }
-                },
+                "clientCapabilities": client_capabilities,
                 "clientInfo": {
                     "name": "rivet",
                     "title": "Rivet",
@@ -1147,8 +1170,67 @@ pub(in crate::acp) fn parse_session_update(params: Option<&Value>) -> Option<Acp
             }
             None
         }
+        "task_started"
+        | "task_progress"
+        | "task_notification"
+        | "task_completed"
+        | "task_finished"
+        | "task_stopped"
+        | "task_update"
+        | "background_task_started"
+        | "background_task_progress"
+        | "background_task_completed"
+        | "background_task_finished"
+        | "background_task_update"
+        | "background_job_started"
+        | "background_job_progress"
+        | "background_job_completed"
+        | "background_job_finished"
+        | "background_job_update" => parse_background_job_update(kind, update).map(AcpEvent::BackgroundJob),
         _ => None,
     }
+}
+
+pub(in crate::acp) fn parse_background_job_update(kind: &str, update: &Value) -> Option<BackgroundJobUpdate> {
+    let str_field = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| update.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let tool_call_id = str_field(&["toolCallId", "tool_call_id", "toolUseId", "tool_use_id"]);
+    let id = str_field(&["taskId", "task_id", "jobId", "job_id", "id"]).or_else(|| tool_call_id.clone())?;
+    let label = str_field(&["description", "title", "summary", "label", "message"]);
+    let job_kind = str_field(&["taskType", "task_type", "kind"]);
+    let status = update
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let running = match kind {
+        "task_started"
+        | "task_progress"
+        | "background_task_started"
+        | "background_task_progress"
+        | "background_job_started"
+        | "background_job_progress" => true,
+        "task_notification"
+        | "task_completed"
+        | "task_finished"
+        | "task_stopped"
+        | "background_task_completed"
+        | "background_task_finished"
+        | "background_job_completed"
+        | "background_job_finished" => matches!(
+            status.as_deref(),
+            Some("running" | "in_progress" | "started" | "pending")
+        ),
+        _ => !matches!(
+            status.as_deref(),
+            Some("completed" | "complete" | "done" | "failed" | "error" | "stopped" | "cancelled" | "canceled" | "exited")
+        ),
+    };
+    Some(BackgroundJobUpdate { id, tool_call_id, label, kind: job_kind, running })
 }
 
 pub(in crate::acp) fn parse_permission_request(request_id: Value, params: Option<&Value>) -> Option<PermissionRequest> {

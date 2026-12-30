@@ -556,6 +556,8 @@ pub struct AttachedSession {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_outage: Option<crate::outage::SessionOutageSignal>,
+    #[serde(default)]
+    pub background_jobs: Vec<crate::acp::BackgroundJobUpdate>,
     pub exit_code: Option<i32>,
     pub exit_stderr: String,
     #[serde(default)]
@@ -614,6 +616,7 @@ struct DaemonSession {
     status: DaemonStatus,
     last_error: Option<String>,
     last_outage: Option<crate::outage::SessionOutageSignal>,
+    background_jobs: Vec<crate::acp::BackgroundJobUpdate>,
     exit_code: Option<i32>,
     exit_stderr: String,
     pending_permissions: VecDeque<PermissionRequest>,
@@ -708,6 +711,7 @@ impl DaemonSession {
             status: self.status,
             last_error: self.last_error.clone(),
             last_outage: self.last_outage.clone(),
+            background_jobs: self.background_jobs.clone(),
             exit_code: self.exit_code,
             exit_stderr: self.exit_stderr.clone(),
             pending_permission: self.pending_permissions.front().cloned(),
@@ -1134,6 +1138,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                     "alive": shared.alive(),
                     "draining": shared.draining.load(Ordering::Relaxed),
                     "hostname": local_hostname(),
+                    "supports_ssh_spawn": true,
                 })),
             );
         }
@@ -1205,6 +1210,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
         }
         "spawn" => {
             let cwd = text("cwd").unwrap_or_default().to_owned();
+            let ssh_host = text("ssh_host").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             let mut program = text("program").unwrap_or_default().to_owned();
             let mut args: Vec<String> = msg
                 .get("args")
@@ -1256,7 +1262,15 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
             let daemon_id = format!("acp-{}-{}", unix_ms() as u64, seq);
             let enriched_mcp = enrich_mcp_servers(mcp_servers, &daemon_id);
             let initial_sid = start_mode.session_id().map(str::to_owned);
-            match AcpClient::spawn_with_mode(&cwd, &program, &args, enriched_mcp, start_mode) {
+            let stored_cwd = match ssh_host.as_deref() {
+                Some(host) => crate::remote::workspace_key(host, &cwd),
+                None => cwd.clone(),
+            };
+            let spawn_res = match ssh_host.as_deref() {
+                Some(host) => AcpClient::spawn_ssh_with_mode(host, &cwd, &program, &args, start_mode),
+                None => AcpClient::spawn_with_mode(&cwd, &program, &args, enriched_mcp, start_mode),
+            };
+            match spawn_res {
                 Ok((acp_client, rx)) => {
                     let resolved_harness = acp_client.resolved_harness().to_owned();
                     let supports_steering = acp_client.supports_steering();
@@ -1267,7 +1281,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                     let command_for_reply = command.clone();
                     let session = DaemonSession {
                         daemon_id: daemon_id.clone(),
-                        cwd: cwd.clone(),
+                        cwd: stored_cwd.clone(),
                         program: program.clone(),
                         args,
                         command,
@@ -1285,6 +1299,7 @@ fn handle(client: u64, msg: &Value, shared: &Shared) {
                         status: DaemonStatus::Starting,
                         last_error: None,
                         last_outage: None,
+                        background_jobs: Vec::new(),
                         exit_code: None,
                         exit_stderr: String::new(),
                         pending_permissions: VecDeque::new(),
@@ -1967,6 +1982,34 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             PumpAction::None
         }
         AcpEvent::ActivityStatus(_) | AcpEvent::TurnUsage(_) => PumpAction::None,
+        AcpEvent::BackgroundJob(update) => {
+            if update.running {
+                if let Some(existing) = s.background_jobs.iter_mut().find(|j| {
+                    j.id == update.id
+                        || (update.tool_call_id.is_some() && j.tool_call_id == update.tool_call_id)
+                }) {
+                    existing.id = update.id.clone();
+                    if update.tool_call_id.is_some() {
+                        existing.tool_call_id = update.tool_call_id.clone();
+                    }
+                    if update.label.is_some() {
+                        existing.label = update.label.clone();
+                    }
+                    if update.kind.is_some() {
+                        existing.kind = update.kind.clone();
+                    }
+                    existing.running = true;
+                } else {
+                    s.background_jobs.push(update.clone());
+                }
+            } else {
+                s.background_jobs.retain(|j| {
+                    j.id != update.id
+                        && !(update.tool_call_id.is_some() && j.tool_call_id == update.tool_call_id)
+                });
+            }
+            PumpAction::None
+        }
         AcpEvent::AvailableCommands(cmds) => {
             s.commands = cmds.clone();
             PumpAction::None
@@ -2091,6 +2134,7 @@ fn apply_daemon_event(s: &mut DaemonSession, event: &AcpEvent) -> PumpAction {
             }
             s.pending_permissions.clear();
             s.pending_elicitations.clear();
+            s.background_jobs.clear();
             s.queued_prompts.clear();
             s.force_dispatch_on_cancel = false;
             s.steering_in_flight.clear();
@@ -2179,6 +2223,7 @@ struct Conn {
     waiting: Mutex<HashMap<u64, Waiting>>,
     sessions: Mutex<HashMap<String, Vec<EventSender>>>,
     dead: AtomicBool,
+    supports_ssh_spawn: AtomicBool,
     cleanup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -2222,6 +2267,7 @@ impl Conn {
             waiting: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             dead: AtomicBool::new(false),
+            supports_ssh_spawn: AtomicBool::new(false),
             cleanup: Mutex::new(cleanup),
         });
         let c = conn.clone();
@@ -2306,7 +2352,10 @@ impl Conn {
             locked(&self.waiting).remove(&id);
             return Err(e.to_string());
         }
-        let reply = answer.recv_timeout(REPLY_TIMEOUT).map_err(|_| "the acp daemon did not answer".to_owned())?;
+        let reply = answer.recv_timeout(REPLY_TIMEOUT).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => "the acp daemon did not answer".to_owned(),
+            mpsc::RecvTimeoutError::Disconnected => "the acp daemon closed the connection".to_owned(),
+        })?;
         if reply["ok"] == true {
             Ok(reply)
         } else {
@@ -2359,6 +2408,8 @@ fn connect_ssh(host: &str, remote_bin: Option<&str>) -> io::Result<Arc<Conn>> {
             None,
         )
         .map_err(|e| {
+            conn.shutdown();
+            thread::sleep(Duration::from_millis(30));
             let detail = crate::remote::read_stderr_tail(&stderr);
             if detail.is_empty() {
                 io::Error::other(format!("SSH handshake with `{host}` failed: {e}"))
@@ -2367,6 +2418,7 @@ fn connect_ssh(host: &str, remote_bin: Option<&str>) -> io::Result<Arc<Conn>> {
             }
         })?;
     if decide_hello(&hello) != HelloDecision::Compatible {
+        conn.shutdown();
         let server_ver = hello["version"].as_u64().unwrap_or(0);
         return Err(io::Error::other(format!(
             "Remote rivet on `{host}` uses acpd protocol v{server_ver}, incompatible with local v{PROTOCOL_VERSION}"
@@ -2408,7 +2460,11 @@ fn connect() -> io::Result<Arc<Conn>> {
         let conn = Conn::open(dial()?)?;
         match conn.request(json!({ "type": "hello", "version": PROTOCOL_VERSION }), None) {
             Ok(hello) => match decide_hello(&hello) {
-                HelloDecision::Compatible => return Ok(conn),
+                HelloDecision::Compatible => {
+                    conn.supports_ssh_spawn
+                        .store(hello["supports_ssh_spawn"].as_bool().unwrap_or(false), Ordering::Relaxed);
+                    return Ok(conn);
+                }
                 HelloDecision::ReplaceIdle { pid } => {
                     if conn.request(json!({ "type": "drain" }), None).is_err() {
                         if let Some(pid) = pid {
@@ -2523,6 +2579,53 @@ impl DaemonHandle {
         start_mode: SessionStartMode,
     ) -> Result<(Self, EventReceiver), String> {
         Self::spawn_on_target(&HostTarget::Local, cwd, program, args, command, mcp_servers, start_mode)
+    }
+
+    /// Spawns a coding agent directly on an OpenSSH host inside the local `acpd`.
+    /// Returns `Ok(None)` if an older already-running local `acpd` does not yet
+    /// advertise `supports_ssh_spawn`, so the caller can fall back to an in-process
+    /// SSH child without disrupting running local agent tabs.
+    pub fn spawn_ssh_with_mode(
+        ssh_host: &str,
+        remote_cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        start_mode: SessionStartMode,
+    ) -> Result<Option<(Self, EventReceiver)>, String> {
+        let conn = conn().map_err(|e| format!("Could not reach acp daemon: {e}"))?;
+        if !conn.supports_ssh_spawn.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let (tx, rx) = event_channel();
+        let reply = conn.request(
+            json!({
+                "type": "spawn",
+                "ssh_host": ssh_host,
+                "cwd": remote_cwd,
+                "program": program,
+                "args": args,
+                "command": command,
+                "mcp_servers": [],
+                "resume_session": start_mode.session_id(),
+                "start_mode": start_mode,
+            }),
+            Some(tx),
+        )?;
+        let daemon_id = reply["daemon_id"].as_str().ok_or("acpd spawn returned no daemon_id")?.to_owned();
+        let resolved_harness = reply["resolved_harness"].as_str().unwrap_or_default().to_owned();
+        let supports_steering = reply["supports_steering"].as_bool().unwrap_or(false);
+        Ok(Some((
+            Self {
+                conn,
+                host: HostTarget::ssh(ssh_host, None),
+                daemon_id,
+                resolved_harness,
+                supports_steering: AtomicBool::new(supports_steering),
+                killed: AtomicBool::new(false),
+            },
+            rx,
+        )))
     }
 
     pub fn spawn_on_target(

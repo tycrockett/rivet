@@ -573,13 +573,16 @@ pub(super) fn send_draft(shell: Shell, id: u64, live: &LiveAgent) {
     clear_composer(live, true);
     live.attachments.set(Vec::new());
     live.next_image_num.set(1);
-    let direct_send = status == AgentStatus::Idle;
+    let auto_bg_dispatch = can_auto_dispatch_background_prompt(live);
+    let direct_send = status == AgentStatus::Idle || auto_bg_dispatch;
     live.submit_pulse.update(|(n, direct)| {
         *n = n.wrapping_add(1);
         *direct = direct_send;
     });
-    if direct_send {
+    if status == AgentStatus::Idle {
         let _ = send_prompt_with_attachments(shell, id, &text, attachments);
+    } else if auto_bg_dispatch {
+        dispatch_prompt_during_background_job(shell, id, live, text, attachments);
     } else {
         enqueue_prompt(live, text, attachments);
     }
@@ -2107,6 +2110,8 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
     let live_blur = ctx.live.clone();
     let live_key = ctx.live.clone();
     let live_submit = ctx.live.clone();
+    let background_waiting = ctx.live.outage.background_waiting;
+    let background_jobs = ctx.live.outage.background_jobs;
     let active_on_focus = ctx.active_input.clone();
     let active_on_blur = ctx.active_input.clone();
     let send_submit = ctx.send_submit.clone();
@@ -2371,6 +2376,12 @@ pub(super) fn composer_text_segment(ctx: ComposerCtx, seg_id: u64, text_sig: Sig
                     match status.get() {
                         AgentStatus::Starting => "Starting… (type to queue)",
                         AgentStatus::Idle => "Message…",
+                        AgentStatus::Running
+                            if background_waiting.get()
+                                || background_jobs.with(|jobs| jobs.iter().any(|j| j.explicit)) =>
+                        {
+                            "Message…"
+                        }
                         AgentStatus::Running => "Queue a follow-up…",
                         AgentStatus::Permission => "Type option number + Enter, or queue a follow-up…",
                         AgentStatus::Exited => "Session exited — type @rivet/reload to restart",

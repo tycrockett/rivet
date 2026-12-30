@@ -32,7 +32,7 @@ pub struct Tab {
     pub extra: Map<String, Value>,
 }
 
-/// A remote machine reachable over SSH, saved in `settings.json` under `remotes`.
+/// A remote machine reachable over plain OpenSSH, saved in `settings.json` under `remotes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteMachine {
     /// SSH host alias (from `~/.ssh/config`) or `user@host`.
@@ -40,7 +40,13 @@ pub struct RemoteMachine {
     /// Optional friendly display name shown in the Remote sidebar tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Optional path to the `rivet` binary on the remote machine.
+    /// Saved workspace directories on this remote machine (e.g. `["/home/user/project"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Optional override for the agent command to launch over SSH (e.g. `"claude"` or `"omp acp"`).
+    #[serde(default, rename = "agentCommand", skip_serializing_if = "Option::is_none")]
+    pub agent_command: Option<String>,
+    /// Legacy field kept for backwards-compatible deserialization of older configs.
     #[serde(default, rename = "remoteBin", skip_serializing_if = "Option::is_none")]
     pub remote_bin: Option<String>,
 }
@@ -225,6 +231,7 @@ impl Settings {
 
     /// Toggles `acceptRemote` on the tab matching `path` (in `pinned` or `tabs`).
     /// Returns the updated value if a matching tab was found.
+    #[allow(dead_code)]
     pub fn set_tab_accept_remote(&mut self, path: &str, accept: bool) -> Option<bool> {
         let target = normalize_tab_path(path);
         let mut found = false;

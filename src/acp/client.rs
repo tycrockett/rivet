@@ -107,6 +107,45 @@ impl AcpClient {
         Ok((Arc::new(Self { inner: ClientInner::Local(local) }), rx))
     }
 
+    /// Spawns a coding agent directly on an OpenSSH host over `ssh -T` as a child
+    /// of the current process (used by local `acpd` and as fallback when an older
+    /// `acpd` without SSH spawn support is still running).
+    pub fn spawn_ssh_with_mode(
+        ssh_host: &str,
+        remote_cwd: &str,
+        program: &str,
+        args: &[String],
+        start_mode: SessionStartMode,
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
+        let (local, rx) = LocalClient::spawn_ssh_with_mode(ssh_host, remote_cwd, program, args, start_mode)?;
+        Ok((Arc::new(Self { inner: ClientInner::Local(local) }), rx))
+    }
+
+    /// Spawns a coding agent on an OpenSSH host over `ssh -T`, hosted inside the
+    /// local `acpd` daemon when available (so it survives Rivet restarts), or
+    /// directly in-process if an older `acpd` without SSH spawn support is running.
+    pub fn spawn_ssh_daemon_with_mode(
+        ssh_host: &str,
+        remote_cwd: &str,
+        program: &str,
+        args: &[String],
+        command: &str,
+        start_mode: SessionStartMode,
+    ) -> Result<(Arc<Self>, EventReceiver), String> {
+        match crate::acpd::DaemonHandle::spawn_ssh_with_mode(
+            ssh_host,
+            remote_cwd,
+            program,
+            args,
+            command,
+            start_mode.clone(),
+        ) {
+            Ok(Some((handle, rx))) => Ok((Arc::new(Self { inner: ClientInner::Daemon(handle) }), rx)),
+            Ok(None) => Self::spawn_ssh_with_mode(ssh_host, remote_cwd, program, args, start_mode),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn spawn_daemon_with_mode(
         cwd: &str,
         program: &str,
@@ -296,6 +335,7 @@ impl AcpClient {
     }
 
     /// Detaches from a daemon-backed session without terminating the agent.
+    #[allow(dead_code)]
     pub fn detach(&self) {
         if let ClientInner::Daemon(d) = &self.inner {
             d.detach();

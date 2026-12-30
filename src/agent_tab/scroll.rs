@@ -469,9 +469,23 @@ pub(super) fn chat_spinner(live: LiveAgent) -> impl IntoElement {
                     let snap = parse_todo_snapshot(&tool.output.get(), tool.raw_input.get().as_ref())?;
                     snap.active_item().map(|(_, item)| item.text.clone())
                 });
+                let bg_label = if running_tools.is_empty() && tail_phase.is_none() && outage.background_waiting.get() {
+                    let jobs = outage.background_jobs.get();
+                    if jobs.is_empty() {
+                        None
+                    } else {
+                        let (title, inline) = format_background_job_summary(&jobs, None);
+                        Some(match inline {
+                            Some(lbl) => format!("{title} · {lbl}"),
+                            None => format!("{title}…"),
+                        })
+                    }
+                } else {
+                    None
+                };
                 let label = resolve_spinner_activity(
                     st,
-                    act.as_deref(),
+                    act.as_deref().or(bg_label.as_deref()),
                     &running_tools,
                     plan_step.as_deref(),
                     todo_step.as_deref(),
@@ -1178,20 +1192,27 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
         });
     }
 
-    // Watch for an unresponsive model or slow session startup while this tab is mounted.
-    // On the initial transition into a stall, trigger an immediate provider status check.
+    // Watch for an unresponsive model, slow session startup, or active
+    // background-job wait while this tab is mounted. On the initial transition
+    // into a stall, trigger an immediate provider status check.
     {
         let update_stall = {
             let live = live.clone();
             move || {
                 let st = live.status.get_untracked();
+                let now = nsh_core::time::unix_ms();
                 let active_tool = has_active_tool_untracked(&live);
-                let next = compute_stall_secs(
-                    st,
-                    active_tool,
-                    live.outage.last_activity_ms.get_untracked(),
-                    nsh_core::time::unix_ms(),
-                );
+                let last_activity = live.outage.last_activity_ms.get_untracked();
+                let bg_jobs = live.outage.background_jobs.get_untracked();
+                let (has_bg_job, bg_waiting, bg_elapsed) =
+                    compute_background_job_state(st, active_tool, &bg_jobs, last_activity, now);
+                if live.outage.background_waiting.get_untracked() != bg_waiting {
+                    live.outage.background_waiting.set(bg_waiting);
+                }
+                if live.outage.background_elapsed_secs.get_untracked() != bg_elapsed {
+                    live.outage.background_elapsed_secs.set(bg_elapsed);
+                }
+                let next = compute_stall_secs(st, active_tool, has_bg_job, last_activity, now);
                 let prev = live.outage.unresponsive_secs.get_untracked();
                 if next != prev {
                     live.outage.unresponsive_secs.set(next);
@@ -1709,6 +1730,7 @@ pub fn AgentView(props: AgentViewProps) -> impl IntoElement {
                         .child(mcp_drift_banner(shell, id, live.clone()))
                         .child(mcp_auth_banner(shell, id, live.clone()))
                         .child(outage_bar(shell, id, live.clone()))
+                        .child(background_job_bar(shell, id, live.clone()))
                         .child(error_bar(live.error, live.outage))
                         .child(queued_prompt_bar(shell, id, live.clone()))
                         .child(composer(shell, id, live, composer_focus)),

@@ -1848,6 +1848,7 @@ fn reattach_restores_transcript_pending_permission_queue_and_streams_live() {
         status: DaemonStatus::Permission,
         last_error: None,
         last_outage: None,
+        background_jobs: Vec::new(),
         exit_code: None,
         exit_stderr: String::new(),
         pending_permission: Some(PermissionRequest {
@@ -6512,18 +6513,439 @@ fn paint_tagged_text_renders_link_chip_pills_and_leaves_unknown_brackets_plain()
 }
 
 #[test]
-fn stall_detection_ignores_idle_and_active_tools_and_flags_silent_models() {
-    assert_eq!(compute_stall_secs(AgentStatus::Idle, false, 0.0, 100_000.0), None);
-    assert_eq!(compute_stall_secs(AgentStatus::Permission, false, 0.0, 100_000.0), None);
-    assert_eq!(compute_stall_secs(AgentStatus::Exited, false, 0.0, 100_000.0), None);
+fn stall_detection_ignores_idle_active_tools_and_background_jobs_and_flags_silent_models() {
+    assert_eq!(compute_stall_secs(AgentStatus::Idle, false, false, 0.0, 100_000.0), None);
+    assert_eq!(compute_stall_secs(AgentStatus::Permission, false, false, 0.0, 100_000.0), None);
+    assert_eq!(compute_stall_secs(AgentStatus::Exited, false, false, 0.0, 100_000.0), None);
     // Running tool calls (e.g. long bash/test command) must not trigger a model stall.
-    assert_eq!(compute_stall_secs(AgentStatus::Running, true, 0.0, 100_000.0), None);
+    assert_eq!(compute_stall_secs(AgentStatus::Running, true, false, 0.0, 100_000.0), None);
+    // Active background jobs (subagents, background commands, workflows) must not trigger a model stall.
+    assert_eq!(compute_stall_secs(AgentStatus::Running, false, true, 0.0, 100_000.0), None);
     // Below thresholds: no stall yet.
-    assert_eq!(compute_stall_secs(AgentStatus::Running, false, 10_000.0, 34_999.0), None);
-    assert_eq!(compute_stall_secs(AgentStatus::Starting, false, 10_000.0, 29_999.0), None);
+    assert_eq!(compute_stall_secs(AgentStatus::Running, false, false, 10_000.0, 34_999.0), None);
+    assert_eq!(compute_stall_secs(AgentStatus::Starting, false, false, 10_000.0, 29_999.0), None);
     // At/above thresholds: reports elapsed silent seconds.
-    assert_eq!(compute_stall_secs(AgentStatus::Running, false, 10_000.0, 42_500.0), Some(32));
-    assert_eq!(compute_stall_secs(AgentStatus::Starting, false, 10_000.0, 31_000.0), Some(21));
+    assert_eq!(compute_stall_secs(AgentStatus::Running, false, false, 10_000.0, 42_500.0), Some(32));
+    assert_eq!(compute_stall_secs(AgentStatus::Starting, false, false, 10_000.0, 31_000.0), Some(21));
+}
+
+#[test]
+fn background_job_detection_handles_commands_subagents_workflows_and_cancellations() {
+    // 1. Synchronous command that exited must NOT be flagged as a background job,
+    // even if stdout happens to contain the words "running in background".
+    let sync_out = "Command exited with code 0.\n\nCommand output:\n./src/foo.rs:10: running in background";
+    assert_eq!(
+        detect_tool_background_job(
+            "tc_sync",
+            Some("run_command"),
+            Some("execute"),
+            "run_command",
+            ToolStatus::Completed,
+            Some(&serde_json::json!({"CommandLine": "rg background src/", "toolSummary": "Search"})),
+            sync_out,
+        ),
+        None
+    );
+
+    // 2. run_command backgrounded after WaitMsBeforeAsync is detected with TaskId & summary label.
+    let bg_cmd = detect_tool_background_job(
+        "tc_bg_cmd",
+        Some("run_command"),
+        Some("execute"),
+        "run_command",
+        ToolStatus::Completed,
+        Some(&serde_json::json!({"CommandLine": "cargo test", "toolSummary": "Unit test execution"})),
+        "Tool is running as a background task with task id: conv-1/task-42\nTask logs are available at: /tmp/task-42.log",
+    )
+    .expect("backgrounded run_command");
+    assert_eq!(bg_cmd.id, "conv-1/task-42");
+    assert_eq!(bg_cmd.label.as_deref(), Some("Unit test execution"));
+    assert_eq!(bg_cmd.kind, BackgroundJobKind::Command);
+
+    // 3. Antigravity invoke_subagent always launches in the background.
+    let bg_sub = detect_tool_background_job(
+        "tc_sub",
+        Some("invoke_subagent"),
+        Some("task"),
+        "invoke_subagent",
+        ToolStatus::Completed,
+        Some(&serde_json::json!({"TypeName": "research", "Role": "Codebase Researcher", "Prompt": "Scan src/"})),
+        "Subagent launched (conversationId: conv-abc-123).",
+    )
+    .expect("invoke_subagent background job");
+    assert_eq!(bg_sub.id, "conv-abc-123");
+    assert_eq!(bg_sub.label.as_deref(), Some("Codebase Researcher"));
+    assert_eq!(bg_sub.kind, BackgroundJobKind::Subagent);
+
+    // 4. Bash with explicit run_in_background flag is detected even with terse output.
+    let bg_bash = detect_tool_background_job(
+        "tc_bash",
+        Some("Bash"),
+        Some("execute"),
+        "Bash",
+        ToolStatus::Completed,
+        Some(&serde_json::json!({"command": "npm run dev", "run_in_background": true})),
+        "Started.",
+    )
+    .expect("run_in_background bash");
+    assert_eq!(bg_bash.id, "tc_bash");
+    assert_eq!(bg_bash.label.as_deref(), Some("npm run dev"));
+    assert_eq!(bg_bash.kind, BackgroundJobKind::Command);
+
+    // 5. Read-only tools containing background phrases in file content must NEVER trigger.
+    assert_eq!(
+        detect_tool_background_job(
+            "tc_read",
+            Some("read_file"),
+            Some("read"),
+            "Read outage_ui.rs",
+            ToolStatus::Completed,
+            Some(&serde_json::json!({"Path": "/src/outage_ui.rs"})),
+            "Command is still running in the background",
+        ),
+        None
+    );
+
+    // 6. Failed or still-running tools do not register completed background launches.
+    assert_eq!(
+        detect_tool_background_job(
+            "tc_fail",
+            Some("invoke_subagent"),
+            Some("task"),
+            "invoke_subagent",
+            ToolStatus::Failed,
+            Some(&serde_json::json!({"Role": "Broken"})),
+            "Failed to spawn",
+        ),
+        None
+    );
+
+    // 7. Standing daemon schedule does not count as an active turn background job,
+    // while a one-shot timer schedule does.
+    assert_eq!(
+        detect_tool_background_job(
+            "tc_cron",
+            Some("schedule"),
+            None,
+            "schedule",
+            ToolStatus::Completed,
+            Some(&serde_json::json!({"CronExpression": "*/5 * * * *", "IsDaemon": true, "Prompt": "Poll"})),
+            "Scheduled.",
+        ),
+        None
+    );
+    let timer = detect_tool_background_job(
+        "tc_timer",
+        Some("schedule"),
+        None,
+        "schedule",
+        ToolStatus::Completed,
+        Some(&serde_json::json!({"DurationSeconds": 30, "Prompt": "Check deploy status"})),
+        "Timer scheduled (TaskId: timer-7).",
+    )
+    .expect("one-shot timer schedule");
+    assert_eq!(timer.id, "timer-7");
+    assert_eq!(timer.kind, BackgroundJobKind::Schedule);
+
+    // 8. Cancellation tools resolve matching task/subagent IDs.
+    assert_eq!(
+        detect_tool_background_cancellation(
+            Some("manage_task"),
+            "manage_task",
+            ToolStatus::Completed,
+            Some(&serde_json::json!({"Action": "kill", "TaskId": "task-42"})),
+            "Killed.",
+        ),
+        BackgroundJobCancellation::Ids(vec!["task-42".into()])
+    );
+    assert_eq!(
+        detect_tool_background_cancellation(
+            Some("manage_subagents"),
+            "manage_subagents",
+            ToolStatus::Completed,
+            Some(&serde_json::json!({"Action": "kill_all"})),
+            "Killed all.",
+        ),
+        BackgroundJobCancellation::AllOfKind(BackgroundJobKind::Subagent)
+    );
+}
+
+#[test]
+fn background_job_banner_replaces_model_stall_and_formats_multiple_jobs() {
+    let inferred = vec![ActiveBackgroundJob {
+        id: "task-1".into(),
+        tool_call_id: Some("tc_1".into()),
+        label: Some("Unit test execution".into()),
+        kind: BackgroundJobKind::Command,
+        explicit: false,
+        started_at_ms: 10_000.0,
+    }];
+
+    // Inferred job suppresses stall immediately, waits briefly before showing banner to avoid flicker,
+    // and shows banner-loader once the session is waiting silently.
+    let (has_bg, waiting_early, elapsed_early) =
+        compute_background_job_state(AgentStatus::Running, false, &inferred, 10_000.0, 10_800.0);
+    assert!(has_bg);
+    assert!(!waiting_early);
+    assert_eq!(elapsed_early, None);
+
+    let (has_bg, waiting, elapsed) =
+        compute_background_job_state(AgentStatus::Running, false, &inferred, 10_000.0, 42_500.0);
+    assert!(has_bg);
+    assert!(waiting);
+    assert_eq!(elapsed, Some(32));
+    assert_eq!(compute_stall_secs(AgentStatus::Running, false, has_bg, 10_000.0, 42_500.0), None);
+
+    let banner = resolve_background_job_banner(AgentStatus::Running, &inferred, waiting, elapsed, None)
+        .expect("background job banner");
+    assert_eq!(banner.key, BACKGROUND_BANNER_KEY);
+    assert_eq!(banner.title, "Background job running (32s)");
+    assert_eq!(banner.inline_status.as_deref(), Some("Unit test execution"));
+    assert!(banner.can_stop);
+
+    // Dismissing hides it.
+    assert_eq!(
+        resolve_background_job_banner(
+            AgentStatus::Running,
+            &inferred,
+            waiting,
+            elapsed,
+            Some(BACKGROUND_BANNER_KEY),
+        ),
+        None
+    );
+
+    // Explicit jobs (e.g. Claude task_started) show immediately with 0ms delay, even when Idle.
+    let explicit_multi = vec![
+        ActiveBackgroundJob {
+            id: "b1".into(),
+            tool_call_id: Some("tu_1".into()),
+            label: Some("Codebase Researcher".into()),
+            kind: BackgroundJobKind::Subagent,
+            explicit: true,
+            started_at_ms: 20_000.0,
+        },
+        ActiveBackgroundJob {
+            id: "b2".into(),
+            tool_call_id: Some("tu_2".into()),
+            label: Some("Test Runner".into()),
+            kind: BackgroundJobKind::Command,
+            explicit: true,
+            started_at_ms: 25_000.0,
+        },
+    ];
+    let (has_bg_exp, waiting_exp, elapsed_exp) =
+        compute_background_job_state(AgentStatus::Idle, false, &explicit_multi, 25_000.0, 25_200.0);
+    assert!(has_bg_exp);
+    assert!(waiting_exp);
+    assert_eq!(elapsed_exp, Some(5));
+    let multi_banner =
+        resolve_background_job_banner(AgentStatus::Idle, &explicit_multi, waiting_exp, elapsed_exp, None)
+            .expect("multi explicit banner");
+    assert_eq!(multi_banner.title, "2 background jobs running (5s)");
+    assert_eq!(multi_banner.inline_status.as_deref(), Some("Codebase Researcher + 1 more"));
+    assert!(!multi_banner.can_stop);
+}
+
+#[test]
+fn background_job_auto_dispatches_messages_without_manual_force_or_steer() {
+    let inferred = vec![ActiveBackgroundJob {
+        id: "task-1".into(),
+        tool_call_id: Some("tc_1".into()),
+        label: Some("Unit test execution".into()),
+        kind: BackgroundJobKind::Command,
+        explicit: false,
+        started_at_ms: 10_000.0,
+    }];
+    let explicit = vec![ActiveBackgroundJob {
+        id: "bg_1".into(),
+        tool_call_id: Some("tu_1".into()),
+        label: Some("Run tests".into()),
+        kind: BackgroundJobKind::Command,
+        explicit: true,
+        started_at_ms: 10_000.0,
+    }];
+
+    // No background jobs -> normal queueing.
+    assert!(!should_auto_dispatch_on_background_job(AgentStatus::Running, false, &[], false, 10_000.0));
+    // Active foreground tool or permission prompt -> do not auto-dispatch.
+    assert!(!should_auto_dispatch_on_background_job(AgentStatus::Running, true, &inferred, true, 10_000.0));
+    assert!(!should_auto_dispatch_on_background_job(AgentStatus::Running, true, &explicit, true, 10_000.0));
+    assert!(!should_auto_dispatch_on_background_job(AgentStatus::Permission, false, &inferred, true, 10_000.0));
+    assert!(!should_auto_dispatch_on_background_job(AgentStatus::Idle, false, &explicit, true, 10_000.0));
+    // Immediately after inferred launch (nothing streamed since) -> auto-dispatch!
+    assert!(should_auto_dispatch_on_background_job(AgentStatus::Running, false, &inferred, false, 10_020.0));
+    // Once waiting quietly (banner visible) -> auto-dispatch!
+    assert!(should_auto_dispatch_on_background_job(AgentStatus::Running, false, &inferred, true, 12_000.0));
+    // Once model wakes up and streams new tokens (waiting=false, last_activity > started_at) -> normal queueing!
+    assert!(!should_auto_dispatch_on_background_job(AgentStatus::Running, false, &inferred, false, 45_000.0));
+    // Explicit background job while Running with no foreground tool -> auto-dispatch!
+    assert!(should_auto_dispatch_on_background_job(AgentStatus::Running, false, &explicit, false, 20_000.0));
+
+    // End-to-end: submitting while waiting on a background job dispatches immediately
+    // via steering on steering-capable harnesses, and via interrupt+dispatch on non-steering harnesses.
+    let steer_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+*'"method":"initialize"'*)
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"omp"},"_meta":{"steering":{"supported":true}}}}'
+  ;;
+*'"method":"session/new"'*)
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_bg_steer"}}'
+  ;;
+*'"method":"_session/steering"'*)
+  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"outcome":"injected","queue":"steering"}}\n' "$req_id"
+  ;;
+  esac
+done
+"#;
+    let (steer_client, mut steer_rx) =
+        AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), steer_script.into()], Vec::new(), None)
+            .expect("spawn steering mock");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ready = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), steer_rx.recv()).await }).unwrap();
+    assert!(matches!(ready, Some(AcpEvent::Ready { .. })));
+
+    let non_steer_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+*'"method":"initialize"'*)
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"agy"}}}'
+  ;;
+*'"method":"session/new"'*)
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess_bg_agy"}}'
+  ;;
+  esac
+done
+"#;
+    let (agy_client, mut agy_rx) =
+        AcpClient::spawn("/tmp", "/bin/sh", &["-c".into(), non_steer_script.into()], Vec::new(), None)
+            .expect("spawn agy mock");
+    let ready2 = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), agy_rx.recv()).await }).unwrap();
+    assert!(matches!(ready2, Some(AcpEvent::Ready { .. })));
+
+    use nsh_core::{
+        ApproxTextEngine, Core, Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let steer_c = steer_client.clone();
+    let agy_c = agy_client.clone();
+    let ran = Rc::new(Cell::new(false));
+    let ran_inner = ran.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            let root = create_root(|| {
+                let shell = Shell {
+                    settings: signal(crate::settings::Settings {
+                        directory: "/tmp".into(),
+                        home: "/tmp".into(),
+                        tabs: Vec::new(),
+                        pinned: Vec::new(),
+                        groups: Vec::new(),
+                        group_ids: Default::default(),
+                        bookmarks: Default::default(),
+                        commands: Default::default(),
+                        extra: Default::default(),
+                    }),
+                    terms: signal(Vec::new()),
+                    docs: signal(Vec::new()),
+                    webs: signal(Vec::new()),
+                    agents: signal(Vec::new()),
+                    changes: signal(Vec::new()),
+                    settings_tab: signal(None),
+                    columns: signal(HashMap::new()),
+                    statuses: signal(HashMap::new()),
+                    pr_refresh: signal(HashMap::new()),
+                    file_refresh: signal(HashMap::new()),
+                    changes_refresh: signal(HashMap::new()),
+                    sidebar_open: signal(true),
+                    collapse: signal(crate::collapse::Collapse::default()),
+                    collapse_tick: signal(0),
+                    panes_overlay: signal(false),
+                    focus_pending: signal(false),
+                    key_terminal: signal(None),
+                    run_id: signal(0),
+                };
+                let live = LiveAgent::new(
+                    "/tmp".into(),
+                    "omp".into(),
+                    "Oh My Pi".into(),
+                    Some(steer_c.clone()),
+                    true,
+                    Vec::new(),
+                    AgentStatus::Running,
+                    0.0,
+                    true,
+                    false,
+                );
+                apply_background_job_update(
+                    &live,
+                    BackgroundJobUpdate {
+                        id: "bg_steer_1".into(),
+                        tool_call_id: None,
+                        label: Some("Unit tests".into()),
+                        kind: Some("local_bash".into()),
+                        running: true,
+                    },
+                );
+                assert!(can_auto_dispatch_background_prompt(&live));
+                set_composer_plain_text(&live, "also check foo.rs".into(), false);
+                send_draft(shell, 901, &live);
+                // Should NOT stay stuck in queued_prompts waiting for manual Steer click.
+                assert!(live.queued_prompts.with_untracked(Vec::is_empty));
+                assert_eq!(live.submit_pulse.get_untracked().1, true);
+                assert_eq!(live.local_steering_in_flight.borrow().len(), 1);
+                assert_eq!(live.local_steering_in_flight.borrow()[0].text, "also check foo.rs");
+
+                // Non-steering harness (e.g. agy) sets force_dispatch_on_cancel automatically without manual Force click.
+                let non_steer_live = LiveAgent::new(
+                    "/tmp".into(),
+                    "agy".into(),
+                    "Antigravity".into(),
+                    Some(agy_c.clone()),
+                    false,
+                    Vec::new(),
+                    AgentStatus::Running,
+                    0.0,
+                    true,
+                    false,
+                );
+                apply_event(
+                    shell,
+                    902,
+                    &non_steer_live,
+                    AcpEvent::ToolCall(ToolCallData {
+                        id: "tc_bg_agy".into(),
+                        title: "run_command".into(),
+                        name: Some("run_command".into()),
+                        kind: Some("execute".into()),
+                        status: ToolStatus::Completed,
+                        output: "Tool is running as a background task with task id: conv-1/task-9".into(),
+                        raw_input: Some(serde_json::json!({"CommandLine": "cargo test", "toolSummary": "Tests"})),
+                        diffs: Vec::new(),
+                        locations: Vec::new(),
+                    }),
+                );
+                assert!(can_auto_dispatch_background_prompt(&non_steer_live));
+                set_composer_plain_text(&non_steer_live, "stop waiting and do this".into(), false);
+                send_draft(shell, 902, &non_steer_live);
+                assert_eq!(non_steer_live.submit_pulse.get_untracked().1, true);
+                assert!(non_steer_live.force_dispatch_on_cancel.get());
+                live.owner.dispose();
+                non_steer_live.owner.dispose();
+            });
+            root.0.dispose();
+            ran_inner.set(true);
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .expect("rust op executes cleanly");
+    assert!(ran.get());
+    agy_client.close();
+    steer_client.close();
 }
 
 #[test]

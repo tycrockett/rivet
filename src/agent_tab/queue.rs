@@ -495,6 +495,7 @@ pub(super) fn send_prompt_with_attachments(shell: Shell, id: u64, text: &str, at
     let blocks = build_prompt_blocks_for_cwd(&display_text, &attachments, Some(&live.cwd));
     let attachments_json = serialize_attachments(&attachments);
     live.error.set(None);
+    clear_inferred_background_jobs(&live);
     touch_model_activity(&live, true);
     clear_pending_permissions(&live);
     clear_pending_elicitations(&live, true);
@@ -791,13 +792,18 @@ pub(super) fn start_parked_plan(shell: Shell, id: u64, live: &LiveAgent) {
     let prompt = parked_queue::build_plan_prompt(&items, in_plan_mode);
     *live.pending_queue_clear.borrow_mut() = Some(path);
     let status = live.status.get_untracked();
-    let direct_send = status == AgentStatus::Idle;
+    let auto_bg_dispatch = can_auto_dispatch_background_prompt(live);
+    let direct_send = status == AgentStatus::Idle || auto_bg_dispatch;
     live.submit_pulse.update(|(n, direct)| {
         *n = n.wrapping_add(1);
         *direct = direct_send;
     });
-    if direct_send {
+    if status == AgentStatus::Idle {
         if send_prompt_with_attachments(shell, id, &prompt, Vec::new()).is_err() {
+            live.pending_queue_clear.borrow_mut().take();
+        }
+    } else if auto_bg_dispatch {
+        if !dispatch_prompt_during_background_job(shell, id, live, prompt, Vec::new()) {
             live.pending_queue_clear.borrow_mut().take();
         }
     } else {

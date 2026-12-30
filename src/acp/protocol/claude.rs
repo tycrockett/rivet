@@ -450,6 +450,17 @@ pub(in crate::acp) fn prepare_claude_spawn_args(
     mcp_servers: &[McpServerConfig],
     resume_session: Option<&str>,
 ) -> (Vec<String>, Option<String>, Option<String>) {
+    prepare_claude_spawn_args_for(bin, args, cwd, mcp_servers, resume_session, false)
+}
+
+pub(in crate::acp) fn prepare_claude_spawn_args_for(
+    bin: &Path,
+    args: &[String],
+    cwd: &str,
+    mcp_servers: &[McpServerConfig],
+    resume_session: Option<&str>,
+    remote_ssh: bool,
+) -> (Vec<String>, Option<String>, Option<String>) {
     let mut out = args.to_vec();
     if !has_any_flag(&out, &["--print", "-p"]) {
         out.push("--print".to_owned());
@@ -466,7 +477,7 @@ pub(in crate::acp) fn prepare_claude_spawn_args(
     if !has_any_flag(&out, &["--resume", "-r", "--continue", "-c", "--session-id"]) {
         let resume_candidate = resume_session.map(str::trim).filter(|s| !s.is_empty());
         let can_resume = resume_candidate.is_some_and(|sid| {
-            harness_key(&bin.to_string_lossy()) != "claude" || claude_transcript_path(sid, cwd).is_file()
+            remote_ssh || harness_key(&bin.to_string_lossy()) != "claude" || claude_transcript_path(sid, cwd).is_file()
         });
         if let (true, Some(sid)) = (can_resume, resume_candidate) {
             out.push("--resume".to_owned());
@@ -479,7 +490,7 @@ pub(in crate::acp) fn prepare_claude_spawn_args(
             initial_session_id = Some(sid);
         }
     }
-    if !mcp_servers.is_empty() && !has_any_flag(&out, &["--mcp-config"]) {
+    if !remote_ssh && !mcp_servers.is_empty() && !has_any_flag(&out, &["--mcp-config"]) {
         out.push("--mcp-config".to_owned());
         out.push(claude_mcp_config_json(mcp_servers));
     }
@@ -709,6 +720,47 @@ pub(in crate::acp) fn extract_claude_context_window(msg: &Value) -> Option<u64> 
 pub(in crate::acp) fn extract_claude_tool_result_text(block: &Value, tool_use_result: Option<&Value>) -> String {
     let raw = extract_claude_tool_result_text_raw(block, tool_use_result);
     cap_tool_output(raw, MAX_TOOL_OUTPUT_BYTES)
+}
+
+fn claude_async_tool_result_job(tool_use_id: &str, tool_use_result: Option<&Value>) -> Option<BackgroundJobUpdate> {
+    let obj = tool_use_result?.as_object()?;
+    let is_async = obj.get("isAsync").and_then(Value::as_bool) == Some(true)
+        || obj.get("backgrounded").and_then(Value::as_bool) == Some(true)
+        || obj
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("async_launched") || s.eq_ignore_ascii_case("backgrounded"))
+        || obj
+            .get("backgroundTaskId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    if !is_async {
+        return None;
+    }
+    let id = obj
+        .get("backgroundTaskId")
+        .or_else(|| obj.get("agentId"))
+        .or_else(|| obj.get("taskId"))
+        .or_else(|| obj.get("task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tool_use_id)
+        .to_owned();
+    let label = obj
+        .get("description")
+        .or_else(|| obj.get("summary"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(BackgroundJobUpdate {
+        id,
+        tool_call_id: Some(tool_use_id.to_owned()),
+        label,
+        kind: None,
+        running: true,
+    })
 }
 
 fn extract_claude_tool_result_text_raw(block: &Value, tool_use_result: Option<&Value>) -> String {
@@ -1155,6 +1207,86 @@ pub(in crate::acp) fn handle_claude_stream_message(
                         }
                     }
                 }
+                "task_started" | "task_progress" => {
+                    let tool_call_id = msg
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let id = msg
+                        .get("task_id")
+                        .or_else(|| msg.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| tool_call_id.clone());
+                    if let Some(id) = id {
+                        let label = msg
+                            .get("description")
+                            .or_else(|| msg.get("title"))
+                            .or_else(|| msg.get("summary"))
+                            .or_else(|| msg.get("last_tool_name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let kind = msg
+                            .get("task_type")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let _ = tx.send(AcpEvent::BackgroundJob(BackgroundJobUpdate {
+                            id,
+                            tool_call_id,
+                            label,
+                            kind,
+                            running: true,
+                        }));
+                    }
+                }
+                "task_notification" => {
+                    let tool_call_id = msg
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let id = msg
+                        .get("task_id")
+                        .or_else(|| msg.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| tool_call_id.clone());
+                    if let Some(id) = id {
+                        let status = msg
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase());
+                        let running = matches!(
+                            status.as_deref(),
+                            Some("running" | "in_progress" | "started" | "pending")
+                        );
+                        let label = msg
+                            .get("summary")
+                            .or_else(|| msg.get("description"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let _ = tx.send(AcpEvent::BackgroundJob(BackgroundJobUpdate {
+                            id,
+                            tool_call_id,
+                            label,
+                            kind: None,
+                            running,
+                        }));
+                    }
+                }
                 "api_retry" => {
                     let raw = msg
                         .get("error")
@@ -1375,6 +1507,11 @@ pub(in crate::acp) fn handle_claude_stream_message(
                 };
                 let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                 let output = extract_claude_tool_result_text(block, tool_use_result);
+                if !is_error {
+                    if let Some(bg) = claude_async_tool_result_job(id, tool_use_result) {
+                        let _ = tx.send(AcpEvent::BackgroundJob(bg));
+                    }
+                }
                 let _ = tx.send(AcpEvent::ToolCallUpdate(ToolCallPatch {
                     id: id.to_owned(),
                     title: None,

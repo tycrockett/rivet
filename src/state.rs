@@ -42,6 +42,12 @@ pub struct Term {
     pub title: String,
 }
 
+impl Term {
+    pub fn remote_host(&self) -> Option<&str> {
+        crate::acpd::parse_remote_workspace_key(&self.cwd).map(|(host, _)| host)
+    }
+}
+
 /// A file open for editing in a workspace's columns (notes,
 /// `keybindings.json`, what the MCP `openFile` shows), shown as its text or as its changes against `HEAD`; or,
 /// with a [`Proposal`], a diff tab.
@@ -439,7 +445,11 @@ fn restore_terminals(shell: Shell) {
     }
     let unsaved_acp: Vec<&crate::acpd::SessionSummary> = acp_sessions
         .iter()
-        .filter(|s| s.alive && !kept_acp.contains(&s.daemon_id) && Path::new(&s.cwd).is_dir())
+        .filter(|s| {
+            s.alive
+                && !kept_acp.contains(&s.daemon_id)
+                && (Path::new(&s.cwd).is_dir() || crate::acpd::is_remote_workspace_key(&s.cwd))
+        })
         .collect();
     for s in unsaved_acp {
         let fallback_label = s
@@ -1313,38 +1323,59 @@ impl Shell {
         })
     }
 
-    /// Spawns a new ACP agent session on a remote host's `acceptRemote: true` workspace tab
-    /// asynchronously and opens it in the remote workspace's columns.
-    pub fn open_remote_agent(
-        &self,
-        target: crate::acpd::HostTarget,
-        remote_cwd: String,
-        label: String,
-    ) -> u64 {
-        self.open_remote_agent_with_mode(target, remote_cwd, label, crate::acp::SessionStartMode::New)
+    /// Opens an interactive OpenSSH terminal (`ssh -t`) inside `remote_path` on
+    /// `host`, hosted in Rivet's local PTY daemon under `remote://<host>/<path>`.
+    pub fn open_remote_terminal(&self, host: String, remote_path: String) -> Result<u64, String> {
+        let workspace_key = crate::remote::workspace_key(&host, &remote_path);
+        let ssh_args = crate::remote::ssh_terminal_args(&host, Some(&remote_path))?;
+        let (pty, output) = Pty::spawn_command(&workspace_key, "ssh", &ssh_args)
+            .map_err(|e| format!("Could not start SSH to `{host}`: {e}"))?;
+        let title = format!("ssh {host}");
+        let id = self.adopt(pty, output, &workspace_key, title, unix_ms(), String::new());
+        let new_column = self.opens_new_column();
+        self.columns
+            .update(|c| c.entry(workspace_key.clone()).or_default().add(id, new_column));
+        self.select_remote_workspace(workspace_key);
+        self.focus_pending.set(true);
+        Ok(id)
     }
 
-    /// Spawns a new or forked ACP agent session on a remote host's `acceptRemote: true`
-    /// workspace tab asynchronously and opens it in the remote workspace's columns.
+    /// Spawns a new coding agent session directly over plain OpenSSH (`ssh -T`)
+    /// in `remote_cwd` on `host` and opens it in that remote workspace's columns.
+    pub fn open_remote_agent(
+        &self,
+        host: String,
+        remote_cwd: String,
+        spec: crate::acp::CommandSpec,
+    ) -> u64 {
+        self.open_remote_agent_with_mode(host, remote_cwd, spec, crate::acp::SessionStartMode::New)
+    }
+
+    /// Spawns a new, resumed, or forked coding agent session directly over plain
+    /// OpenSSH (`ssh -T`) in `remote_cwd` on `host`.
     pub fn open_remote_agent_with_mode(
         &self,
-        target: crate::acpd::HostTarget,
+        host: String,
         remote_cwd: String,
-        label: String,
+        spec: crate::acp::CommandSpec,
         start_mode: crate::acp::SessionStartMode,
     ) -> u64 {
-        let workspace_key = target.workspace_key(&remote_cwd);
+        let workspace_key = crate::remote::workspace_key(&host, &remote_cwd);
         let id = next_id();
+        let initial_sid = match &start_mode {
+            crate::acp::SessionStartMode::Load(s) | crate::acp::SessionStartMode::Resume(s) => Some(s.clone()),
+            crate::acp::SessionStartMode::New | crate::acp::SessionStartMode::Fork(_) => None,
+        };
         self.agents.update(|a| {
             a.push(AgentTab {
                 id,
                 cwd: workspace_key.clone(),
-                program: String::new(),
-                args: Vec::new(),
-                label,
-                command: String::new(),
+                program: spec.program.clone(),
+                args: spec.args.clone(),
+                label: spec.label.clone(),
+                command: spec.display.clone(),
                 status: AgentStatus::Starting,
-                session_id: None,
+                session_id: initial_sid,
                 daemon_session_id: None,
                 model: None,
                 prompt: None,
@@ -1355,84 +1386,27 @@ impl Shell {
             .update(|c| c.entry(workspace_key.clone()).or_default().add(id, new_column));
         self.select_remote_workspace(workspace_key.clone());
         self.focus_pending.set(true);
-        crate::agent_tab::start_remote_with_mode(*self, id, workspace_key, target, remote_cwd, start_mode);
+        crate::agent_tab::start_remote_with_mode(*self, id, workspace_key, host, remote_cwd, spec, start_mode);
         id
     }
 
-    /// Finds an already-open local tab attached to remote `(workspace_key, daemon_id)`.
-    pub fn find_attached_remote_agent(&self, workspace_key: &str, daemon_id: &str) -> Option<u64> {
-        self.agents.with_untracked(|a| {
-            a.iter()
-                .find(|t| t.cwd == workspace_key && t.daemon_session_id.as_deref() == Some(daemon_id))
-                .map(|t| t.id)
+    /// Resolves the agent `CommandSpec` for `host` using machine override, probed
+    /// remote harnesses, and local defaults.
+    pub fn remote_agent_spec(&self, host: &str) -> crate::acp::CommandSpec {
+        let machine = crate::remote::RemoteState::find_machine(*self, host);
+        let probed = crate::remote::try_remote_state().and_then(|rs| rs.host_info_of(host));
+        self.settings.with_untracked(|s| {
+            crate::remote::resolve_remote_agent_spec(machine.as_ref(), probed.as_ref(), s)
         })
     }
 
-    /// Adopts a remote `acpd` session whose attach handshake already completed off-thread.
-    pub fn adopt_attached_remote_agent(
-        &self,
-        workspace_key: String,
-        client: std::sync::Arc<crate::acp::AcpClient>,
-        snapshot: crate::acpd::AttachedSession,
-        rx: crate::acp::EventReceiver,
-        fallback_label: String,
-    ) -> u64 {
-        if let Some(existing) = self.find_attached_remote_agent(&workspace_key, &snapshot.daemon_id) {
-            client.detach();
-            self.select_remote_workspace(workspace_key);
-            self.show(existing);
-            return existing;
-        }
-        let id = next_id();
-        let label = snapshot
-            .title
-            .clone()
-            .or_else(|| snapshot.agent_name.clone())
-            .filter(|l| !l.is_empty())
-            .unwrap_or(fallback_label);
-        self.agents.update(|a| {
-            a.push(AgentTab {
-                id,
-                cwd: workspace_key.clone(),
-                program: snapshot.program.clone(),
-                args: snapshot.args.clone(),
-                label,
-                command: snapshot.command.clone(),
-                status: AgentStatus::Starting,
-                session_id: snapshot.acp_session_id.clone(),
-                daemon_session_id: Some(snapshot.daemon_id.clone()),
-                model: snapshot.model.clone(),
-                prompt: None,
-            })
-        });
-        let new_column = self.opens_new_column();
-        self.columns
-            .update(|c| c.entry(workspace_key.clone()).or_default().add(id, new_column));
-        self.select_remote_workspace(workspace_key.clone());
-        self.focus_pending.set(true);
-        crate::agent_tab::attach_with_workspace_key(*self, id, workspace_key, client, snapshot, rx);
-        id
-    }
-
-    /// Closes a tab (`closeTabAtom`): a terminal's shell is killed, a local ACP
-    /// session is killed, a **remote** ACP session is **detached** (left running
-    /// on the remote host), and files/web/Changes/Settings tabs are dropped.
+    /// Closes a tab (`closeTabAtom`): a terminal's shell is killed, an ACP
+    /// session is killed, and files/web/Changes/Settings tabs are dropped.
     pub fn close_tab(&self, id: u64) {
-        let is_remote_agent = self.agent(id).is_some_and(|a| a.is_remote());
         self.remove_tab_entry(id);
         if let Some(live) = PTYS.with(|p| p.borrow_mut().remove(&id)) {
             live.pty.kill();
         }
-        if is_remote_agent {
-            crate::agent_tab::detach(id);
-        } else {
-            crate::agent_tab::close(id);
-        }
-    }
-
-    /// Explicitly kills an ACP agent tab (including remote sessions) and closes its tab.
-    pub fn kill_agent_tab(&self, id: u64) {
-        self.remove_tab_entry(id);
         crate::agent_tab::close(id);
     }
 
