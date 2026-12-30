@@ -221,7 +221,7 @@ fn build_probe_remote_command() -> String {
         "echo \"__RIVET_DIR__$p\"; ",
         "count=$((count + 1)); ",
         "[ \"$count\" -ge 24 ] && break; ",
-        "done"
+        "done; true"
     );
     posix_sh_exec(script, &[])
 }
@@ -1010,6 +1010,26 @@ Host prod-box
         assert!(default_cmd.starts_with("sh -c '"));
         assert!(default_cmd.contains("rvt-acpd"));
         assert!(default_cmd.contains("--acpd-bridge"));
+    }
+
+    #[test]
+    fn probe_remote_command_exits_zero_under_posix_sh() {
+        let cmd = build_probe_remote_command();
+        let output = Command::new("/bin/sh")
+            .args(["-c", &cmd])
+            .output()
+            .expect("run probe command locally via /bin/sh");
+        assert!(
+            output.status.success(),
+            "probe exited with {:?}, stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let info = parse_probe_output(&stdout, "fallback");
+        assert!(!info.hostname.is_empty());
+        assert!(!info.home.is_empty());
+        assert!(!info.os.is_empty());
     }
 
     #[test]
