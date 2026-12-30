@@ -1364,6 +1364,7 @@ impl Shell {
         spec: crate::acp::CommandSpec,
         start_mode: crate::acp::SessionStartMode,
     ) -> u64 {
+        let remote_cwd = crate::remote::expand_remote_home(&host, &remote_cwd);
         let workspace_key = crate::remote::workspace_key(&host, &remote_cwd);
         let id = next_id();
         let initial_sid = match &start_mode {

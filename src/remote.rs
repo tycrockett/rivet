@@ -7,6 +7,7 @@
 //!   and are hosted inside Rivet's local `acpd`.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -805,18 +806,45 @@ pub struct RemoteState {
     pub active_remote: Signal<Option<String>>,
 }
 
+thread_local! {
+    /// Engine-thread singleton so `try_remote_state()` works from `spawn_detached`
+    /// (command palette), `spawn_root` (MCP server), and global keybindings—not just
+    /// inside reactive descendants of `App`.
+    static REMOTE_STATE: Cell<Option<RemoteState>> = const { Cell::new(None) };
+}
+
 pub fn provide() -> RemoteState {
     let state = RemoteState {
         statuses: signal(HashMap::new()),
         ssh_suggestions: signal(Vec::new()),
         active_remote: signal(None),
     };
+    REMOTE_STATE.with(|slot| slot.set(Some(state)));
     provide_context(state);
     state
 }
 
 pub fn try_remote_state() -> Option<RemoteState> {
-    use_context::<RemoteState>()
+    use_context::<RemoteState>().or_else(|| REMOTE_STATE.with(Cell::get))
+}
+
+/// Expands a leading `~` or `~/...` in `remote_path` using the probed remote
+/// `$HOME` when known, so ACP `session/new` receives an absolute path.
+pub fn expand_remote_home(host: &str, remote_path: &str) -> String {
+    let trimmed = remote_path.trim();
+    if let Some(home) = try_remote_state()
+        .and_then(|rs| rs.host_info_of(host))
+        .map(|i| i.home)
+        .filter(|h| h.starts_with('/'))
+    {
+        if trimmed.is_empty() || trimmed == "~" {
+            return home;
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return format!("{}/{rest}", home.trim_end_matches('/'));
+        }
+    }
+    trimmed.to_owned()
 }
 
 pub fn remote_state() -> RemoteState {
