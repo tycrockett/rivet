@@ -901,6 +901,10 @@ impl Shell {
     /// opened in the current workspace takes the keys, even from the open
     /// palette that ran it.
     pub fn open_terminal(&self, cwd: String) -> Result<u64, String> {
+        if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&cwd) {
+            let remote_path = crate::remote::remote_path_from_key_path(key_path).to_owned();
+            return self.open_remote_terminal(host.to_owned(), remote_path);
+        }
         let (pty, output) = Pty::spawn(&cwd).map_err(|e| format!("Could not start a shell: {e}"))?;
         let id = self.adopt(pty, output, &cwd, String::new(), unix_ms(), String::new());
         let new_column = self.opens_new_column();

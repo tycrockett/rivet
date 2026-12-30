@@ -371,7 +371,25 @@ pub fn settings(ctx: &Ctx) -> Result {
 }
 
 /// `rivet` (or shortcut `r`) `[agent [args...]]` opens a native ACP agent tab in the active column.
+/// When the active workspace is a remote OpenSSH folder, launches the agent directly over SSH.
 pub fn rivet(ctx: &Ctx) -> Result {
+    if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&ctx.directory) {
+        let remote_cwd = crate::remote::remote_path_from_key_path(key_path).to_owned();
+        let spec = if ctx.args.is_empty() {
+            ctx.shell.remote_agent_spec(host)
+        } else if ctx.args.len() == 1 {
+            crate::remote::remote_command_spec_for_agent(&ctx.args[0])
+        } else {
+            crate::acp::CommandSpec {
+                program: ctx.args[0].clone(),
+                args: ctx.args[1..].to_vec(),
+                label: crate::acp::harness_key(&ctx.args[0]),
+                display: ctx.args.join(" "),
+            }
+        };
+        ctx.shell.open_remote_agent(host.to_owned(), remote_cwd, spec);
+        return Ok(());
+    }
     let spec = crate::acp::parse_command_with_settings(&ctx.args, &ctx.settings);
     ctx.shell.open_agent(ctx.directory.clone(), spec);
     Ok(())
