@@ -829,6 +829,11 @@ impl Shell {
     }
 
     pub fn set_directory(&self, path: String) {
+        if crate::acpd::is_remote_workspace_key(&path) {
+            self.select_remote_workspace(path.clone());
+            self.refresh_status(path);
+            return;
+        }
         self.clear_remote_workspace();
         self.update_settings(|s| s.directory = path.clone());
         self.refresh_status(path);
@@ -836,8 +841,11 @@ impl Shell {
 
     /// Reads `path`'s git state off the engine thread (it refreshes on
     /// a directory change and after each command, without polling).
+    /// Supports both local paths and concrete `remote://<host>/<path>` keys.
     pub fn refresh_status(&self, path: String) {
-        if crate::acpd::is_remote_workspace_key(&path) {
+        if crate::acpd::is_remote_workspace_key(&path)
+            && crate::acpd::parse_remote_workspace_key(&path).is_none()
+        {
             return;
         }
         let statuses = self.statuses;
@@ -973,8 +981,16 @@ impl Shell {
         self.run_in_terminal(cwd, &line)
     }
 
-    /// A new terminal in `cwd` running `line`, typed once its shell is up.
+    /// A new terminal in `cwd` running `line`. For remote OpenSSH workspaces,
+    /// passes `line` directly to `ssh -t` so it runs cleanly once connected
+    /// without racing login latency.
     pub fn run_in_terminal(&self, cwd: String, line: &str) -> Result<(), String> {
+        if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&cwd) {
+            let remote_path = crate::remote::remote_path_from_key_path(key_path).to_owned();
+            return self
+                .open_remote_terminal_with_command(host.to_owned(), remote_path, Some(line.to_owned()))
+                .map(|_| ());
+        }
         let id = self.open_terminal(cwd)?;
         let line = format!("{line}\n");
         set_timeout(Duration::from_millis(300), move || pty_write(id, &line));
@@ -1333,8 +1349,24 @@ impl Shell {
     /// Opens an interactive OpenSSH terminal (`ssh -t`) inside `remote_path` on
     /// `host`, hosted in Rivet's local PTY daemon under `remote://<host>/<path>`.
     pub fn open_remote_terminal(&self, host: String, remote_path: String) -> Result<u64, String> {
+        self.open_remote_terminal_with_command(host, remote_path, None)
+    }
+
+    /// Opens an interactive OpenSSH terminal (`ssh -t`) inside `remote_path` on
+    /// `host`, optionally executing `run_line` before dropping into a login shell.
+    pub fn open_remote_terminal_with_command(
+        &self,
+        host: String,
+        remote_path: String,
+        run_line: Option<String>,
+    ) -> Result<u64, String> {
+        let remote_path = crate::remote::expand_remote_home(&host, &remote_path);
         let workspace_key = crate::remote::workspace_key(&host, &remote_path);
-        let ssh_args = crate::remote::ssh_terminal_args(&host, Some(&remote_path))?;
+        let ssh_args = crate::remote::ssh_terminal_args_with_command(
+            &host,
+            Some(&remote_path),
+            run_line.as_deref(),
+        )?;
         let (pty, output) = Pty::spawn_command(&workspace_key, "ssh", &ssh_args)
             .map_err(|e| format!("Could not start SSH to `{host}`: {e}"))?;
         let title = format!("ssh {host}");

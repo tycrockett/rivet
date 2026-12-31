@@ -32,6 +32,21 @@ pub struct Tab {
     pub extra: Map<String, Value>,
 }
 
+/// A saved folder tab on a remote OpenSSH machine (managed via `/tab` and `/finder`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTab {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+}
+
+impl RemoteTab {
+    pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self { name: name.into(), path: path.into(), pinned: false }
+    }
+}
+
 /// A remote machine reachable over plain OpenSSH, saved in `settings.json` under `remotes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteMachine {
@@ -40,9 +55,15 @@ pub struct RemoteMachine {
     /// Optional friendly display name shown in the Remote sidebar tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Saved workspace directories on this remote machine (e.g. `["/home/user/project"]`).
+    /// Named folder tabs saved on this remote machine (managed via `/tab` and `/finder`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<RemoteTab>,
+    /// Legacy bare-path list kept for backwards compatibility; folded into [`Self::all_tabs`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// Per-machine `/bm` bookmarks (`name -> remote path`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bookmarks: BTreeMap<String, String>,
     /// Optional override for the agent command to launch over SSH (e.g. `"claude"` or `"omp acp"`).
     #[serde(default, rename = "agentCommand", skip_serializing_if = "Option::is_none")]
     pub agent_command: Option<String>,
@@ -54,6 +75,85 @@ pub struct RemoteMachine {
 impl RemoteMachine {
     pub fn display_name(&self) -> &str {
         self.label.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&self.host)
+    }
+
+    /// Returns all saved tabs for this machine (migrating any legacy `paths` on read),
+    /// deduplicated by normalized path with pinned tabs first.
+    pub fn all_tabs(&self) -> Vec<RemoteTab> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for t in self.tabs.iter().filter(|t| t.pinned).chain(self.tabs.iter().filter(|t| !t.pinned)) {
+            let norm = normalize_tab_path(&t.path).to_owned();
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                out.push(RemoteTab { name: t.name.clone(), path: norm, pinned: t.pinned });
+            }
+        }
+        for p in &self.paths {
+            let norm = normalize_tab_path(p).to_owned();
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                let name = if norm == "~" { "Home".to_owned() } else { tab_name_for(&norm) };
+                out.push(RemoteTab::new(name, norm));
+            }
+        }
+        out
+    }
+
+    /// Normalizes legacy `paths` into `tabs` before mutating.
+    fn materialize_legacy_paths(&mut self) {
+        if self.paths.is_empty() {
+            return;
+        }
+        let legacy = std::mem::take(&mut self.paths);
+        for p in legacy {
+            let norm = normalize_tab_path(&p).to_owned();
+            if !norm.is_empty() && !self.tabs.iter().any(|t| normalize_tab_path(&t.path) == norm) {
+                let name = if norm == "~" { "Home".to_owned() } else { tab_name_for(&norm) };
+                self.tabs.push(RemoteTab::new(name, norm));
+            }
+        }
+    }
+
+    pub fn has_tab(&self, path: &str) -> bool {
+        let norm = normalize_tab_path(path);
+        self.tabs.iter().any(|t| normalize_tab_path(&t.path) == norm)
+            || self.paths.iter().any(|p| normalize_tab_path(p) == norm)
+    }
+
+    /// Adds a tab for `path` (or renames an existing one when `name` is given).
+    /// Returns `(tab, already_existed)`.
+    pub fn upsert_tab(&mut self, path: &str, name: Option<String>) -> (RemoteTab, bool) {
+        self.materialize_legacy_paths();
+        let norm = normalize_tab_path(path).to_owned();
+        if let Some(existing) = self.tabs.iter_mut().find(|t| normalize_tab_path(&t.path) == norm) {
+            if let Some(new_name) = name.filter(|s| !s.trim().is_empty()) {
+                existing.name = new_name;
+            }
+            return (existing.clone(), true);
+        }
+        let label = name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| if norm == "~" { "Home".to_owned() } else { tab_name_for(&norm) });
+        let tab = RemoteTab::new(label, norm);
+        self.tabs.push(tab.clone());
+        (tab, false)
+    }
+
+    pub fn remove_tab(&mut self, path: &str) -> bool {
+        self.materialize_legacy_paths();
+        let norm = normalize_tab_path(path);
+        let before = self.tabs.len();
+        self.tabs.retain(|t| normalize_tab_path(&t.path) != norm);
+        self.tabs.len() != before
+    }
+
+    pub fn set_tab_pinned(&mut self, path: &str, pinned: bool) -> bool {
+        self.materialize_legacy_paths();
+        let norm = normalize_tab_path(path);
+        if let Some(t) = self.tabs.iter_mut().find(|t| normalize_tab_path(&t.path) == norm) {
+            t.pinned = pinned;
+            return true;
+        }
+        false
     }
 }
 
@@ -452,5 +552,31 @@ mod tests {
         let out = serde_json::to_value(&s).unwrap();
         assert_eq!(out["pinned"][0]["acceptRemote"], Value::Bool(true));
         assert!(out["tabs"][1].get("acceptRemote").is_none());
+    }
+
+    #[test]
+    fn remote_machine_tabs_migrate_legacy_paths_and_support_pin_rename_remove() {
+        let mut m: RemoteMachine = serde_json::from_str(
+            r#"{"host":"devbox","paths":["/home/ty/alpha/","/home/ty/beta"]}"#,
+        )
+        .unwrap();
+        let initial_owned: Vec<(String, String)> = m.all_tabs().into_iter().map(|t| (t.name, t.path)).collect();
+        assert_eq!(
+            initial_owned,
+            vec![
+                ("alpha".to_owned(), "/home/ty/alpha".to_owned()),
+                ("beta".to_owned(), "/home/ty/beta".to_owned()),
+            ]
+        );
+        assert!(m.has_tab("/home/ty/alpha"));
+        let (renamed, existed) = m.upsert_tab("/home/ty/alpha", Some("Alpha App".into()));
+        assert!(existed);
+        assert_eq!(renamed.name, "Alpha App");
+        assert!(m.paths.is_empty());
+        assert!(m.set_tab_pinned("/home/ty/beta", true));
+        let ordered: Vec<(String, bool)> = m.all_tabs().into_iter().map(|t| (t.name, t.pinned)).collect();
+        assert_eq!(ordered, vec![("beta".to_owned(), true), ("Alpha App".to_owned(), false)]);
+        assert!(m.remove_tab("/home/ty/beta"));
+        assert!(!m.has_tab("/home/ty/beta"));
     }
 }

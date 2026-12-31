@@ -17,10 +17,87 @@ type Result = std::result::Result<(), String>;
 
 /// `tab`, `tab --name <n> [--path <p>]`, `tab rm`, `tab group <name>`,
 /// `tab group --name <new>`, `tab add <group>`, `tab ungroup`.
+/// When viewing a remote OpenSSH machine, manages that machine's saved folder tabs.
 pub fn tab(ctx: &Ctx) -> Result {
     let shell = ctx.shell;
     let s = &ctx.settings;
     let dir = &ctx.directory;
+    if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(dir) {
+        let remote_path = crate::remote::expand_remote_home(host, crate::remote::remote_path_from_key_path(key_path));
+        match ctx.args.first().map(String::as_str) {
+            Some("group" | "add" | "ungroup" | "session") => {
+                ctx.add_error("tabGroup", "Tab groups are only available for local workspaces");
+                return Ok(());
+            }
+            Some("rm") => {
+                let removed = crate::remote::try_remote_state()
+                    .map(|rs| rs.remove_tab(shell, host, &remote_path))
+                    .unwrap_or_else(|| {
+                        let mut ok = false;
+                        shell.update_settings(|cfg| {
+                            let mut remotes = cfg.remotes();
+                            if let Some(m) = remotes.iter_mut().find(|m| m.host == host) {
+                                ok = m.remove_tab(&remote_path);
+                            }
+                            cfg.set_remotes(remotes);
+                        });
+                        ok
+                    });
+                if removed {
+                    ctx.add("tabRm", format!("Removed {remote_path} from {host} tabs"));
+                } else {
+                    ctx.add("tabRm", format!("{remote_path} is not in {host} tabs"));
+                }
+                return Ok(());
+            }
+            _ => {
+                let new_name = ctx.flag_value("--name").map(str::to_owned);
+                let path_flag = ctx
+                    .flag_value("--path")
+                    .map(|p| crate::remote::expand_remote_home(host, p));
+                let target = path_flag.clone().unwrap_or_else(|| remote_path.clone());
+                let existed_before = s
+                    .remotes()
+                    .into_iter()
+                    .find(|m| m.host == host)
+                    .is_some_and(|m| m.has_tab(&target));
+                if path_flag.is_some() && (!existed_before || new_name.is_none()) {
+                    let message = if existed_before {
+                        "Usage: tab --name <name> --path <tab path>".to_owned()
+                    } else {
+                        format!("No remote tab at {target}")
+                    };
+                    ctx.add_error("tabRename", message);
+                    return Ok(());
+                }
+                let mut result: Option<(crate::settings::RemoteTab, bool)> = None;
+                shell.update_settings(|cfg| {
+                    let mut remotes = cfg.remotes();
+                    if let Some(m) = remotes.iter_mut().find(|m| m.host == host) {
+                        result = Some(m.upsert_tab(&target, new_name.clone()));
+                    }
+                    cfg.set_remotes(remotes);
+                });
+                match result {
+                    Some((saved, true)) if new_name.is_some() => {
+                        ctx.add("tabRename", format!("Renamed tab to {}", saved.name));
+                    }
+                    Some((_, true)) => {
+                        ctx.add("tabExists", format!("{target} is already in {host} tabs"));
+                    }
+                    Some((saved, false)) => {
+                        let key = crate::remote::workspace_key(host, &saved.path);
+                        shell.refresh_status(key);
+                        ctx.add("tabAdd", format!("Added {} to {host} tabs", saved.name));
+                    }
+                    None => {
+                        ctx.add_error("tabAdd", format!("Remote machine `{host}` is not configured"));
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
     let rest = |from: usize| ctx.args.get(from..).unwrap_or_default().join(" ").trim().to_owned();
     match ctx.args.first().map(String::as_str) {
         Some("group") => {
@@ -129,6 +206,49 @@ pub fn tab(ctx: &Ctx) -> Result {
 pub fn bookmark(ctx: &Ctx) -> Result {
     let shell = ctx.shell;
     let name = ctx.args.get(1).cloned();
+    if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&ctx.directory) {
+        let remote_path = crate::remote::expand_remote_home(host, crate::remote::remote_path_from_key_path(key_path));
+        return match ctx.args.first().map(String::as_str) {
+            None | Some("go") => Err("Rivet has no bookmark view".into()),
+            Some("add") => {
+                let name = name.ok_or("No bookmark name provided")?;
+                shell.update_settings(|s| {
+                    let mut remotes = s.remotes();
+                    if let Some(m) = remotes.iter_mut().find(|m| m.host == host) {
+                        m.bookmarks.insert(name.clone(), remote_path.clone());
+                    }
+                    s.set_remotes(remotes);
+                });
+                ctx.add("bookmarkAdd", format!("Bookmark {name} set to {host}:{remote_path}"));
+                Ok(())
+            }
+            Some("list") => {
+                let items: Vec<(String, String)> = ctx
+                    .settings
+                    .remotes()
+                    .into_iter()
+                    .find(|m| m.host == host)
+                    .map(|m| m.bookmarks.into_iter().collect())
+                    .unwrap_or_default();
+                let list = items.iter().map(|(k, v)| format!("{k}  {v}")).collect::<Vec<_>>();
+                ctx.add_rich("bookmarkList", list.join("\n"), super::rich::Rich::Bookmarks { items });
+                Ok(())
+            }
+            Some("rm") => {
+                let name = name.ok_or("No bookmark name provided")?;
+                shell.update_settings(|s| {
+                    let mut remotes = s.remotes();
+                    if let Some(m) = remotes.iter_mut().find(|m| m.host == host) {
+                        m.bookmarks.remove(&name);
+                    }
+                    s.set_remotes(remotes);
+                });
+                ctx.add("bookmarkRemove", format!("Removed bookmark {name}"));
+                Ok(())
+            }
+            Some(_) => Err("Invalid command".into()),
+        };
+    }
     match ctx.args.first().map(String::as_str) {
         None | Some("go") => Err("Rivet has no bookmark view".into()),
         Some("add") => {
@@ -184,6 +304,10 @@ pub fn help(ctx: &Ctx) -> Result {
 /// branch when it is clean; `--since <hash>` (`-s`) pins `<hash>..HEAD`,
 /// `--commit <hash>` (`-c`) one commit.
 pub fn diff(ctx: &Ctx) -> Result {
+    if crate::acpd::is_remote_workspace_key(&ctx.directory) {
+        ctx.add_error("changesError", "Changes view is not yet available on remote workspaces — try /status or /git diff");
+        return Ok(());
+    }
     let value = |names: [&str; 2]| names.iter().find_map(|n| ctx.flag_value(n)).filter(|v| !v.starts_with('-'));
     let spec = if let Some(since) = value(["--since", "-s"]) {
         Some(format!("{since}..HEAD"))
@@ -228,6 +352,9 @@ pub fn terminal(ctx: &Ctx) -> Result {
             .into_iter()
             .filter_map(|t| {
                 let mut reasons = Vec::new();
+                if crate::acpd::is_remote_workspace_key(&t.cwd) {
+                    return None;
+                }
                 if !Path::new(&t.cwd).is_dir() {
                     reasons.push("cwd-missing");
                 }
@@ -285,6 +412,10 @@ pub async fn mkdir(ctx: &Ctx) -> Result {
 
 /// `cd` alone goes home; `cd <dir>` is relative unless `--absolute`.
 pub async fn cd(ctx: &Ctx) -> Result {
+    if crate::acpd::parse_remote_workspace_key(&ctx.directory).is_some() {
+        let arg = ctx.args.first().cloned().unwrap_or_else(|| "~".to_owned());
+        return change_directory(ctx, &arg).await;
+    }
     let Some(arg) = ctx.args.first().cloned() else {
         let home = ctx.settings.home.clone();
         ctx.set_directory(home.clone());
@@ -298,8 +429,29 @@ pub async fn up(ctx: &Ctx) -> Result {
 }
 
 /// `changeDirectory`: `..` drops the last segment; anything else must be
-/// an existing directory.
+/// an existing directory (locally or on the active OpenSSH remote host).
 async fn change_directory(ctx: &Ctx, arg: &str) -> Result {
+    if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&ctx.directory) {
+        let cur = crate::remote::expand_remote_home(host, crate::remote::remote_path_from_key_path(key_path));
+        let candidate = if arg == ".." {
+            let trimmed = cur.trim_end_matches('/');
+            match trimmed.rsplit_once('/') {
+                Some(("", _)) | None => "/".to_owned(),
+                Some((parent, _)) => parent.to_owned(),
+            }
+        } else if ctx.flag(&["--absolute"]) || arg.starts_with('/') || arg == "~" || arg.starts_with("~/") {
+            arg.to_owned()
+        } else if cur == "/" {
+            format!("/{arg}")
+        } else {
+            format!("{}/{arg}", cur.trim_end_matches('/'))
+        };
+        let host_owned = host.to_owned();
+        let resolved = git::off_thread(move || crate::remote::resolve_remote_dir(&host_owned, &candidate)).await?;
+        let key = crate::remote::workspace_key(host, &resolved);
+        ctx.set_directory(key.clone());
+        return listing(ctx, key).await;
+    }
     let path = if arg == ".." {
         ctx.directory.rsplit_once('/').map_or_else(String::new, |(p, _)| p.to_owned())
     } else if ctx.flag(&["--absolute"]) {

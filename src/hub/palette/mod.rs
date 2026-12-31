@@ -313,7 +313,19 @@ impl Env {
                 if want.is_empty() {
                     return Plan::sends("opens the finder", open);
                 }
-                let marks = self.shell.settings.with_untracked(|s| s.bookmarks.clone());
+                let current_dir = self.shell.directory_untracked();
+                let marks = if let Some((host, _)) = crate::acpd::parse_remote_workspace_key(&current_dir) {
+                    let host = host.to_owned();
+                    self.shell.settings.with_untracked(|s| {
+                        s.remotes()
+                            .into_iter()
+                            .find(|m| m.host == host)
+                            .map(|m| m.bookmarks)
+                            .unwrap_or_default()
+                    })
+                } else {
+                    self.shell.settings.with_untracked(|s| s.bookmarks.clone())
+                };
                 let names: Vec<String> = {
                     let mut n: Vec<String> = marks.keys().cloned().collect();
                     n.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b)));
@@ -347,9 +359,27 @@ impl Env {
             }
             if commands::canonical(word) == "rivet" {
                 let parsed = commands::parse(rest);
-                let spec = self.shell.settings.with_untracked(|s| crate::acp::parse_command_with_settings(&parsed.args, s));
+                let current_dir = self.shell.directory_untracked();
+                let say = if let Some((host, _)) = crate::acpd::parse_remote_workspace_key(&current_dir) {
+                    let spec = if parsed.args.is_empty() {
+                        self.shell.remote_agent_spec(host)
+                    } else if parsed.args.len() == 1 {
+                        crate::remote::remote_command_spec_for_agent(&parsed.args[0])
+                    } else {
+                        crate::acp::CommandSpec {
+                            program: parsed.args[0].clone(),
+                            args: parsed.args[1..].to_vec(),
+                            label: crate::acp::harness_key(&parsed.args[0]),
+                            display: parsed.args.join(" "),
+                        }
+                    };
+                    format!("opens {} on {host}", spec.display)
+                } else {
+                    let spec = self.shell.settings.with_untracked(|s| crate::acp::parse_command_with_settings(&parsed.args, s));
+                    format!("opens {}", spec.display)
+                };
                 let rest = rest.to_owned();
-                return Plan::sends(format!("opens {}", spec.display), move || env.run_or_close(rest.clone())).echoed();
+                return Plan::sends(say, move || env.run_or_close(rest.clone())).echoed();
             }
             if self.registry.iter().any(|r| r == word) {
                 let rest = rest.to_owned();
@@ -566,7 +596,10 @@ fn frame(hub: Hub, open: PaletteOpen) -> AnyElement {
             return;
         }
         listing.set(true);
-        let dir = shell.settings.with_untracked(|s| s.directory.clone());
+        let dir = shell.directory_untracked();
+        if crate::acpd::is_remote_workspace_key(&dir) {
+            return;
+        }
         spawn(async move {
             let listed = crate::git::off_thread(move || crate::files::list(&dir)).await;
             files.set(Rc::new(listed));

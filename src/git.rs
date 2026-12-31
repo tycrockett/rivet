@@ -33,6 +33,11 @@ fn output(mut cmd: Command, cwd: &str) -> Result<String> {
 }
 
 pub fn git<S: AsRef<str>>(args: &[S], cwd: &str) -> Result<String> {
+    if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(cwd) {
+        let remote_cwd = crate::remote::remote_path_from_key_path(key_path);
+        let arg_refs: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+        return crate::remote::ssh_run_git(host, remote_cwd, &arg_refs);
+    }
     let mut cmd = Command::new("git");
     cmd.args(args.iter().map(AsRef::as_ref));
     output(cmd, cwd)
@@ -42,6 +47,10 @@ pub fn git<S: AsRef<str>>(args: &[S], cwd: &str) -> Result<String> {
 /// commands.
 pub fn shell(cmd: &str, args: &[String], cwd: &str) -> Result<String> {
     let line = std::iter::once(cmd.to_owned()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
+    if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(cwd) {
+        let remote_cwd = crate::remote::remote_path_from_key_path(key_path);
+        return crate::remote::ssh_run_shell(host, remote_cwd, &line);
+    }
     let mut c = Command::new("/bin/sh");
     c.arg("-c").arg(line);
     output(c, cwd)

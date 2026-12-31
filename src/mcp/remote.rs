@@ -193,7 +193,9 @@ async fn add_remote_machine(shell: Shell, args: &Value) -> ToolResult {
             let machine = RemoteMachine {
                 host: host.clone(),
                 label: label.clone(),
+                tabs: Vec::new(),
                 paths: paths.clone().unwrap_or_default(),
+                bookmarks: std::collections::BTreeMap::new(),
                 agent_command: agent_command.clone(),
                 remote_bin: None,
             };

@@ -75,7 +75,16 @@ pub(super) fn plan(shell: Shell, t: &str, nav: impl Fn(Vec<String>) -> Rc<dyn Fn
         let go = nav(cmds);
         Plan::sends(say, move || go())
     };
-    let home = shell.settings.with_untracked(|s| s.home.clone());
+    let current_dir = shell.directory_untracked();
+    let remote_host = crate::acpd::parse_remote_workspace_key(&current_dir).map(|(h, _)| h.to_owned());
+    let home = if let Some(ref host) = remote_host {
+        crate::remote::try_remote_state()
+            .and_then(|rs| rs.host_info_of(host))
+            .map(|i| i.home)
+            .unwrap_or_else(|| "~".to_owned())
+    } else {
+        shell.settings.with_untracked(|s| s.home.clone())
+    };
     if t == ".." {
         return sends("goes up a folder".into(), vec!["..".into()]);
     }
@@ -107,7 +116,16 @@ pub(super) fn plan(shell: Shell, t: &str, nav: impl Fn(Vec<String>) -> Rc<dyn Fn
             let say = format!("{} {name}", if sub == "add" { "bookmarks this folder as" } else { "removes bookmark" });
             return sends(say, vec![format!("bm {sub} {}", json(name))]);
         }
-        let path = shell.settings.with_untracked(|s| s.bookmarks.get(name).cloned());
+        let path = if let Some(ref host) = remote_host {
+            shell.settings.with_untracked(|s| {
+                s.remotes()
+                    .into_iter()
+                    .find(|m| &m.host == host)
+                    .and_then(|m| m.bookmarks.get(name).cloned())
+            })
+        } else {
+            shell.settings.with_untracked(|s| s.bookmarks.get(name).cloned())
+        };
         let Some(path) = path else {
             return Plan::says(format!("no bookmark {name}"));
         };
@@ -117,8 +135,9 @@ pub(super) fn plan(shell: Shell, t: &str, nav: impl Fn(Vec<String>) -> Rc<dyn Fn
     if to == "cd" {
         return sends("goes home".into(), vec!["cd".into()]);
     }
-    if let (Some(rest), false) = (to.strip_prefix("~/"), home.is_empty()) {
-        return sends(format!("goes to {to}"), vec![format!("cd {} --absolute", json(&format!("{home}/{rest}")))]);
+    if let Some(rest) = to.strip_prefix("~/") {
+        let target = if home.starts_with('/') { format!("{}/{rest}", home.trim_end_matches('/')) } else { to.to_owned() };
+        return sends(format!("goes to {to}"), vec![format!("cd {} --absolute", json(&target))]);
     }
     if to.starts_with('/') {
         return sends(format!("goes to {to}"), vec![format!("cd {} --absolute", json(to))]);

@@ -119,12 +119,13 @@ pub fn terminals() -> impl IntoElement {
         current(shell);
         layer.measure();
     });
-    // A local workspace with no tabs keeps the palette open, to go somewhere or
-    // start something: closing it opens it again. Remote workspaces show their
-    // own empty-state launcher instead.
+    // Any concrete workspace (local or remote folder) with no tabs keeps the
+    // palette open, to run `/finder`, `/r`, `/term`, or shell commands.
     effect(move || {
-        let is_remote = crate::acpd::is_remote_workspace_key(&shell.directory());
-        if !is_remote && layout.with(Vec::is_empty) && hub.palette.with(Option::is_none) {
+        let dir = shell.directory();
+        let is_empty_remote_placeholder =
+            crate::acpd::is_remote_workspace_key(&dir) && crate::acpd::parse_remote_workspace_key(&dir).is_none();
+        if !is_empty_remote_placeholder && layout.with(Vec::is_empty) && hub.palette.with(Option::is_none) {
             untracked(|| hub.toggle_palette());
         }
     });
@@ -167,122 +168,14 @@ pub fn terminals() -> impl IntoElement {
                         .child(column(shell, hub, id, joins, bar, layer))
                 })),
         )
-        // A workspace with no tabs shows nothing here (for local, the palette stays
-        // open beside it; for remote, show a clean empty-state ACP launcher).
+        // A workspace with no tabs keeps the palette open beside an empty canvas
+        // (both local and remote); only the no-machines placeholder shows a hint.
         .child(when(move || layout.with(Vec::is_empty), move || {
             dynamic(move || {
                 let dir = shell.directory();
-                if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&dir) {
-                    let host = host.to_owned();
-                    let remote_path = crate::remote::remote_path_from_key_path(key_path).to_owned();
-                    let host_for_term = host.clone();
-                    let path_for_term = remote_path.clone();
-                    let host_for_agent = host.clone();
-                    let path_for_agent = remote_path.clone();
-                    let tab_name = if remote_path == "~" {
-                        "Home".to_owned()
-                    } else {
-                        crate::settings::tab_name_for(&remote_path)
-                    };
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .window_drag(true)
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            view()
-                                .p_6()
-                                .rounded(px(12.0))
-                                .bg(move || color(theme::current().vars.bg_surface))
-                                .gap_3()
-                                .items_center()
-                                .max_w(px(440.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            text(host.clone())
-                                                .px_2()
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .bg(move || color(theme::current().vars.accent).opacity(0.18))
-                                                .text_color(move || color(theme::current().vars.accent)),
-                                        )
-                                        .child(
-                                            text(tab_name.clone())
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || color(theme::current().vars.fg)),
-                                        ),
-                                )
-                                .child(
-                                    text(remote_path.clone())
-                                        .text_xs()
-                                        .font_family("Menlo")
-                                        .text_color(move || color(theme::current().vars.fg_muted)),
-                                )
-                                .child(
-                                    text("Open an interactive OpenSSH terminal or launch a coding agent directly over SSH.")
-                                        .text_xs()
-                                        .text_center()
-                                        .text_color(move || color(theme::current().vars.fg_muted)),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .px_3()
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(move || color(theme::current().vars.accent))
-                                                .hover(move |s| s.opacity(0.9))
-                                                .on_press(move || {
-                                                    let _ = shell.open_remote_terminal(
-                                                        host_for_term.clone(),
-                                                        path_for_term.clone(),
-                                                    );
-                                                })
-                                                .child(
-                                                    text(">_ SSH Terminal")
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || color(theme::current().xterm.background)),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
-                                                .px_3()
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(Hsla::from(rgb(0xffffff)).opacity(0.08))
-                                                .hover(|s| s.bg(Hsla::from(rgb(0xffffff)).opacity(0.14)))
-                                                .on_press(move || {
-                                                    let spec = shell.remote_agent_spec(&host_for_agent);
-                                                    shell.open_remote_agent(
-                                                        host_for_agent.clone(),
-                                                        path_for_agent.clone(),
-                                                        spec,
-                                                    );
-                                                })
-                                                .child(
-                                                    text("+ New Agent Session")
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || color(theme::current().vars.fg)),
-                                                ),
-                                        ),
-                                ),
-                        )
-                        .into_element()
-                } else if crate::acpd::is_remote_workspace_key(&dir) {
+                let is_empty_remote_placeholder = crate::acpd::is_remote_workspace_key(&dir)
+                    && crate::acpd::parse_remote_workspace_key(&dir).is_none();
+                if is_empty_remote_placeholder {
                     view()
                         .absolute()
                         .inset_0()
@@ -304,7 +197,7 @@ pub fn terminals() -> impl IntoElement {
                                         .text_color(move || color(theme::current().vars.fg)),
                                 )
                                 .child(
-                                    text("Add an OpenSSH host in the Remote sidebar to open remote terminals and coding agents.")
+                                    text("Add an OpenSSH host in the Remote sidebar, then use the command palette (/finder, /tab, /r, /term) just like local workspaces.")
                                         .text_xs()
                                         .text_center()
                                         .text_color(move || color(theme::current().vars.fg_muted)),

@@ -394,7 +394,6 @@ pub fn sidebar() -> impl IntoElement {
         let refreshed = remote_refreshed_once.clone();
         move || {
             active_tab.set(SidebarTab::Remote);
-            hub.palette.set(None);
             if let Some(remote) = crate::remote::try_remote_state() {
                 remote.enter_remote_view(shell);
                 if !refreshed.replace(true) {
@@ -1078,7 +1077,7 @@ fn subtext(shell: Shell, tab: &Tab, indent: f32) -> impl IntoElement {
 
 /// A branch as a head that may be cut and a tail kept whole (`splitBranch`):
 /// from the last `-` or `/` when what follows is 3–16 characters.
-fn split_branch(b: &str) -> (String, String) {
+pub(crate) fn split_branch(b: &str) -> (String, String) {
     match b.rfind(['-', '/']).filter(|i| *i > 0) {
         Some(i) if (3..=16).contains(&b[i..].chars().count()) => (b[..i].to_owned(), b[i..].to_owned()),
         _ => (b.to_owned(), String::new()),
@@ -1115,7 +1114,7 @@ pub(crate) fn format_age(ms: u64) -> String {
 /// The dot left of the name (`BranchStatusIndicator`): red on a conflict,
 /// green with a remote, amber without; filled when clean, a ring when
 /// dirty; none outside git.
-fn status_dot(shell: Shell, path: String) -> impl IntoElement {
+pub(crate) fn status_dot(shell: Shell, path: String) -> impl IntoElement {
     let status = move || shell.statuses.with(|m| m.get(&path).cloned());
     let color = {
         let status = status.clone();

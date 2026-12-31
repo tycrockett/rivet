@@ -1182,6 +1182,27 @@ pub fn choice_card(hub: Hub, entry: &HubEntry) -> AnyElement {
     c.into_element()
 }
 
+fn format_finder_dir(dir: &str) -> String {
+    if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(dir) {
+        let p = crate::remote::remote_path_from_key_path(key_path);
+        let short = shorten_remote_home(p);
+        return format!("{host} · {short}");
+    }
+    tilde(dir)
+}
+
+fn shorten_remote_home(path: &str) -> String {
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if let Some(slash) = rest.find('/') {
+                return format!("~{}", &rest[slash..]);
+            }
+            return "~".to_owned();
+        }
+    }
+    path.to_owned()
+}
+
 /// A closed finder in the thread; an open one sits on the input
 /// ([`finder_panel`]).
 pub fn finder_card(shell: Shell) -> AnyElement {
@@ -1194,21 +1215,65 @@ pub fn finder_card(shell: Shell) -> AnyElement {
                 .px_3()
                 .py(px(10.0))
                 .child(chip("▸", "finder closed", rgb(FG)))
-                .child(text(move || shell.settings.with(|s| tilde(&s.directory))).flex_1().min_w(px(0.0)).number_of_lines(1).text_size(px(11.0)).text_color(muted())),
+                .child(text(move || format_finder_dir(&shell.directory())).flex_1().min_w(px(0.0)).number_of_lines(1).text_size(px(11.0)).text_color(muted())),
         )
         .into_element()
 }
 
 /// The open finder, joined to the top of the input: the folders of the
-/// current directory, filtered by `query` (what the input says), and the
-/// bookmarks; a click goes there. Made again for each `n`, so a bump
-/// re-reads them.
+/// current directory (local or remote OpenSSH), filtered by `query` (what
+/// the input says), and the bookmarks; a click goes there. Made again for
+/// each `n`, so a bump re-reads them.
 pub fn finder_panel(shell: Shell, query: Memo<String>, folders: Signal<Vec<String>>, go: Rc<dyn Fn(Vec<String>)>) -> AnyElement {
-    let dir_of = move || shell.settings.with(|s| s.directory.clone());
-    effect(move || {
-        let dir = dir_of();
-        if !dir.is_empty() {
-            folders.set(read_folders(&dir));
+    let dir_of = move || shell.directory();
+    let loading = signal(false);
+    let load_err = signal(None::<String>);
+    let req_gen = Rc::new(std::cell::Cell::new(0u64));
+    effect({
+        let req_gen = req_gen.clone();
+        move || {
+            let dir = dir_of();
+            let g = req_gen.get().wrapping_add(1);
+            req_gen.set(g);
+            if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&dir) {
+                let host = host.to_owned();
+                let remote_path = crate::remote::expand_remote_home(
+                    &host,
+                    crate::remote::remote_path_from_key_path(key_path),
+                );
+                loading.set(true);
+                load_err.set(None);
+                folders.set(Vec::new());
+                let req_gen = req_gen.clone();
+                spawn(async move {
+                    let res = crate::git::off_thread(move || {
+                        crate::remote::list_remote_folders(&host, &remote_path)
+                    })
+                    .await;
+                    if req_gen.get() != g {
+                        return;
+                    }
+                    loading.set(false);
+                    match res {
+                        Ok(list) => {
+                            load_err.set(None);
+                            folders.set(list);
+                        }
+                        Err(e) => {
+                            load_err.set(Some(e));
+                            folders.set(Vec::new());
+                        }
+                    }
+                });
+            } else if !dir.is_empty() && !crate::acpd::is_remote_workspace_key(&dir) {
+                loading.set(false);
+                load_err.set(None);
+                folders.set(read_folders(&dir));
+            } else {
+                loading.set(false);
+                load_err.set(None);
+                folders.set(Vec::new());
+            }
         }
     });
     let row = {
@@ -1249,7 +1314,19 @@ pub fn finder_panel(shell: Shell, query: Memo<String>, folders: Signal<Vec<Strin
                 )
         }
     };
-    let marks: Vec<(String, String)> = shell.settings.with_untracked(|s| s.bookmarks.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    let initial_dir = shell.directory_untracked();
+    let marks: Vec<(String, String)> = if let Some((host, _)) = crate::acpd::parse_remote_workspace_key(&initial_dir) {
+        let host = host.to_owned();
+        shell.settings.with_untracked(|s| {
+            s.remotes()
+                .into_iter()
+                .find(|m| m.host == host)
+                .map(|m| m.bookmarks.into_iter().collect())
+                .unwrap_or_default()
+        })
+    } else {
+        shell.settings.with_untracked(|s| s.bookmarks.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    };
     let shown = move || finder_matches(&folders.get(), &query.get());
     let mut c = view()
         .border_b_1()
@@ -1263,7 +1340,7 @@ pub fn finder_panel(shell: Shell, query: Memo<String>, folders: Signal<Vec<Strin
                 .px_2()
                 .pb(px(6.0))
                 .child(chip("▸", "finder", rgb(FINDER_TONE)).flex_shrink(0.0))
-                .child(text(move || tilde(&dir_of())).flex_1().min_w(px(0.0)).number_of_lines(1).text_size(px(11.0)).text_color(muted())),
+                .child(text(move || format_finder_dir(&dir_of())).flex_1().min_w(px(0.0)).number_of_lines(1).text_size(px(11.0)).text_color(muted())),
         )
         .child(
             scroll().max_h(px(200.0)).child(
@@ -1271,8 +1348,14 @@ pub fn finder_panel(shell: Shell, query: Memo<String>, folders: Signal<Vec<Strin
                     .child(when(move || shown().is_empty(), move || {
                         view().px_2().py(px(6.0)).child(
                             text(move || {
-                                let q = query.get();
-                                if q.is_empty() { "no folders".to_owned() } else { format!("no folders match {q}") }
+                                if loading.get() {
+                                    "loading folders…".to_owned()
+                                } else if let Some(err) = load_err.get() {
+                                    err
+                                } else {
+                                    let q = query.get();
+                                    if q.is_empty() { "no folders".to_owned() } else { format!("no folders match {q}") }
+                                }
                             })
                             .text_size(px(11.0))
                             .text_color(faint()),
@@ -1289,10 +1372,12 @@ pub fn finder_panel(shell: Shell, query: Memo<String>, folders: Signal<Vec<Strin
             ),
         );
     if !marks.is_empty() {
+        let is_remote = crate::acpd::is_remote_workspace_key(&initial_dir);
         let mut list = view();
         for (name, path) in marks {
             let cd = format!("cd {} --absolute", serde_json::to_string(&path).unwrap_or_default());
-            list = list.child(row(name, cd, Some(tilde(&path)), "🔖"));
+            let hint = if is_remote { shorten_remote_home(&path) } else { tilde(&path) };
+            list = list.child(row(name, cd, Some(hint), "🔖"));
         }
         c = c.child(scroll().max_h(px(120.0)).mt_1().pt_1().border_t_1().border_color(line()).child(list));
     }
