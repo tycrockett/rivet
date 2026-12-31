@@ -801,9 +801,13 @@ pub enum MachineStatus {
 pub struct RemoteState {
     pub statuses: Signal<HashMap<String, MachineStatus>>,
     pub ssh_suggestions: Signal<Vec<String>>,
-    /// Synthetic workspace key (`remote://<host>/<path>`) when a remote workspace is active,
-    /// or `None` when viewing a local workspace. Never persisted into `settings.json`.
+    /// Synthetic workspace key (`remote://<host>/<path>`, or `"remote://"` when
+    /// viewing the Remote tab with no machines configured yet), or `None` when
+    /// viewing a local workspace. Never persisted into `settings.json`.
     pub active_remote: Signal<Option<String>>,
+    /// Most recently viewed concrete remote workspace key (`remote://<host>/<path>`)
+    /// so toggling Local ↔ Remote restores your place.
+    pub last_remote: Signal<Option<String>>,
 }
 
 thread_local! {
@@ -818,6 +822,7 @@ pub fn provide() -> RemoteState {
         statuses: signal(HashMap::new()),
         ssh_suggestions: signal(Vec::new()),
         active_remote: signal(None),
+        last_remote: signal(None),
     };
     REMOTE_STATE.with(|slot| slot.set(Some(state)));
     provide_context(state);
@@ -879,6 +884,11 @@ impl RemoteState {
         let probe_host = host.clone();
         spawn(async move {
             let res = git::off_thread(move || probe_ssh_host(&probe_host)).await;
+            let resolved_home = res
+                .as_ref()
+                .ok()
+                .map(|i| i.home.clone())
+                .filter(|h| h.starts_with('/'));
             self.statuses.update(|m| match res {
                 Ok(info) => {
                     m.insert(host.clone(), MachineStatus::Online(info));
@@ -887,7 +897,45 @@ impl RemoteState {
                     m.insert(host.clone(), MachineStatus::Error(e));
                 }
             });
+            // If the user already selected this host's placeholder `~` workspace before
+            // the probe resolved its absolute `$HOME`, upgrade the key seamlessly so
+            // the Home card stays highlighted and ACP receives an absolute path.
+            if let Some(home) = resolved_home {
+                let tilde_key = workspace_key(&host, "~");
+                let abs_key = workspace_key(&host, &home);
+                if self.active_remote.with_untracked(|r| r.as_deref() == Some(tilde_key.as_str())) {
+                    self.active_remote.set(Some(abs_key.clone()));
+                }
+                if self.last_remote.with_untracked(|r| r.as_deref() == Some(tilde_key.as_str())) {
+                    self.last_remote.set(Some(abs_key));
+                }
+            }
         });
+    }
+
+    /// Switches the main view into Remote mode: restores the last viewed remote
+    /// workspace (if that host still exists), else selects the first configured
+    /// machine's Home folder, else shows the empty Remote placeholder.
+    pub fn enter_remote_view(self, shell: Shell) {
+        let machines = shell.settings.with_untracked(|s| s.remotes());
+        let remembered = self.last_remote.with_untracked(|r| r.clone()).filter(|key| {
+            crate::acpd::parse_remote_workspace_key(key)
+                .is_some_and(|(h, _)| machines.iter().any(|m| m.host == h))
+        });
+        let next = if let Some(key) = remembered {
+            key
+        } else if let Some(first) = machines.first() {
+            let home = self
+                .host_info_of(&first.host)
+                .map(|i| i.home)
+                .unwrap_or_else(|| "~".to_owned());
+            let key = workspace_key(&first.host, &home);
+            self.last_remote.set(Some(key.clone()));
+            key
+        } else {
+            crate::acpd::REMOTE_WORKSPACE_PREFIX.to_owned()
+        };
+        self.active_remote.set(Some(next));
     }
 
     pub fn refresh_all(self, shell: Shell) {
@@ -933,6 +981,15 @@ impl RemoteState {
             s.set_remotes(remotes);
         });
         if let Some(machine) = saved_machine {
+            // If currently on the empty Remote placeholder, select the new machine's Home.
+            if self
+                .active_remote
+                .with_untracked(|r| r.as_deref() == Some(crate::acpd::REMOTE_WORKSPACE_PREFIX))
+            {
+                let key = workspace_key(&machine.host, "~");
+                self.last_remote.set(Some(key.clone()));
+                self.active_remote.set(Some(key));
+            }
             self.refresh_machine(machine);
         }
         Ok(())
@@ -979,13 +1036,21 @@ impl RemoteState {
         self.statuses.update(|m| {
             m.remove(host);
         });
-        // If currently viewing a workspace on the removed host, return to local.
+        if self.last_remote.with_untracked(|r| {
+            r.as_deref()
+                .and_then(crate::acpd::parse_remote_workspace_key)
+                .is_some_and(|(h, _)| h == host)
+        }) {
+            self.last_remote.set(None);
+        }
+        // If currently viewing a workspace on the removed host, move to the next
+        // remaining machine (or empty remote view) rather than showing a dead host.
         if self.active_remote.with_untracked(|r| {
             r.as_deref()
                 .and_then(crate::acpd::parse_remote_workspace_key)
                 .is_some_and(|(h, _)| h == host)
         }) {
-            self.active_remote.set(None);
+            self.enter_remote_view(shell);
         }
     }
 

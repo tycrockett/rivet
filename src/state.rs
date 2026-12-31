@@ -794,6 +794,9 @@ impl Shell {
 
     pub fn select_remote_workspace(&self, workspace_key: String) {
         if let Some(remote) = crate::remote::try_remote_state() {
+            if crate::acpd::parse_remote_workspace_key(&workspace_key).is_some() {
+                remote.last_remote.set(Some(workspace_key.clone()));
+            }
             remote.active_remote.set(Some(workspace_key));
         }
     }

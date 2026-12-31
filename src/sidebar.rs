@@ -386,12 +386,18 @@ pub fn sidebar() -> impl IntoElement {
     let hub = hub::hub();
     let active_tab = signal(SidebarTab::Local);
     let remote_refreshed_once = std::rc::Rc::new(std::cell::Cell::new(false));
+    let switch_to_local = move || {
+        active_tab.set(SidebarTab::Local);
+        shell.clear_remote_workspace();
+    };
     let switch_to_remote = {
         let refreshed = remote_refreshed_once.clone();
         move || {
             active_tab.set(SidebarTab::Remote);
-            if !refreshed.replace(true) {
-                if let Some(remote) = crate::remote::try_remote_state() {
+            hub.palette.set(None);
+            if let Some(remote) = crate::remote::try_remote_state() {
+                remote.enter_remote_view(shell);
+                if !refreshed.replace(true) {
                     remote.refresh_all(shell);
                 }
             }
@@ -416,7 +422,7 @@ pub fn sidebar() -> impl IntoElement {
                 .pl(move || px(nsh_core::element::desktop::title_bar().left.0 + 8.0))
                 .pr_2()
                 .child(view().flex_1().flex_row().items_center().child(cycle_dots(shell)))
-                .child(sidebar_tab_bar(active_tab, switch_to_remote)),
+                .child(sidebar_tab_bar(active_tab, switch_to_local, switch_to_remote)),
         )
         // The list.
         .child({
@@ -444,6 +450,7 @@ pub fn sidebar() -> impl IntoElement {
 
 fn sidebar_tab_bar(
     active_tab: Signal<SidebarTab>,
+    on_local: impl Fn() + Clone + 'static,
     on_remote: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
     use nsh_core::element::ImageSrc;
@@ -516,7 +523,7 @@ fn sidebar_tab_bar(
             crate::icons::LAPTOP_SVG,
             "Local workspaces",
             SidebarTab::Local,
-            Box::new(move || active_tab.set(SidebarTab::Local)),
+            Box::new(on_local),
         ))
         .child(tab_btn(
             crate::icons::SERVER_SVG,
@@ -1737,6 +1744,9 @@ fn footer(shell: Shell) -> impl IntoElement {
                 if let Some((host, key_path)) = crate::acpd::parse_remote_workspace_key(&dir) {
                     let display_path = crate::remote::remote_path_from_key_path(key_path);
                     return format!("{host} · {display_path}");
+                }
+                if crate::acpd::is_remote_workspace_key(&dir) {
+                    return "Remote machines".to_owned();
                 }
                 match shell.statuses.with(|m| m.get(&dir).cloned()) {
                     Some(s) => format!("{} · {}", s.branch, s.repo.unwrap_or_default()),

@@ -282,6 +282,35 @@ pub fn terminals() -> impl IntoElement {
                                 ),
                         )
                         .into_element()
+                } else if crate::acpd::is_remote_workspace_key(&dir) {
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .window_drag(true)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .p_6()
+                                .rounded(px(12.0))
+                                .bg(move || color(theme::current().vars.bg_surface))
+                                .gap_2()
+                                .items_center()
+                                .max_w(px(380.0))
+                                .child(
+                                    text("Remote Machines")
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || color(theme::current().vars.fg)),
+                                )
+                                .child(
+                                    text("Add an OpenSSH host in the Remote sidebar to open remote terminals and coding agents.")
+                                        .text_xs()
+                                        .text_center()
+                                        .text_color(move || color(theme::current().vars.fg_muted)),
+                                ),
+                        )
+                        .into_element()
                 } else {
                     view().absolute().inset_0().window_drag(true).into_element()
                 }
